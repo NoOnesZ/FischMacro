@@ -178,6 +178,7 @@ public static class FischMacroTests
         Run("Astraeus rejects bait text and tracks both rails when the gold arrow disappears", TestAstraeusRails);
         Run("Astraeus dimmed hollow tracking, single-border slash occlusion & dark-water bar-clear detection", TestAstraeusDimmedHollowAndBarPresence);
         Run("Color-agnostic catch progress strip reads Onirifalx, Astraeus, Fabulous, Default & empty", TestColorAgnosticCatchProgress);
+        Run("Default UI & Fabulous Rod reject cyan ocean water, held-fish shadow, bait text & purple Power bar", TestRejectCyanWaterFishAndPowerBar);
 
         Console.WriteLine();
         Console.WriteLine(string.Format("=== FischMacroTests: {0} passed, {1} failed, {2} skipped ===", _passed, _failed, _skipped));
@@ -1777,5 +1778,53 @@ public static class FischMacroTests
         }
         double pe = MacroEngine.ReadCatchProgressFromBuffer(emptyBuf, 776, 36, eStride, 4);
         Assert(pe >= 0.0 && pe < 0.05, "Empty progress strip read " + pe);
+    }
+
+    private static void TestRejectCyanWaterFishAndPowerBar()
+    {
+        var cfg = new MacroConfig();
+        var defRod = RodCatalog.CreateDefaultUiProfile();
+        var fabRod = RodCatalog.GetBuiltInDefaultByName("Fabulous Rod");
+
+        // 1. Bright cyan Fisch water on left (x=0..360) + dark held-fish & Luminous Larva shadow on right (x=360..776)
+        using (var scene1 = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(scene1))
+        {
+            g.Clear(Color.FromArgb(80, 232, 250)); // Vivid cyan Fisch ocean water
+            using (var darkShadow = new SolidBrush(Color.FromArgb(38, 40, 46)))
+                g.FillRectangle(darkShadow, 360, 0, 200, 36); // Held fish / bait text shadow (~26% TrackCoverage)
+            using (var slateStripe = new SolidBrush(Color.FromArgb(67, 75, 91)))
+                g.FillRectangle(slateStripe, 440, 0, 6, 36); // Dark slate outline stroke
+
+            foreach (var rod in new[] { defRod, fabRod })
+            foreach (bool active in new[] { false, true })
+            {
+                var tr = new FishingTracker();
+                var f = tr.AnalyzeFishFrame(scene1, rod, false, 1.0, active, cfg.GlobalToleranceBoost, cfg.GlobalEnhancedTracking);
+                Assert(!FishingTracker.IsUsable(f, cfg),
+                    string.Format("{0} (active={1}) falsely matched cyan ocean + fish shadow! mode={2}", rod.Name, active, f.TrackingMode));
+                Assert(!FishingTracker.IsBarPresent(f),
+                    string.Format("{0} (active={1}) kept IsBarPresent=true on cyan ocean + fish shadow! mode={2}", rod.Name, active, f.TrackingMode));
+            }
+        }
+
+        // 2. Rod passive "55.2% Power" purple-to-dark-purple bar sitting right above the hotbar
+        using (var powerBar = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(powerBar))
+        {
+            g.Clear(Color.FromArgb(38, 30, 48)); // Dark unfilled half
+            using (var purple = new SolidBrush(Color.FromArgb(148, 108, 245)))
+                g.FillRectangle(purple, 40, 8, 390, 20); // Filled 55.2% purple power bar
+            using (var txtOutline = new SolidBrush(Color.FromArgb(67, 75, 91)))
+                g.FillRectangle(txtOutline, 375, 0, 5, 36);
+
+            foreach (bool active in new[] { false, true })
+            {
+                var tr = new FishingTracker();
+                var f = tr.AnalyzeFishFrame(powerBar, defRod, false, 1.0, active, cfg.GlobalToleranceBoost, cfg.GlobalEnhancedTracking);
+                Assert(!FishingTracker.IsUsable(f, cfg),
+                    string.Format("Default UI (active={0}) falsely matched 55.2% Power bar! mode={1}", active, f.TrackingMode));
+            }
+        }
     }
 }

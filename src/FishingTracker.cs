@@ -142,12 +142,12 @@ namespace FischMacro
         }
 
         // True only when live bar geometry is actually visible on screen.
-        // Immune to dark ocean/night water matching TrackColor alone after the minigame closes!
+        // Immune to dark ocean/night water or held-fish/bait-text shadows matching TrackColor after the minigame closes!
         public static bool IsBarPresent(TrackingFrameResult frame)
         {
             if (frame == null) return false;
             if (frame.BoxFound) return true;
-            if (frame.TargetFound && frame.TrackCoverage >= 0.12) return true;
+            if (frame.TargetFound && frame.TrackCoverage >= 0.35) return true;
             return false;
         }
 
@@ -624,19 +624,20 @@ namespace FischMacro
             //      - Semi-transparent dimmed bars that absorb background tint (Fabulous #4F4D47, Ruinous brown, Trident green)
             //      - Glowing buff tracks (Fabulous 3-slash lilac aura where track glows #4F4B5A!)
             //      - Thick red/blue/green Rage/Peppermint/Piercing slashes cutting straight across the bar or track!
-            // Cold-start only with the neutral track and a real line. Do not enable loose
-            // contrast searching over the ocean while waiting for a bite.
+            // Cold-start only with a real track (>=32% coverage) and a real line. Do not enable loose
+            // contrast searching over ocean water + held-fish/bait-text shadows while waiting for a bite.
             bool dimDefaultStart = !allowContrastFallback && !rod.HasCustomUi && hasTrackColor &&
-                res.TrackCoverage >= 0.20 && targetTotal >= h / 2 && rod.AdaptiveDimming;
+                res.TrackCoverage >= 0.32 && targetTotal >= h / 2 && rod.AdaptiveDimming;
             bool canRunContrastBox = !res.BoxFound && (
                 (allowContrastFallback && (rod.UseContrastFallback || (hasTrackColor && res.TrackCoverage >= 0.20)))
                 || dimDefaultStart || (!allowContrastFallback && rod.UseContrastFallback && res.TrackCoverage >= 0.35));
             if (canRunContrastBox)
             {
-                bool requireTrackLikeBg = res.TrackCoverage < 0.15;
+                bool requireTrackLikeBg = !allowContrastFallback || res.TrackCoverage < 0.30;
+                int rodMaxBoxSat = ComputeMaxBoxSaturation(rod);
                 int cl, cr;
                 if (FindAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rod.TrackColor,
-                    rodHasRed, rodHasGreen, rodHasBlue, requireTrackLikeBg, out cl, out cr))
+                    rodHasRed, rodHasGreen, rodHasBlue, rodMaxBoxSat, requireTrackLikeBg, !allowContrastFallback, out cl, out cr))
                 {
                     // A narrow fish just outside a dim bar can be bridged into its end.
                     // Trim only if separated by a real gap of background columns.
@@ -707,7 +708,8 @@ namespace FischMacro
             // 1d. DIMMED HOLLOW DUAL-EDGE CONTRAST FALLBACK:
             //     Tracks dimmed (28-63% brightness) hollow bordered bars — BOTH same-color borders AND
             //     two-tone borders (e.g. Astraeus Serenade gold left + violet right) framing a dark track interior!
-            if (!res.BoxFound && allowContrastFallback && res.TrackCoverage >= 0.25 && hasTrackColor)
+            //     Only runs when UseContrastFallback is enabled (never on solid Default UI, preventing hotbar borders from faking a hollow bar).
+            if (!res.BoxFound && allowContrastFallback && rod.UseContrastFallback && res.TrackCoverage >= 0.25 && hasTrackColor)
             {
                 int hl, hr;
                 if (FindContrastHollowDualEdge(buf, w, h, stride, bpp, rod.TrackColor, trackColHits, minColHeight,
@@ -2282,9 +2284,24 @@ namespace FischMacro
         ///     tracks BOTH semi-transparent dimmed bars (gray/brown/green-tinted!) AND glowing buff tracks (Fabulous 3-slash aura!)
         ///  4. Bridges foreign-VFX slash occlusions up to 42px so thick slashes NEVER split the control bar!
         /// </summary>
+        private static int ComputeMaxBoxSaturation(RodProfile rod)
+        {
+            int maxSat = 0;
+            int[] boxes = { rod.BoxColor1, rod.BoxColor2, rod.BoxColor3 };
+            for (int i = 0; i < boxes.Length; i++)
+            {
+                if (boxes[i] <= 0) continue;
+                byte r, g, b;
+                RodProfile.SplitRgb(boxes[i], out r, out g, out b);
+                int sat = Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b));
+                if (sat > maxSat) maxSat = sat;
+            }
+            return maxSat;
+        }
+
         private static bool FindAdaptiveContrastSliderBox(byte[] buf, int w, int h, int stride, int bpp,
-            int rodTrackRgb, bool rodHasRed, bool rodHasGreen, bool rodHasBlue, bool requireTrackLikeBg,
-            out int left, out int right)
+            int rodTrackRgb, bool rodHasRed, bool rodHasGreen, bool rodHasBlue,
+            int rodMaxBoxSat, bool requireTrackLikeBg, bool strictColdStart, out int left, out int right)
         {
             left = 0; right = 0;
             if (w < 40 || h < 6) return false;
@@ -2449,6 +2466,46 @@ namespace FischMacro
 
             if (bestSpan >= 24 && bestSpan <= (int)(w * 0.90))
             {
+                // Reject non-UI 3D ocean water / neon ability power bars masquerading as a dimmed control bar:
+                // measure the candidate bar's median RGB & interior horizontal flatness.
+                int boxValid = 0;
+                var bRs = new byte[bestSpan];
+                var bGs = new byte[bestSpan];
+                var bBs = new byte[bestSpan];
+                for (int x = bestL; x <= bestR; x++)
+                {
+                    if (vfxCol[x] || distBg[x] <= thresh) continue;
+                    bRs[boxValid] = colR[x];
+                    bGs[boxValid] = colG[x];
+                    bBs[boxValid] = colB[x];
+                    boxValid++;
+                }
+                if (boxValid < 12) return false;
+                Array.Sort(bRs, 0, boxValid);
+                Array.Sort(bGs, 0, boxValid);
+                Array.Sort(bBs, 0, boxValid);
+                byte boxR = bRs[boxValid / 2], boxG = bGs[boxValid / 2], boxB = bBs[boxValid / 2];
+                int boxSat = Math.Max(boxR, Math.Max(boxG, boxB)) - Math.Min(boxR, Math.Min(boxG, boxB));
+
+                // Non-cyan/non-blue rods (Default UI, Fabulous, etc.) NEVER have vivid cyan/turquoise ocean water as their bar!
+                if (!rodHasBlue && !rodHasGreen && (boxB - boxR) >= 48 && (boxG - boxR) >= 36)
+                    return false;
+                // Neutral/low-saturation rods (Default UI white/gray, even semi-transparently tinted) never have vivid neon/purple/cyan bars!
+                if (rodMaxBoxSat < 45 && boxSat > 60)
+                    return false;
+
+                // Require clean UI-bar horizontal uniformity on cold start OR low-track frames
+                // (rejects noisy 3D ocean waves + bait text + held fish belly after catching).
+                if (strictColdStart || requireTrackLikeBg)
+                {
+                    double maxSpread = strictColdStart ? 22.0 : 28.0;
+                    double boxSpread = 0.0;
+                    for (int i = 0; i < boxValid; i++)
+                        boxSpread += Math.Abs(bRs[i] - boxR) + Math.Abs(bGs[i] - boxG) + Math.Abs(bBs[i] - boxB);
+                    if ((boxSpread / (boxValid * 3.0)) > maxSpread)
+                        return false;
+                }
+
                 left = bestL;
                 right = bestR;
                 return true;
