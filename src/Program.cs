@@ -1,0 +1,157 @@
+#if !ROMULTI_EXTENSION
+using System;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+
+namespace FischMacro
+{
+    public static class Program
+    {
+        [STAThread]
+        public static void Main()
+        {
+            NativeMethods.EnablePerMonitorDpiAwareness();
+
+            var app = new Application();
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+            string cfgPath = Path.Combine(exeDir, "fischmacro-config.json");
+            var cfg = MacroConfig.Load(cfgPath);
+            var engine = new MacroEngine(cfg);
+
+            var theme = cfg.DarkTheme ? MacroTheme.CreateDark() : MacroTheme.CreateLight();
+            var view = new FischMacroView(
+                engine,
+                cfgPath,
+                theme,
+                () => NativeMethods.FindRobloxWindow(),
+                null);
+
+            int sw, sh;
+            NativeMethods.GetPrimaryScreenSize(out sw, out sh);
+            double winW = 980;
+            double winH = 770;
+            var win = new Window
+            {
+                Title = "FischMacro — Smart Roblox Fisch Macro",
+                Width = winW,
+                Height = winH,
+                MinWidth = 860,
+                MinHeight = 620,
+                Topmost = cfg.AlwaysOnTop,
+                WindowStartupLocation = WindowStartupLocation.Manual,
+                Left = Math.Max(16, (sw / 1.0) - winW - 24),
+                Top = Math.Max(16, (sh - winH) * 0.14),
+                Background = theme.BgCanvas
+            };
+
+            // Minimal brand & window-preference top bar
+            var shell = new Grid();
+            shell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            shell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            var topBar = new Border
+            {
+                Background = theme.BgSurface,
+                BorderBrush = theme.BorderSubtle,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(14, 7, 14, 7)
+            };
+            var barGrid = new Grid();
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var brandRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var brandName = new TextBlock
+            {
+                Text = "FischMacro",
+                Foreground = theme.TextPrimary,
+                FontWeight = FontWeights.Bold,
+                FontSize = 13.5,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            brandRow.Children.Add(brandName);
+
+            var verPill = new Border
+            {
+                Background = theme.AccentBg,
+                CornerRadius = new CornerRadius(999),
+                Padding = new Thickness(7, 1, 7, 1),
+                Margin = new Thickness(8, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var verText = new TextBlock
+            {
+                Text = "v1.1",
+                Foreground = theme.Accent,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 10.5
+            };
+            verPill.Child = verText;
+            brandRow.Children.Add(verPill);
+
+            var titleBlock = new TextBlock
+            {
+                Text = "Smart Roblox Fisch Macro",
+                Foreground = theme.TextMuted,
+                FontSize = 11.5,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            brandRow.Children.Add(titleBlock);
+            Grid.SetColumn(brandRow, 0);
+            barGrid.Children.Add(brandRow);
+
+            var rightControls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var topmostCb = UiFactory.MakeToggle(theme, "Always On Top", cfg.AlwaysOnTop);
+            topmostCb.Margin = new Thickness(0, 0, 14, 0);
+            topmostCb.Checked += (s, e) => { win.Topmost = true; view.SetAlwaysOnTop(true); };
+            topmostCb.Unchecked += (s, e) => { win.Topmost = false; view.SetAlwaysOnTop(false); };
+            rightControls.Children.Add(topmostCb);
+
+            var themeBtn = UiFactory.MakeButton(theme, cfg.DarkTheme ? "Light Mode" : "Dark Mode", theme.BgElevated, theme.TextPrimary, null);
+            themeBtn.Padding = new Thickness(10, 4, 10, 4);
+            themeBtn.FontSize = 11;
+            themeBtn.Click += (s, e) =>
+            {
+                bool nextDark = !engine.GetConfigSnapshot().DarkTheme;
+                var nextTheme = nextDark ? MacroTheme.CreateDark() : MacroTheme.CreateLight();
+                win.Background = nextTheme.BgCanvas;
+                topBar.Background = nextTheme.BgSurface;
+                topBar.BorderBrush = nextTheme.BorderSubtle;
+                brandName.Foreground = nextTheme.TextPrimary;
+                verPill.Background = nextTheme.AccentBg;
+                verText.Foreground = nextTheme.Accent;
+                titleBlock.Foreground = nextTheme.TextMuted;
+                topmostCb.Style = UiFactory.CreateToggleCheckBoxStyle(nextTheme);
+                themeBtn.Content = nextDark ? "Light Mode" : "Dark Mode";
+                themeBtn.Background = nextTheme.BgElevated;
+                themeBtn.Foreground = nextTheme.TextPrimary;
+                themeBtn.BorderBrush = nextTheme.BorderSubtle;
+                themeBtn.Style = UiFactory.CreateButtonStyle(nextTheme);
+                view.RaiseThemeToggle(nextDark);
+            };
+            rightControls.Children.Add(themeBtn);
+
+            Grid.SetColumn(rightControls, 1);
+            barGrid.Children.Add(rightControls);
+            topBar.Child = barGrid;
+
+            Grid.SetRow(topBar, 0);
+            shell.Children.Add(topBar);
+
+            Grid.SetRow(view, 1);
+            shell.Children.Add(view);
+
+            win.Content = shell;
+            win.Closed += (s, e) =>
+            {
+                view.Dispose();
+                engine.Dispose();
+            };
+
+            app.Run(win);
+        }
+    }
+}
+#endif

@@ -1,0 +1,104 @@
+﻿param(
+    [string]$RoMultiExe,
+    [switch]$SkipTests
+)
+
+$ErrorActionPreference = "Stop"
+$root = $PSScriptRoot
+$outDir = Join-Path $root "build"
+[IO.Directory]::CreateDirectory($outDir) | Out-Null
+
+if (-not $RoMultiExe) {
+    $RoMultiExe = Join-Path (Split-Path -Parent $root) "Romulti\RoMulti\build\RoMulti.exe"
+}
+
+$framework = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319"
+$csc = Join-Path $framework "csc.exe"
+$wpf = Join-Path $framework "WPF"
+$winMd = Join-Path $env:WINDIR "System32\WinMetadata"
+
+$commonRefs = @(
+    "/r:$wpf\PresentationFramework.dll",
+    "/r:$wpf\PresentationCore.dll",
+    "/r:$wpf\WindowsBase.dll",
+    "/r:$framework\System.Xaml.dll",
+    "/r:$framework\System.Drawing.dll",
+    "/r:$framework\System.Core.dll",
+    "/r:$framework\System.Web.Extensions.dll",
+    "/r:$framework\System.Runtime.dll",
+    "/r:$framework\System.Runtime.WindowsRuntime.dll",
+    "/r:$framework\System.Threading.Tasks.dll",
+    "/r:$winMd\Windows.Foundation.winmd",
+    "/r:$winMd\Windows.Globalization.winmd",
+    "/r:$winMd\Windows.Graphics.winmd",
+    "/r:$winMd\Windows.Media.winmd",
+    "/r:$winMd\Windows.Storage.winmd"
+)
+
+$coreSources = @(
+    "NativeMethods",
+    "RodCatalog",
+    "RodCatalogData",
+    "MacroConfig",
+    "FishingTracker",
+    "BarImageAnalyzer",
+    "RodOcrDetector",
+    "MacroEngine",
+    "CastMeter",
+    "AreaOverlayWindow",
+    "UiTheme",
+    "FischMacroView"
+) | ForEach-Object { Join-Path $root "src\$_.cs" }
+
+# 1. Build Standalone FischMacro.exe
+$standaloneExe = Join-Path $outDir "FischMacro.exe"
+$standaloneSources = $coreSources + (Join-Path $root "src\Program.cs")
+Write-Host "Building standalone $standaloneExe ..."
+& $csc /nologo /target:winexe /platform:x64 /optimize+ /debug- /warn:4 /warnaserror "/out:$standaloneExe" @commonRefs @standaloneSources
+if ($LASTEXITCODE -ne 0) { throw "Standalone FischMacro.exe build failed." }
+$exeInfo = Get-Item -LiteralPath $standaloneExe
+Write-Host "  OK: $($exeInfo.FullName) ($([Math]::Round($exeInfo.Length / 1KB, 1)) KB)"
+
+# 2. Build RoMulti Extension FischMacro.dll + Zip package
+if (Test-Path -LiteralPath $RoMultiExe -PathType Leaf) {
+    $extDll = Join-Path $outDir "FischMacro.dll"
+    $extSources = $coreSources + (Join-Path $root "src\FischExtension.cs")
+    $extRefs = @("/r:$RoMultiExe") + $commonRefs
+    Write-Host "Building RoMulti Extension $extDll ..."
+    & $csc /nologo /target:library /platform:x64 /optimize+ /debug- /warn:4 /warnaserror /define:ROMULTI_EXTENSION "/out:$extDll" @extRefs @extSources
+    if ($LASTEXITCODE -ne 0) { throw "RoMulti Extension FischMacro.dll build failed." }
+    $dllInfo = Get-Item -LiteralPath $extDll
+    Write-Host "  OK: $($dllInfo.FullName) ($([Math]::Round($dllInfo.Length / 1KB, 1)) KB)"
+
+    # Package manual-install zip (manifest.json + FischMacro.dll)
+    $version = (Get-Content -LiteralPath (Join-Path $root "manifest.json") -Raw | ConvertFrom-Json).version
+    $zipPath = Join-Path $outDir "FischMacro-Extension-$version.zip"
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    $stageDir = Join-Path $outDir "_pkg_stage"
+    if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+    [IO.Directory]::CreateDirectory($stageDir) | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root "manifest.json") -Destination (Join-Path $stageDir "manifest.json")
+    Copy-Item -LiteralPath $extDll -Destination (Join-Path $stageDir "FischMacro.dll")
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $zipPath)
+    Remove-Item -LiteralPath $stageDir -Recurse -Force
+    $zipInfo = Get-Item -LiteralPath $zipPath
+    Write-Host "  OK: $($zipInfo.FullName) ($([Math]::Round($zipInfo.Length / 1KB, 1)) KB)"
+}
+else {
+    Write-Warning "RoMulti.exe not found at $RoMultiExe — skipped RoMulti Extension DLL build."
+}
+
+# 3. Run Unit Tests
+if (-not $SkipTests) {
+    $testCs = Join-Path $root "tests\FischMacroTests.cs"
+    if (Test-Path -LiteralPath $testCs -PathType Leaf) {
+        $testExe = Join-Path $outDir "FischMacroTests.exe"
+        Write-Host "Compiling & running unit tests ..."
+        & $csc /nologo /target:exe /platform:x64 /warn:4 /warnaserror "/out:$testExe" "/r:$standaloneExe" @commonRefs $testCs
+        if ($LASTEXITCODE -ne 0) { throw "Unit test compile failed." }
+        & $testExe
+        if ($LASTEXITCODE -ne 0) { throw "Unit tests failed." }
+        Remove-Item -LiteralPath $testExe -Force -ErrorAction SilentlyContinue
+    }
+}

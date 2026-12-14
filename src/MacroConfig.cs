@@ -1,0 +1,436 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Web.Script.Serialization;
+
+namespace FischMacro
+{
+    public sealed class ScreenRect
+    {
+        public int X { get; set; }
+        public int Y { get; set; }
+        public int Width { get; set; }
+        public int Height { get; set; }
+
+        public ScreenRect() { }
+        public ScreenRect(int x, int y, int width, int height)
+        {
+            X = x; Y = y; Width = width; Height = height;
+        }
+
+        public ScreenRect Clone()
+        {
+            return new ScreenRect(X, Y, Width, Height);
+        }
+
+        public bool IsValid { get { return Width >= 10 && Height >= 10; } }
+
+        public override string ToString()
+        {
+            return string.Format("{0}x{1}+{2}+{3}", Width, Height, X, Y);
+        }
+    }
+
+    public enum ShakeMode
+    {
+        Navigation,
+        Click,
+        NoShake
+    }
+
+    public enum ShakeClickType
+    {
+        AutoScaledCircle,
+        WhiteCluster
+    }
+
+    public sealed class MacroConfig
+    {
+        public int ConfigVersion { get; set; }
+
+        // Window & Overlay geometry (auto-scaled on first run)
+        public ScreenRect FishArea { get; set; }
+        public ScreenRect ShakeArea { get; set; }
+        public bool AlwaysOnTop { get; set; }
+        public bool DarkTheme { get; set; }
+        public bool ShowLivePreview { get; set; }
+        public bool ShowActivityLog { get; set; }
+
+        // Hotkeys
+        public string StartStopKey { get; set; }
+        public string ToggleOverlayKey { get; set; }
+        public string FreezeDetectKey { get; set; }
+        public string EmergencyStopKey { get; set; }
+
+        // Selected rod
+        public string SelectedRodName { get; set; }
+
+        // Cast & Shake
+        public bool AutoCast { get; set; }
+        public double CastHoldSeconds { get; set; }
+        public double CastWaitSeconds { get; set; }
+        public double PostCatchDelaySeconds { get; set; } // Buffer after catch animation finishes before next cast (Fisch ~1.5-2.0s)
+        public double MaxCatchTimeoutSeconds { get; set; } // Hard safety cap so macro can never get permanently trapped in FISHING
+        public double NoBiteRecastTimeoutSeconds { get; set; } // Fallback watchdog: recast if no screen dim & no bar after N sec
+        public bool EnableScreenDimWatchdog { get; set; } // Monitor screen dimming after cast to boost bar lock & trigger clean recast
+        public bool RefreshRod { get; set; }
+        public double RefreshRodDelaySeconds { get; set; }
+        public bool AutoZoomIn { get; set; }
+
+        public bool AutoShake { get; set; }
+        public ShakeMode ShakeMode { get; set; }
+        public ShakeClickType ShakeClickType { get; set; }
+        public string NavigationKey { get; set; }
+        public double EnterSpamDelaySeconds { get; set; }
+        public double NavigationRecastTimeoutSeconds { get; set; }
+        public int ShakeClickDelayMs { get; set; }
+        public int ShakeClickCount { get; set; }
+        public int ShakeDuplicateOverrideMs { get; set; }
+
+        // PD Controller & Tracking Tuning
+        public int TargetFps { get; set; }
+        public double Kp { get; set; }
+        public double Kd { get; set; }
+        public double DerivativeSmoothing { get; set; } // 0.1..1.0 EMA alpha (lower = smoother)
+        public double DeadzonePx { get; set; }
+        public int MinSwitchIntervalMs { get; set; } // Natural human-like minimum hold/release pulse (ms)
+        public double PdClamp { get; set; }
+        public double BoundaryMarginFactor { get; set; }
+        public int MinTargetLinePixelsToStart { get; set; }
+        public int MinBoxPixelsToStart { get; set; }
+        public double TargetLostCooldownSeconds { get; set; }
+
+        // User-created/edited custom rod profiles
+        public List<RodProfile> CustomRods { get; set; }
+
+        // Optional visibility filter for built-in Custom UI rods (false = show all built-in Custom UIs)
+        public bool FilterCustomUiRods { get; set; }
+        public List<string> VisibleCustomRodNames { get; set; }
+
+        public MacroConfig()
+        {
+            ApplyDefaultsForCurrentScreen();
+        }
+
+        public void ApplyDefaultsForCurrentScreen()
+        {
+            int sw, sh;
+            NativeMethods.GetPrimaryScreenSize(out sw, out sh);
+            double sx = sw / 2560.0;
+            double sy = sh / 1440.0;
+
+            FishArea = new ScreenRect(
+                (int)Math.Round(764 * sx),
+                (int)Math.Round(1208 * sy),
+                Math.Max(200, (int)Math.Round(1034 * sx)),
+                Math.Max(24, (int)Math.Round(48 * sy)));
+
+            ShakeArea = new ScreenRect(
+                (int)Math.Round(424 * sx),
+                (int)Math.Round(241 * sy),
+                Math.Max(300, (int)Math.Round(1588 * sx)),
+                Math.Max(200, (int)Math.Round(792 * sy)));
+
+            ConfigVersion = 5;
+            AlwaysOnTop = true;
+            DarkTheme = true;
+            ShowLivePreview = false;
+            ShowActivityLog = false;
+
+            StartStopKey = "F6";
+            ToggleOverlayKey = "F8";
+            FreezeDetectKey = "F9";
+            EmergencyStopKey = "F12";
+
+            SelectedRodName = RodProfile.DefaultUiName;
+
+            AutoCast = true;
+            CastHoldSeconds = 0.95;
+            CastWaitSeconds = 2.2;
+            PostCatchDelaySeconds = 1.6;
+            MaxCatchTimeoutSeconds = 90.0;
+            NoBiteRecastTimeoutSeconds = 7.5;
+            EnableScreenDimWatchdog = true;
+            RefreshRod = false;
+            RefreshRodDelaySeconds = 0.45;
+            AutoZoomIn = false;
+
+            AutoShake = true;
+            ShakeMode = ShakeMode.Navigation;
+            ShakeClickType = ShakeClickType.AutoScaledCircle;
+            NavigationKey = "\\";
+            EnterSpamDelaySeconds = 0.10;
+            NavigationRecastTimeoutSeconds = 9.0;
+            ShakeClickDelayMs = 60;
+            ShakeClickCount = 2;
+            ShakeDuplicateOverrideMs = 900;
+
+            TargetFps = 90;
+            Kp = 1.45;
+            Kd = 0.28;
+            DerivativeSmoothing = 0.50;
+            DeadzonePx = 2.0;
+            MinSwitchIntervalMs = 75;
+            PdClamp = 45.0;
+            BoundaryMarginFactor = 0.50;
+            MinTargetLinePixelsToStart = 6;
+            MinBoxPixelsToStart = 28;
+            TargetLostCooldownSeconds = 1.15;
+
+            if (CustomRods == null) CustomRods = new List<RodProfile>();
+            FilterCustomUiRods = false;
+            if (VisibleCustomRodNames == null) VisibleCustomRodNames = new List<string>();
+        }
+
+        public void Sanitize()
+        {
+            int vl, vt, vw, vh;
+            NativeMethods.GetVirtualScreenBounds(out vl, out vt, out vw, out vh);
+            bool fishOk = FishArea != null && FishArea.IsValid && IsRectVisibleInVirtualScreen(FishArea, vl, vt, vw, vh);
+            bool shakeOk = ShakeArea != null && ShakeArea.IsValid && IsRectVisibleInVirtualScreen(ShakeArea, vl, vt, vw, vh);
+            if (!fishOk || !shakeOk)
+            {
+                var def = new MacroConfig();
+                if (!fishOk) FishArea = def.FishArea;
+                if (!shakeOk) ShakeArea = def.ShakeArea;
+            }
+            FishArea.Width = ClampInt(FishArea.Width, 20, Math.Min(8192, vw));
+            FishArea.Height = ClampInt(FishArea.Height, 10, Math.Min(4320, vh));
+            ShakeArea.Width = ClampInt(ShakeArea.Width, 30, Math.Min(8192, vw));
+            ShakeArea.Height = ClampInt(ShakeArea.Height, 30, Math.Min(4320, vh));
+
+            if (string.IsNullOrWhiteSpace(StartStopKey)) StartStopKey = "F6";
+            if (string.IsNullOrWhiteSpace(ToggleOverlayKey)) ToggleOverlayKey = "F8";
+            if (string.IsNullOrWhiteSpace(FreezeDetectKey)) FreezeDetectKey = "F9";
+            if (string.IsNullOrWhiteSpace(EmergencyStopKey)) EmergencyStopKey = "F12";
+            if (string.IsNullOrWhiteSpace(SelectedRodName) ||
+                string.Equals(SelectedRodName, "Default (Standard Bar)", StringComparison.OrdinalIgnoreCase))
+                SelectedRodName = RodProfile.DefaultUiName;
+            if (string.IsNullOrWhiteSpace(NavigationKey)) NavigationKey = "\\";
+
+            TargetFps = ClampInt(TargetFps, 15, 144);
+            CastHoldSeconds = ClampDouble(CastHoldSeconds, 0.15, 3.0);
+            CastWaitSeconds = ClampDouble(CastWaitSeconds, 0.8, 10.0);
+            PostCatchDelaySeconds = PostCatchDelaySeconds <= 0.05
+                ? 1.6
+                : ClampDouble(PostCatchDelaySeconds, 0.3, 6.0);
+            MaxCatchTimeoutSeconds = MaxCatchTimeoutSeconds <= 1.0
+                ? 90.0
+                : ClampDouble(MaxCatchTimeoutSeconds, 15.0, 300.0);
+            NoBiteRecastTimeoutSeconds = NoBiteRecastTimeoutSeconds <= 0.1
+                ? 7.5
+                : ClampDouble(NoBiteRecastTimeoutSeconds, 3.0, 25.0);
+            RefreshRodDelaySeconds = ClampDouble(RefreshRodDelaySeconds, 0.1, 3.0);
+            EnterSpamDelaySeconds = ClampDouble(EnterSpamDelaySeconds, 0.04, 1.0);
+            NavigationRecastTimeoutSeconds = ClampDouble(NavigationRecastTimeoutSeconds, 3.0, 25.0);
+            ShakeClickDelayMs = ClampInt(ShakeClickDelayMs, 10, 1000);
+            ShakeClickCount = ClampInt(ShakeClickCount, 1, 3);
+            ShakeDuplicateOverrideMs = ClampInt(ShakeDuplicateOverrideMs, 200, 5000);
+
+            Kp = ClampDouble(Kp, 0.1, 20.0);
+            Kd = ClampDouble(Kd, 0.0, 5.0);
+            DerivativeSmoothing = ClampDouble(DerivativeSmoothing, 0.05, 1.0);
+            DeadzonePx = ClampDouble(DeadzonePx, 0.4, 25.0);
+            MinSwitchIntervalMs = ClampInt(MinSwitchIntervalMs, 15, 220);
+            // Critical safety invariant: PdClamp MUST always be > DeadzonePx + 5 so IRUS's permanent Dead Zone SPAM bug can NEVER occur!
+            PdClamp = ClampDouble(PdClamp, DeadzonePx + 5.0, 200.0);
+            BoundaryMarginFactor = ClampDouble(BoundaryMarginFactor, 0.15, 0.90);
+            MinTargetLinePixelsToStart = ClampInt(MinTargetLinePixelsToStart, 4, 200);
+            MinBoxPixelsToStart = ClampInt(MinBoxPixelsToStart, 15, 500);
+            TargetLostCooldownSeconds = ClampDouble(TargetLostCooldownSeconds, 0.35, 5.0);
+
+            if (CustomRods == null) CustomRods = new List<RodProfile>();
+            if (VisibleCustomRodNames == null)
+            {
+                VisibleCustomRodNames = new List<string>();
+            }
+            else if (VisibleCustomRodNames.Count > 0)
+            {
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var cleaned = new List<string>();
+                for (int i = 0; i < VisibleCustomRodNames.Count; i++)
+                {
+                    string s = (VisibleCustomRodNames[i] ?? "").Trim();
+                    if (s.Length > 0 && seen.Add(s)) cleaned.Add(s);
+                }
+                VisibleCustomRodNames = cleaned;
+            }
+        }
+
+        public bool IsCustomUiRodVisible(RodProfile rod)
+        {
+            if (rod == null) return false;
+            if (!FilterCustomUiRods) return true;
+            if (rod.IsUserCreated || !rod.HasCustomUi || string.Equals(rod.Name, RodProfile.DefaultUiName, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (VisibleCustomRodNames == null) return false;
+            for (int i = 0; i < VisibleCustomRodNames.Count; i++)
+            {
+                if (string.Equals(VisibleCustomRodNames[i], rod.Name, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        public void EnsureCustomUiRodVisible(RodProfile rod)
+        {
+            if (!FilterCustomUiRods || rod == null || rod.IsUserCreated || !rod.HasCustomUi) return;
+            if (string.Equals(rod.Name, RodProfile.DefaultUiName, StringComparison.OrdinalIgnoreCase)) return;
+            if (VisibleCustomRodNames == null) VisibleCustomRodNames = new List<string>();
+            for (int i = 0; i < VisibleCustomRodNames.Count; i++)
+            {
+                if (string.Equals(VisibleCustomRodNames[i], rod.Name, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+            VisibleCustomRodNames.Add(rod.Name);
+        }
+
+        public MacroConfig Clone()
+        {
+            var ser = new JavaScriptSerializer();
+            var copy = ser.Deserialize<MacroConfig>(ser.Serialize(this));
+            copy.Sanitize();
+            return copy;
+        }
+
+        public static MacroConfig Load(string path)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                {
+                    string json = File.ReadAllText(path);
+                    var ser = new JavaScriptSerializer();
+                    var cfg = ser.Deserialize<MacroConfig>(json);
+                    if (cfg != null)
+                    {
+                        cfg.MigrateIfNeeded();
+                        cfg.Sanitize();
+                        return cfg;
+                    }
+                }
+            }
+            catch { }
+
+            var fresh = new MacroConfig();
+            fresh.Sanitize();
+            return fresh;
+        }
+
+        private static readonly object SaveLock = new object();
+
+        public void Save(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            Sanitize();
+            lock (SaveLock)
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+                var ser = new JavaScriptSerializer();
+                string json = ser.Serialize(this);
+                string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(tmp, json);
+                    if (File.Exists(path))
+                    {
+                        File.Copy(tmp, path, true);
+                        File.Delete(tmp);
+                    }
+                    else
+                    {
+                        File.Move(tmp, path);
+                    }
+                }
+                finally
+                {
+                    if (File.Exists(tmp)) { try { File.Delete(tmp); } catch { } }
+                }
+            }
+        }
+
+        public void MigrateIfNeeded()
+        {
+            if (ConfigVersion < 2)
+            {
+                // Upgrade legacy v0/v1 configs cleanly while preserving user's calibrated FishArea/ShakeArea & hotkeys!
+                NoBiteRecastTimeoutSeconds = 7.5;
+                EnableScreenDimWatchdog = true;
+                if (MinSwitchIntervalMs <= 0) MinSwitchIntervalMs = 42;
+
+                if (Math.Abs(Kp - 0.85) < 0.02 && Math.Abs(Kd - 0.12) < 0.02)
+                {
+                    Kp = 1.45;
+                    Kd = 0.28;
+                    DerivativeSmoothing = 0.50;
+                    DeadzonePx = 1.8;
+                    PdClamp = 45.0;
+                    BoundaryMarginFactor = 0.50;
+                    MinTargetLinePixelsToStart = 6;
+                    MinBoxPixelsToStart = 28;
+                }
+
+                if (CustomRods != null)
+                {
+                    foreach (var r in CustomRods)
+                    {
+                        if (r != null && string.Equals(r.Name, "Astraeus Serenade", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (r.TargetLineTolerance <= 18) r.TargetLineTolerance = 24;
+                            if (r.BoxColorTolerance <= 18) r.BoxColorTolerance = 24;
+                        }
+                    }
+                }
+            }
+
+            if (ConfigVersion < 3)
+            {
+                if (PostCatchDelaySeconds <= 0.05) PostCatchDelaySeconds = 1.6;
+                if (MaxCatchTimeoutSeconds <= 1.0) MaxCatchTimeoutSeconds = 90.0;
+            }
+
+            if (ConfigVersion < 4)
+            {
+                // Upgrade old twitchy 42-45ms dwell to physics-calibrated 75ms natural hold/release commitment
+                if (MinSwitchIntervalMs <= 50) MinSwitchIntervalMs = 75;
+            }
+
+            if (ConfigVersion < 5)
+            {
+                // Upgrade short 0.55s cast hold (often too brief for Fisch cast bar windup) to reliable 0.95s
+                if (CastHoldSeconds < 0.65) CastHoldSeconds = 0.95;
+                if (CustomRods != null)
+                {
+                    foreach (var r in CustomRods)
+                    {
+                        if (r != null && string.Equals(r.Name, "Astraeus Serenade", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (r.TargetLineColor == 0x948163) r.TargetLineColor = 0x8C7A82;
+                            if (r.TargetLineTolerance < 26) r.TargetLineTolerance = 26;
+                            if (r.BoxColorTolerance < 26) r.BoxColorTolerance = 26;
+                        }
+                    }
+                }
+                ConfigVersion = 5;
+            }
+        }
+
+        private static bool IsRectVisibleInVirtualScreen(ScreenRect r, int vl, int vt, int vw, int vh)
+        {
+            if (r == null || !r.IsValid) return false;
+            if (r.Width > 8192 || r.Height > 4320) return false;
+            int right = r.X + r.Width;
+            int bottom = r.Y + r.Height;
+            return right > vl + 10 && r.X < vl + vw - 10 && bottom > vt + 10 && r.Y < vt + vh - 10;
+        }
+
+        private static int ClampInt(int v, int min, int max) { return v < min ? min : (v > max ? max : v); }
+        private static double ClampDouble(double v, double min, double max)
+        {
+            if (double.IsNaN(v) || double.IsInfinity(v)) return min;
+            return v < min ? min : (v > max ? max : v);
+        }
+    }
+}

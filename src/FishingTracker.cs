@@ -1,0 +1,2178 @@
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+
+namespace FischMacro
+{
+    public sealed class TrackingFrameResult
+    {
+        public int FrameWidth { get; set; }
+        public int FrameHeight { get; set; }
+
+        public bool TargetFound { get; set; }
+        public bool TargetIsCached { get; set; }
+        public double TargetLineX { get; set; }
+        public int TargetPixelCount { get; set; }
+
+        public bool BoxFound { get; set; }
+        public bool BoxIsCached { get; set; }
+        public double BoxLeftX { get; set; }
+        public double BoxRightX { get; set; }
+        public double BoxCenterX { get; set; }
+        public double BoxLengthPx { get; set; }
+        public int BoxPixelCount { get; set; }
+        public double TrackCoverage { get; set; }
+        public string TrackingMode { get; set; } // "ColorCluster", "BoxAnchoredContrast", "TrackAnchoredContrast", "ArrowFallback", "ContrastFallback", "Cached", "None"
+
+        public bool ArrowFound { get; set; }
+        public double ArrowCenterX { get; set; }
+        public int ArrowPixelCount { get; set; }
+    }
+
+    public sealed class PdControlOutput
+    {
+        public bool ShouldHold { get; set; }
+        public double ErrorPx { get; set; }
+        public double PTerm { get; set; }
+        public double DTerm { get; set; }
+        public double ControlSignal { get; set; }
+        public int CurrentHoldDwellMs { get; set; }
+        public string ModeLabel { get; set; } // "CenterLock", "CenterHover", "BoundaryLeft", "BoundaryRight"
+    }
+
+    public sealed class ShakeTargetResult
+    {
+        public bool Found { get; set; }
+        public int LocalX { get; set; }
+        public int LocalY { get; set; }
+        public int RadiusPx { get; set; }
+        public int WhitePixelCount { get; set; }
+    }
+
+    /// <summary>
+    /// Fast zero-GC LockBits pixel tracker & noise-resistant PD controller.
+    /// Fixes all IRUS V6.7.5 flaws:
+    ///  1. Largest contiguous horizontal cluster filtering (immune to stray sky/snow/glare pixels)
+    ///  2. Multi-color box matching (up to 3 RGB swatches) + Contrast-against-track fallback for animated/gradient Custom UIs
+    ///  3. Exponential low-pass derivative filter (eliminates 1px jitter explosion)
+    ///  4. Enforced PD Clamp > Deadzone invariant (eliminates permanent Dead Zone SPAM)
+    ///  5. Resolution-scaled Shake button detector (works on 720p, 1080p, 1440p, 4K)
+    /// </summary>
+    public sealed class FishingTracker
+    {
+        private double _lastControlObservationSec;
+        private double _lastError;
+        private bool _hasLastError;
+        private double _filteredErrorRate;
+
+        private double _lastBoxCenterForVel;
+        private bool _hasLastBoxCenterForVel;
+        private double _filteredBoxVel;
+        private double _prevRawBoxVel;
+        private bool _hasPrevRawBoxVel;
+        private bool _prevHoldForAccel;
+        private int _sameHoldRunFrames;
+        private double _estAccelRight;
+        private double _estAccelLeft;
+
+        private double _lastTargetXForVel;
+        private bool _hasLastTargetXForVel;
+        private double _filteredTargetVel;
+
+        private double _estimatedBoxLength;
+        private double _lastKnownBoxCenterX;
+        private bool _hasKnownBoxCenter;
+        private double _lastBoxTimestampSec;
+
+        private double _lastKnownTargetX;
+        private bool _hasKnownTarget;
+        private double _lastTargetTimestampSec;
+
+        private bool _lastArrowHoldState;
+        private double _lastArrowX;
+        private bool _hasLastArrowX;
+
+        private double _lastSwitchTimestampSec;
+        private bool _hasSwitchedOnce;
+
+        // Short temporal anti-teleport glitch filters (immune to 1-3 frame slash bursts & flash artifacts!)
+        private int _boxJumpConfirmCount;
+        private double _pendingBoxJumpX;
+        private int _targetJumpConfirmCount;
+        private double _pendingTargetJumpX;
+
+        public void ResetSession()
+        {
+            ResetControlMotion();
+            _estAccelRight = 0.0;
+            _estAccelLeft = 0.0;
+            _estimatedBoxLength = 0.0;
+            _lastKnownBoxCenterX = 0.0;
+            _hasKnownBoxCenter = false;
+            _lastBoxTimestampSec = 0.0;
+            _lastKnownTargetX = 0.0;
+            _hasKnownTarget = false;
+            _lastTargetTimestampSec = 0.0;
+            _lastArrowHoldState = false;
+            _lastArrowX = 0.0;
+            _hasLastArrowX = false;
+            _lastSwitchTimestampSec = 0.0;
+            _hasSwitchedOnce = false;
+            _boxJumpConfirmCount = 0;
+            _pendingBoxJumpX = 0.0;
+            _targetJumpConfirmCount = 0;
+            _pendingTargetJumpX = 0.0;
+        }
+
+        internal void ResetControlMotion()
+        {
+            _lastControlObservationSec = 0;
+            _hasLastError = false;
+            _hasLastBoxCenterForVel = false;
+            _hasPrevRawBoxVel = false;
+            _sameHoldRunFrames = 0;
+            _hasLastTargetXForVel = false;
+            _filteredErrorRate = 0;
+            _filteredBoxVel = 0;
+            _filteredTargetVel = 0;
+        }
+
+        public TrackingFrameResult AnalyzeFishFrame(Bitmap bmp, RodProfile rod, bool isHoldingNow, double nowSec, bool allowContrastFallback = true)
+        {
+            var res = new TrackingFrameResult { TrackingMode = "None" };
+            if (bmp == null || rod == null) return res;
+
+            int w = bmp.Width;
+            int h = bmp.Height;
+            res.FrameWidth = w;
+            res.FrameHeight = h;
+            if (w < 20 || h < 4) return res;
+
+            byte[] buf;
+            int stride;
+            int bpp;
+            if (!CopyBitmapBytes(bmp, out buf, out stride, out bpp)) return res;
+
+            return AnalyzeFishBuffer(buf, w, h, stride, bpp, rod, isHoldingNow, nowSec, allowContrastFallback);
+        }
+
+        public TrackingFrameResult AnalyzeFishBuffer(byte[] buf, int w, int h, int stride, int bpp,
+            RodProfile rod, bool isHoldingNow, double nowSec, bool allowContrastFallback = true)
+        {
+            var res = new TrackingFrameResult
+            {
+                FrameWidth = w,
+                FrameHeight = h,
+                TrackingMode = "None"
+            };
+            if (buf == null || rod == null || w < 20 || h < 4 || bpp < 3 || stride < w * bpp) return res;
+            if (buf.Length < (h - 1) * stride + w * bpp) return res;
+
+            // This palette forms one continuous gradient. Its dark half can match
+            // the scenery under the translucent track in the generic color scan.
+            if (string.Equals(rod.Name, "Onirifalx", StringComparison.OrdinalIgnoreCase) &&
+                rod.BoxColor1 == 0xB4DEF6 && rod.BoxColor2 == 0x6689B5)
+            {
+                AnalyzeOnirifalxGradient(buf, stride, bpp, nowSec, allowContrastFallback, res);
+                return res;
+            }
+
+            byte tr, tg, tb; RodProfile.SplitRgb(rod.TargetLineColor, out tr, out tg, out tb);
+            byte ar, ag, ab; RodProfile.SplitRgb(rod.ArrowColor, out ar, out ag, out ab);
+            byte b1r, b1g, b1b; RodProfile.SplitRgb(rod.BoxColor1, out b1r, out b1g, out b1b);
+            byte b2r, b2g, b2b; RodProfile.SplitRgb(rod.BoxColor2, out b2r, out b2g, out b2b);
+            byte b3r, b3g, b3b; RodProfile.SplitRgb(rod.BoxColor3, out b3r, out b3g, out b3b);
+            byte kr, kg, kb; RodProfile.SplitRgb(rod.TrackColor, out kr, out kg, out kb);
+
+            int tTol = Math.Max(0, rod.TargetLineTolerance);
+            int aTol = Math.Max(0, rod.ArrowTolerance);
+            int bTol = Math.Max(0, rod.BoxColorTolerance);
+
+            bool useArrow = rod.ArrowColor > 0;
+            bool useB2 = rod.BoxColor2 > 0;
+            bool useB3 = rod.BoxColor3 > 0;
+            bool allowDim = rod.AdaptiveDimming;
+            bool hasTrackColor = rod.TrackColor > 0;
+            int trackSum = hasTrackColor ? (kr + kg + kb) : 0;
+            // Track exclusion guards: prevent dark track background from ever polluting Slider Box OR dark-slate Target Line!
+            bool excludeTrackFromBox = hasTrackColor && RodProfile.ColorDistance(rod.TrackColor, rod.BoxColor1) > 34.0;
+            bool excludeTrackFromTarget = hasTrackColor && RodProfile.ColorDistance(rod.TrackColor, rod.TargetLineColor) > 24.0;
+            bool hasDistinctDualEdges = useB2 && RodProfile.ColorDistance(rod.BoxColor1, rod.BoxColor2) > 45.0;
+            // Solid bright/pastel bars (non-dual-edge, e.g. Default UI & Fabulous Rod) can dim down to 0.30x;
+            // keep Dual-Edge hollow bars (like Astraeus Serenade) at standard 0.46x so dark hollow interiors never fake a border!
+            bool b1Bright = !hasDistinctDualEdges && excludeTrackFromBox && (b1r + b1g + b1b) >= 360;
+            bool b2Bright = !hasDistinctDualEdges && useB2 && excludeTrackFromBox && (b2r + b2g + b2b) >= 360;
+            bool b3Bright = !hasDistinctDualEdges && useB3 && excludeTrackFromBox && (b3r + b3g + b3b) >= 360;
+            // If TargetLine color is close to any BoxColor (e.g. Fabulous Rod pastel pink #E8C1D1 vs #FFE3F5),
+            // disambiguate pixels so the control bar itself NEVER pollutes TargetLine hits!
+            bool targetCloseToBox =
+                RodProfile.ColorDistance(rod.TargetLineColor, rod.BoxColor1) < 95.0
+                || (useB2 && RodProfile.ColorDistance(rod.TargetLineColor, rod.BoxColor2) < 95.0)
+                || (useB3 && RodProfile.ColorDistance(rod.TargetLineColor, rod.BoxColor3) < 95.0);
+
+            // Rod Palette Hue Envelope for universal Foreign-VFX Slash Rejection:
+            // If a rod's palette is NOT vivid red/green/blue (e.g. Fabulous Rod or Default UI), vivid foreign-hue
+            // slash overlays (Rage/Peppermint RED slashes, Trident/Piercing DARK BLUE slashes, Spooky GREEN slashes)
+            // are cleanly masked out BEFORE box/target tracking so slashes NEVER hijack or split the control bar!
+            bool rodHasRed, rodHasGreen, rodHasBlue;
+            ComputeRodHueEnvelope(rod, out rodHasRed, out rodHasGreen, out rodHasBlue);
+
+            var targetColHits = new int[w];
+            var targetTopHits = hasDistinctDualEdges ? new int[w] : null;
+            var targetBotHits = hasDistinctDualEdges ? new int[w] : null;
+            var boxColHits = new int[w];
+            var box1ColHits = hasDistinctDualEdges ? new int[w] : null;
+            var box2ColHits = hasDistinctDualEdges ? new int[w] : null;
+            var arrowColHits = new int[w];
+            var trackColHits = new int[w];
+            var vfxColHits = new int[w];
+            bool targetNotPurple = (tb <= tr + 10);
+            int topBandEnd = Math.Max(2, h / 3);
+            int botBandStart = Math.Min(h - 2, (h * 2) / 3);
+
+            int targetTotal = 0;
+            int boxTotal = 0;
+            int arrowTotal = 0;
+
+            for (int y = 0; y < h; y++)
+            {
+                int rowOff = y * stride;
+                for (int x = 0; x < w; x++)
+                {
+                    int idx = rowOff + x * bpp;
+                    byte pb = buf[idx];
+                    byte pg = buf[idx + 1];
+                    byte pr = buf[idx + 2];
+
+                    if (IsForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue))
+                    {
+                        vfxColHits[x]++;
+                        continue;
+                    }
+
+                    bool isTrackLike = hasTrackColor && MatchColorAdaptive(pr, pg, pb, kr, kg, kb, 16, allowDim, false, false, 0);
+                    if (isTrackLike) trackColHits[x]++;
+
+                    bool hitB1 = !(excludeTrackFromBox && isTrackLike) && MatchColorAdaptive(pr, pg, pb, b1r, b1g, b1b, bTol, allowDim, true, b1Bright, trackSum);
+                    bool hitB2 = useB2 && !(excludeTrackFromBox && isTrackLike) && MatchColorAdaptive(pr, pg, pb, b2r, b2g, b2b, bTol, allowDim, true, b2Bright, trackSum);
+                    bool hitB3 = useB3 && !(excludeTrackFromBox && isTrackLike) && MatchColorAdaptive(pr, pg, pb, b3r, b3g, b3b, bTol, allowDim, true, b3Bright, trackSum);
+                    bool hitAnyBox = hitB1 || hitB2 || hitB3;
+
+                    bool isTrackExactForTarget = excludeTrackFromTarget
+                        && Math.Abs(pr - kr) <= 10 && Math.Abs(pg - kg) <= 10 && Math.Abs(pb - kb) <= 10;
+                    bool isPurpleGlowArtifact = hasDistinctDualEdges && targetNotPurple && (pb > pr + 14);
+                    bool hitTarget = !isTrackExactForTarget && !isPurpleGlowArtifact
+                        && MatchColorAdaptive(pr, pg, pb, tr, tg, tb, tTol, allowDim, false, false, 0);
+
+                    // Exclusive Target-vs-Box competition when rod colors are close (e.g. pastel pink bar + rose line):
+                    // assign ambiguous pixels strictly to whichever swatch is closer in dimmed chromaticity!
+                    if (hitAnyBox && hitTarget && targetCloseToBox)
+                    {
+                        double dTarget = ChromaticityDistance(pr, pg, pb, tr, tg, tb);
+                        double dBox = ChromaticityDistance(pr, pg, pb, b1r, b1g, b1b);
+                        if (useB2)
+                        {
+                            double d2 = ChromaticityDistance(pr, pg, pb, b2r, b2g, b2b);
+                            if (d2 < dBox) dBox = d2;
+                        }
+                        if (useB3)
+                        {
+                            double d3 = ChromaticityDistance(pr, pg, pb, b3r, b3g, b3b);
+                            if (d3 < dBox) dBox = d3;
+                        }
+                        if (dTarget + 3.0 < dBox)
+                            hitAnyBox = false;
+                        else
+                            hitTarget = false;
+                    }
+
+                    if (hitAnyBox)
+                    {
+                        boxColHits[x]++;
+                        boxTotal++;
+                        if (hasDistinctDualEdges)
+                        {
+                            if (hitB1) box1ColHits[x]++;
+                            if (hitB2) box2ColHits[x]++;
+                        }
+                    }
+
+                    if (hitTarget)
+                    {
+                        targetColHits[x]++;
+                        targetTotal++;
+                        if (hasDistinctDualEdges)
+                        {
+                            if (y < topBandEnd) targetTopHits[x]++;
+                            else if (y >= botBandStart) targetBotHits[x]++;
+                        }
+                    }
+
+                    if (useArrow && MatchColorAdaptive(pr, pg, pb, ar, ag, ab, aTol, allowDim, false, false, 0))
+                    {
+                        arrowColHits[x]++;
+                        arrowTotal++;
+                    }
+                }
+            }
+
+            res.TargetPixelCount = targetTotal;
+            res.BoxPixelCount = boxTotal;
+            res.ArrowPixelCount = arrowTotal;
+
+            // Forgiving vertical column threshold (capped at 5px so tall/padded FishArea boxes NEVER drop thin bars!)
+            int minColHeight = Math.Max(2, Math.Min(5, h / 8));
+
+            int trackCols = 0;
+            for (int x = 0; x < w; x++)
+            {
+                if (trackColHits[x] >= minColHeight) trackCols++;
+            }
+            res.TrackCoverage = w > 0 ? (double)trackCols / w : 0.0;
+
+            // 1. SLIDER BOX:
+            //    (a) Standard solid-fill ColorCluster (bridges both Target Line AND foreign-VFX slash crossings!)
+            //    (b) Dual-Edge Span (works for hollow/dark-interior Custom UIs like Astraeus Serenade where
+            //        BoxColor1 is the left border/< chevron and BoxColor2 is the right border/> chevron!)
+            int centerGapBridge = Math.Max(18, w / 36);
+            int vfxGapBridge = Math.Max(42, w / 16);
+            int vfxColThreshold = Math.Max(2, h / 4);
+            int runLeft = 0, runRight = 0, runPixels = 0;
+            int runLen = 0;
+            bool boxFromColor = false;
+            bool isDualEdgeBar = false;
+
+            if (FindLargestHorizontalRun(boxColHits, minColHeight, centerGapBridge, vfxColHits, vfxColThreshold, vfxGapBridge, out runLeft, out runRight, out runPixels))
+            {
+                int candidateLen = runRight - runLeft + 1;
+                // Require genuine bar density AND solid vertical fill (>=34% of strip height) so thin diagonal
+                // same-color slashes ('\' / '/') on the track NEVER fake a solid control bar when the real bar is dimmed!
+                int minRunPx = (hasTrackColor && res.TrackCoverage < 0.12)
+                    ? Math.Max(120, minColHeight * 24)
+                    : Math.Max(40, minColHeight * 10);
+                int minRunLen = (hasTrackColor && res.TrackCoverage < 0.12) ? 40 : 14;
+                double avgColFill = candidateLen > 0 ? (double)runPixels / candidateLen : 0.0;
+                double minSolidFill = hasDistinctDualEdges ? (double)minColHeight : Math.Max(4.0, h * 0.34);
+                if (candidateLen >= minRunLen && candidateLen <= (int)(w * 0.94) && runPixels >= minRunPx && avgColFill >= minSolidFill)
+                {
+                    runLen = candidateLen;
+                    res.BoxFound = true;
+                    boxFromColor = true;
+                    res.BoxLeftX = runLeft;
+                    res.BoxRightX = runRight;
+                    res.BoxLengthPx = runLen;
+                    res.BoxCenterX = (runLeft + runRight) * 0.5;
+                    res.BoxPixelCount = runPixels;
+                    res.TrackingMode = "ColorCluster";
+                }
+            }
+
+            if (hasDistinctDualEdges)
+            {
+                // Vertical border lines on hollow Custom UIs span almost full bar height (>= 45% of h, min 4px)
+                int minEdgeH = Math.Max(4, (int)(h * 0.45));
+                int b1Min = -1, b1Max = -1, b2Min = -1, b2Max = -1;
+                int b1Px = 0, b2Px = 0;
+                for (int x = 0; x < w; x++)
+                {
+                    if (box1ColHits[x] >= minEdgeH)
+                    {
+                        if (b1Min < 0) b1Min = x;
+                        b1Max = x;
+                        b1Px += box1ColHits[x];
+                    }
+                    if (box2ColHits[x] >= minEdgeH)
+                    {
+                        if (b2Min < 0) b2Min = x;
+                        b2Max = x;
+                        b2Px += box2ColHits[x];
+                    }
+                }
+
+                // Fallback: if thin vertical border was slightly dimmed/anti-aliased, accept >= minColHeight
+                if (b1Min < 0 || b2Min < 0)
+                {
+                    for (int x = 0; x < w; x++)
+                    {
+                        if (b1Min < 0 && box1ColHits[x] >= minColHeight) { b1Min = x; b1Max = x; b1Px += box1ColHits[x]; }
+                        else if (box1ColHits[x] >= minColHeight && b1Px < 60) { b1Max = x; b1Px += box1ColHits[x]; }
+                        if (box2ColHits[x] >= minColHeight)
+                        {
+                            if (b2Min < 0) b2Min = x;
+                            b2Max = x;
+                            b2Px += box2ColHits[x];
+                        }
+                    }
+                }
+
+                if (b1Min >= 0 && b2Min >= 0)
+                {
+                    int dualLeft = Math.Min(b1Min, b2Min);
+                    int dualRight = Math.Max(b1Max, b2Max);
+                    int dualLen = dualRight - dualLeft + 1;
+                    // Only treat as a hollow Dual-Edge bar when solid ColorCluster only caught a tiny chevron (<75px),
+                    // preventing solid multi-color bars (e.g. 200px solid gold+violet) from stretching to stray specks!
+                    if (runLen < 75 && dualLen >= 60 && dualLen <= (int)(w * 0.94) && dualLen > runLen * 1.45)
+                    {
+                        // Snap outward to thin 1-2px bright vertical outer borders if chevron was detected ~25px inside the border
+                        dualLeft = SnapToOuterVerticalBorder(buf, w, h, stride, bpp, dualLeft, -1, 34);
+                        dualRight = SnapToOuterVerticalBorder(buf, w, h, stride, bpp, dualRight, +1, 34);
+                        dualLen = dualRight - dualLeft + 1;
+
+                        res.BoxFound = true;
+                        boxFromColor = true;
+                        isDualEdgeBar = true;
+                        res.BoxLeftX = dualLeft;
+                        res.BoxRightX = dualRight;
+                        res.BoxLengthPx = dualLen;
+                        res.BoxCenterX = (dualLeft + dualRight) * 0.5;
+                        res.BoxPixelCount = Math.Max(boxTotal, b1Px + b2Px);
+                        res.TrackingMode = "DualEdgeSpan";
+                    }
+                }
+                else if (runLen < 75 && res.TrackCoverage >= 0.25 && _estimatedBoxLength >= 80.0 && (b1Min >= 0 || b2Min >= 0) && runLen < _estimatedBoxLength * 0.45)
+                {
+                    // Single visible border near a wall (other border momentarily off-edge): infer full box span from learned width!
+                    int snappedLeft = b1Min >= 0 ? SnapToOuterVerticalBorder(buf, w, h, stride, bpp, b1Min, -1, 34) : -1;
+                    int snappedRight = b2Max >= 0 ? SnapToOuterVerticalBorder(buf, w, h, stride, bpp, b2Max, +1, 34) : -1;
+                    int left = snappedLeft >= 0 ? snappedLeft : Math.Max(0, (int)Math.Round(snappedRight - _estimatedBoxLength));
+                    int right = snappedLeft >= 0 ? Math.Min(w - 1, (int)Math.Round(snappedLeft + _estimatedBoxLength)) : snappedRight;
+                    if (right - left >= 60)
+                    {
+                        res.BoxFound = true;
+                        boxFromColor = true;
+                        isDualEdgeBar = true;
+                        res.BoxLeftX = left;
+                        res.BoxRightX = right;
+                        res.BoxLengthPx = right - left + 1;
+                        res.BoxCenterX = (left + right) * 0.5;
+                        res.BoxPixelCount = Math.Max(boxTotal, b1Px + b2Px);
+                        res.TrackingMode = "DualEdgeInferred";
+                    }
+                }
+            }
+            else if (!res.BoxFound && runLen < 45 && res.TrackCoverage >= 0.30)
+            {
+                // Same-Color Hollow Dual-Edge fallback: tracks hollow bordered bars whose left & right borders
+                // share one color (BoxColor1) with a dark track-colored interior!
+                int minEdgeH = Math.Max(4, (int)(h * 0.48));
+                int edgeL = -1, edgeR = -1;
+                int edgePx = 0;
+                for (int x = 0; x < w; x++)
+                {
+                    if (boxColHits[x] >= minEdgeH)
+                    {
+                        if (edgeL < 0) edgeL = x;
+                        edgeR = x;
+                        edgePx += boxColHits[x];
+                    }
+                }
+                if (edgeL >= 0 && edgeR > edgeL)
+                {
+                    int span = edgeR - edgeL + 1;
+                    if (span >= 60 && span <= (int)(w * 0.94))
+                    {
+                        int innerStart = edgeL + 14;
+                        int innerEnd = edgeR - 14;
+                        int innerTrackCols = 0;
+                        int innerTotal = Math.Max(1, innerEnd - innerStart + 1);
+                        if (innerEnd > innerStart)
+                        {
+                            for (int x = innerStart; x <= innerEnd; x++)
+                            {
+                                if (trackColHits[x] >= minColHeight) innerTrackCols++;
+                            }
+                        }
+                        if (innerEnd > innerStart && (double)innerTrackCols / innerTotal >= 0.45)
+                        {
+                            res.BoxFound = true;
+                            boxFromColor = true;
+                            isDualEdgeBar = true;
+                            res.BoxLeftX = edgeL;
+                            res.BoxRightX = edgeR;
+                            res.BoxLengthPx = span;
+                            res.BoxCenterX = (edgeL + edgeR) * 0.5;
+                            res.BoxPixelCount = Math.Max(boxTotal, edgePx);
+                            res.TrackingMode = "HollowDualEdge";
+                        }
+                    }
+                }
+            }
+
+            if (res.BoxFound && boxFromColor)
+            {
+                if (_estimatedBoxLength <= 1.0)
+                    _estimatedBoxLength = res.BoxLengthPx;
+                else
+                    _estimatedBoxLength = _estimatedBoxLength * 0.75 + res.BoxLengthPx * 0.25;
+
+                _lastKnownBoxCenterX = res.BoxCenterX;
+                _hasKnownBoxCenter = true;
+                _lastBoxTimestampSec = nowSec;
+                _boxJumpConfirmCount = 0;
+            }
+
+            // 1c. SELF-CALIBRATING MEDIAN CONTRAST BOX (runs BEFORE TargetLine & BEFORE ArrowFallback!):
+            //     Uses per-column median RGB (naturally erases diagonal slashes!) + foreign-VFX pixel masking +
+            //     live darkest-35% track baseline so it tracks:
+            //      - Semi-transparent dimmed bars that absorb background tint (Fabulous #4F4D47, Ruinous brown, Trident green)
+            //      - Glowing buff tracks (Fabulous 3-slash lilac aura where track glows #4F4B5A!)
+            //      - Thick red/blue/green Rage/Peppermint/Piercing slashes cutting straight across the bar or track!
+            bool canRunContrastBox = !res.BoxFound && (
+                (allowContrastFallback && (rod.UseContrastFallback || (hasTrackColor && res.TrackCoverage >= 0.20)))
+                || (!allowContrastFallback && rod.UseContrastFallback && res.TrackCoverage >= 0.35));
+            if (canRunContrastBox)
+            {
+                bool requireTrackLikeBg = res.TrackCoverage < 0.15;
+                int cl, cr;
+                if (FindAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rod.TrackColor,
+                    rodHasRed, rodHasGreen, rodHasBlue, requireTrackLikeBg, out cl, out cr))
+                {
+                    int len = cr - cl + 1;
+                    int minContrastLen = allowContrastFallback ? 24 : 40;
+                    if (len >= minContrastLen && len <= (int)(w * 0.90))
+                    {
+                        double candCenter = (cl + cr) * 0.5;
+                        // Anti-teleport guard during active FISHING: reject 1-2 frame slash/flash jumps > 16% width!
+                        bool acceptContrastBox = true;
+                        if (allowContrastFallback && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.12)
+                        {
+                            double jumpPx = Math.Abs(candCenter - _lastKnownBoxCenterX);
+                            double maxJump = Math.Max(95.0, w * 0.16);
+                            if (jumpPx > maxJump)
+                            {
+                                if (_boxJumpConfirmCount > 0 && Math.Abs(candCenter - _pendingBoxJumpX) <= 35.0)
+                                    _boxJumpConfirmCount++;
+                                else
+                                {
+                                    _boxJumpConfirmCount = 1;
+                                    _pendingBoxJumpX = candCenter;
+                                }
+                                if (_boxJumpConfirmCount < 3)
+                                    acceptContrastBox = false;
+                            }
+                            else
+                            {
+                                _boxJumpConfirmCount = 0;
+                            }
+                        }
+
+                        if (acceptContrastBox)
+                        {
+                            res.BoxFound = true;
+                            res.BoxLeftX = cl;
+                            res.BoxRightX = cr;
+                            res.BoxLengthPx = len;
+                            res.BoxCenterX = candCenter;
+                            res.BoxPixelCount = Math.Max(res.BoxPixelCount, len * Math.Max(2, h / 4));
+                            res.TrackingMode = allowContrastFallback ? "ContrastFallback" : "TrackAnchoredContrast";
+                            _estimatedBoxLength = _estimatedBoxLength <= 1.0 ? len : (_estimatedBoxLength * 0.7 + len * 0.3);
+                            _lastKnownBoxCenterX = res.BoxCenterX;
+                            _hasKnownBoxCenter = true;
+                            _lastBoxTimestampSec = nowSec;
+                            _boxJumpConfirmCount = 0;
+                        }
+                    }
+                }
+            }
+
+            // 1d. DIMMED HOLLOW DUAL-EDGE CONTRAST FALLBACK:
+            //     Tracks dimmed (35-63% brightness) hollow bordered bars whose thin left & right borders match in color
+            //     and frame a dark track-colored interior (when ColorCluster & solid ContrastBox both miss!).
+            if (!res.BoxFound && allowContrastFallback && res.TrackCoverage >= 0.35 && hasTrackColor)
+            {
+                int hl, hr;
+                if (FindContrastHollowDualEdge(buf, w, h, stride, bpp, rod.TrackColor, trackColHits, minColHeight,
+                    rodHasRed, rodHasGreen, rodHasBlue, out hl, out hr))
+                {
+                    int hLen = hr - hl + 1;
+                    res.BoxFound = true;
+                    isDualEdgeBar = true;
+                    res.BoxLeftX = hl;
+                    res.BoxRightX = hr;
+                    res.BoxLengthPx = hLen;
+                    res.BoxCenterX = (hl + hr) * 0.5;
+                    res.BoxPixelCount = Math.Max(res.BoxPixelCount, h * 12);
+                    res.TrackingMode = "HollowContrast";
+                    _estimatedBoxLength = _estimatedBoxLength <= 1.0 ? hLen : (_estimatedBoxLength * 0.7 + hLen * 0.3);
+                    _lastKnownBoxCenterX = res.BoxCenterX;
+                    _hasKnownBoxCenter = true;
+                    _lastBoxTimestampSec = nowSec;
+                    _boxJumpConfirmCount = 0;
+                }
+            }
+
+            // 2. TARGET LINE:
+            //    CRITICAL EMPTY-SCREEN GUARD: A real fish target line CANNOT exist floating on empty water/background
+            //    with ZERO slider box AND ZERO track bar (<12% coverage). Suppressing it eliminates phantom target lines
+            //    in Live Tracking Monitor and guarantees catch-end detection immediately exits FISHING to Auto-Cast!
+            bool barContextExists = res.BoxFound || res.TrackCoverage >= 0.12;
+            if (isDualEdgeBar)
+            {
+                int bl = (int)Math.Round(res.BoxLeftX);
+                int br = (int)Math.Round(res.BoxRightX);
+                int minEndCap = Math.Max(2, h / 12);
+                for (int x = 0; x < w; x++)
+                {
+                    if (Math.Abs(x - bl) <= 7 || Math.Abs(x - br) <= 7)
+                        targetColHits[x] = 0;
+                    else if (box1ColHits != null && box2ColHits != null &&
+                        ((x > bl && x < bl + 46 && box1ColHits[x] >= 2) || (x < br && x > br - 46 && box2ColHits[x] >= 2)))
+                        targetColHits[x] = 0;
+                    // Reject middle-only decorative stars/flares: real vertical fish target line spans BOTH top and bottom thirds!
+                    else if (targetTopHits != null && targetBotHits != null &&
+                        (targetTopHits[x] < minEndCap || targetBotHits[x] < minEndCap))
+                        targetColHits[x] = 0;
+                }
+            }
+
+            double bestTargetX;
+            int bestTargetMass;
+            // On Dual-Edge bars require stronger vertical coverage for color match so faint glow/chevron speckles don't steal it.
+            // Pass rejectRunWiderThan = 26 so a wide 150-300px slider bar matching TargetLineColor NEVER fakes a thin fish target line!
+            int targetMinH = isDualEdgeBar ? Math.Max(minColHeight + 2, (int)(h * 0.35)) : minColHeight;
+            if (barContextExists && FindBestColumnCluster(targetColHits, targetMinH, 14, out bestTargetX, out bestTargetMass, 26))
+            {
+                res.TargetFound = true;
+                res.TargetLineX = bestTargetX;
+                res.TargetPixelCount = bestTargetMass;
+                _lastKnownTargetX = bestTargetX;
+                _hasKnownTarget = true;
+                _lastTargetTimestampSec = nowSec;
+                _targetJumpConfirmCount = 0;
+            }
+            else if (barContextExists)
+            {
+                // Smart Anchored Contrast Target Line (slash-proof: ignores foreign-VFX pixels & requires BOTH top+bottom half verticality!):
+                bool boxAnchored = res.BoxFound && res.BoxPixelCount >= 30 && (allowContrastFallback || res.TrackCoverage >= 0.20);
+                bool trackAnchored = res.TrackCoverage >= 0.32 && rod.UseContrastFallback;
+                if (boxAnchored || trackAnchored || (allowContrastFallback && rod.UseContrastFallback))
+                {
+                    double contrastX;
+                    double minContrast = (boxAnchored || trackAnchored) ? 20.0 : 38.0;
+                    int skipEdge1 = res.BoxFound ? (int)Math.Round(res.BoxLeftX) : -999;
+                    int skipEdge2 = res.BoxFound ? (int)Math.Round(res.BoxRightX) : -999;
+                    double preferX = (allowContrastFallback && _hasKnownTarget && (nowSec - _lastTargetTimestampSec) < 0.30)
+                        ? _lastKnownTargetX : -1.0;
+                    if (FindContrastTargetLine(buf, w, h, stride, bpp, minContrast, skipEdge1, skipEdge2,
+                        isDualEdgeBar, box1ColHits, box2ColHits, rodHasRed, rodHasGreen, rodHasBlue, preferX, out contrastX))
+                    {
+                        // Single-frame slash-tip teleport guard during active FISHING:
+                        // Slashed fish are STUNNED stationary, so a >22% width 1-frame jump in ContrastFallback needs 2-frame confirmation!
+                        bool acceptTarget = true;
+                        if (allowContrastFallback && _hasKnownTarget && (nowSec - _lastTargetTimestampSec) < 0.07)
+                        {
+                            double tJump = Math.Abs(contrastX - _lastKnownTargetX);
+                            if (tJump > Math.Max(140.0, w * 0.22))
+                            {
+                                if (_targetJumpConfirmCount > 0 && Math.Abs(contrastX - _pendingTargetJumpX) <= 40.0)
+                                    _targetJumpConfirmCount++;
+                                else
+                                {
+                                    _targetJumpConfirmCount = 1;
+                                    _pendingTargetJumpX = contrastX;
+                                }
+                                if (_targetJumpConfirmCount < 2)
+                                    acceptTarget = false;
+                            }
+                            else
+                            {
+                                _targetJumpConfirmCount = 0;
+                            }
+                        }
+
+                        if (acceptTarget)
+                        {
+                            res.TargetFound = true;
+                            res.TargetLineX = contrastX;
+                            res.TargetPixelCount = Math.Max(res.TargetPixelCount, Math.Max(8, h / 2));
+                            if (!boxFromColor && trackAnchored && res.TrackingMode == "None")
+                                res.TrackingMode = "TrackAnchoredContrast";
+                            else if (boxFromColor && boxAnchored && !isDualEdgeBar)
+                                res.TrackingMode = "BoxAnchoredContrast";
+                            else if (!isDualEdgeBar && res.TrackingMode == "None")
+                                res.TrackingMode = "ContrastFallback";
+                            _lastKnownTargetX = contrastX;
+                            _hasKnownTarget = true;
+                            _lastTargetTimestampSec = nowSec;
+                            _targetJumpConfirmCount = 0;
+                        }
+                    }
+                }
+            }
+
+            // 3. ARROW FALLBACK (strict last-resort ONLY if BOTH ColorCluster AND AdaptiveContrastSliderBox missed!):
+            //    Reject wide dimmed-box floods (arrowActiveCols > 48px) AND reject single-frame teleports!
+            if (useArrow && arrowTotal > 0)
+            {
+                int arrowActiveCols = 0;
+                for (int x = 0; x < w; x++)
+                {
+                    if (arrowColHits[x] >= 2) arrowActiveCols++;
+                }
+                int maxRealArrowCols = Math.Max(48, w / 10);
+                if (arrowActiveCols <= maxRealArrowCols)
+                {
+                    double ax;
+                    int amass;
+                    if (FindBestColumnCluster(arrowColHits, 1, 18, out ax, out amass, 32))
+                    {
+                        res.ArrowFound = true;
+                        res.ArrowCenterX = ax;
+
+                        if (!res.BoxFound)
+                        {
+                            if (_hasLastArrowX && isHoldingNow != _lastArrowHoldState)
+                            {
+                                double measured = Math.Abs(ax - _lastArrowX);
+                                if (measured >= 16.0 && measured <= w * 0.85)
+                                    _estimatedBoxLength = _estimatedBoxLength <= 1.0 ? measured : (_estimatedBoxLength * 0.6 + measured * 0.4);
+                            }
+                            _lastArrowX = ax;
+                            _hasLastArrowX = true;
+                            _lastArrowHoldState = isHoldingNow;
+
+                            double estLen = _estimatedBoxLength > 10.0 ? _estimatedBoxLength : Math.Max(40.0, w * (rod.ControlWidthPercent / 100.0));
+                            double left = isHoldingNow ? Math.Max(0, ax - estLen) : ax;
+                            double right = Math.Min(w - 1, left + estLen);
+                            double candCenter = (left + right) * 0.5;
+                            bool allowArrow = !(_hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.20
+                                && Math.Abs(candCenter - _lastKnownBoxCenterX) > Math.Max(95.0, w * 0.16));
+                            if (allowArrow)
+                            {
+                                res.BoxFound = true;
+                                res.BoxLeftX = left;
+                                res.BoxRightX = right;
+                                res.BoxLengthPx = right - left;
+                                res.BoxCenterX = candCenter;
+                                res.BoxPixelCount = Math.Max(res.BoxPixelCount, (int)estLen * 2);
+                                res.TrackingMode = "ArrowFallback";
+                                _lastKnownBoxCenterX = res.BoxCenterX;
+                                _hasKnownBoxCenter = true;
+                                _lastBoxTimestampSec = nowSec;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. SHORT CONTINUITY CACHE DURING ACTIVE FISHING ONLY:
+            // Bridges brief slash/particle occlusions (0.10-0.30s stun bursts!) WHILE the fishing bar/track is still on screen!
+            // If BOTH Box and Track vanished completely (catch ended), NEVER keep stale cached boxes/targets alive!
+            if (allowContrastFallback && (res.BoxFound || res.TrackCoverage >= 0.15))
+            {
+                if (!res.BoxFound && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.35)
+                {
+                    double estLen = _estimatedBoxLength > 10.0 ? _estimatedBoxLength : w * (rod.ControlWidthPercent / 100.0);
+                    res.BoxFound = true;
+                    res.BoxIsCached = true;
+                    res.BoxCenterX = _lastKnownBoxCenterX;
+                    res.BoxLengthPx = estLen;
+                    res.BoxLeftX = Math.Max(0, _lastKnownBoxCenterX - estLen * 0.5);
+                    res.BoxRightX = Math.Min(w - 1, _lastKnownBoxCenterX + estLen * 0.5);
+                    res.TrackingMode = "Cached";
+                }
+
+                if (!res.TargetFound && res.BoxFound && _hasKnownTarget && (nowSec - _lastTargetTimestampSec) < 0.30)
+                {
+                    double dtMissing = Math.Max(0.0, nowSec - _lastTargetTimestampSec);
+                    // Slashed fish are stunned stationary, so damp velocity extrapolation gently (0.35x)
+                    double extrapX = _lastKnownTargetX + _filteredTargetVel * dtMissing * 0.35;
+                    res.TargetFound = true;
+                    res.TargetIsCached = true;
+                    res.TargetLineX = Math.Max(0.0, Math.Min(w - 1.0, extrapX));
+                }
+            }
+
+            return res;
+        }
+
+        private void AnalyzeOnirifalxGradient(byte[] buffer, int stride, int bpp, double nowSec, bool allowDimRecovery, TrackingFrameResult frame)
+        {
+            int width = frame.FrameWidth;
+            int height = frame.FrameHeight;
+            var body = new int[width];
+            var dimBody = allowDimRecovery ? new int[width] : null;
+            var light = new int[width];
+            var dimLight = allowDimRecovery ? new int[width] : null;
+            var shade = new int[width];
+            var dimShade = allowDimRecovery ? new int[width] : null;
+            var vfxCol = new int[width];
+            var target = new int[width];
+            var targetUpper = new int[width];
+            var targetLower = new int[width];
+            int columnMin = Math.Max(3, height * 35 / 100);
+            int targetMin = Math.Max(4, height * 42 / 100);
+            bool recentTarget = _hasKnownTarget && nowSec - _lastTargetTimestampSec < 0.14;
+            bool recentBox = _hasKnownBoxCenter && nowSec - _lastBoxTimestampSec < 0.35;
+            for (int x = 0; x < width; x++)
+            {
+                int top = 0, bottom = 0;
+                for (int y = 0; y < height; y++)
+                {
+                    int offset = y * stride + x * bpp;
+                    int b = buffer[offset], g = buffer[offset + 1], r = buffer[offset + 2];
+                    // Foreign-hue slash VFX (Rage/Peppermint vivid RED, Spooky vivid GREEN) never belong to Onirifalx's blue bar
+                    if ((r - Math.Max(g, b) >= 58 && r >= 115) || (g - Math.Max(r, b) >= 54 && g >= 110))
+                    {
+                        vfxCol[x]++;
+                        continue;
+                    }
+                    int greenDelta = g - r, blueDelta = b - g;
+                    // The gradient shifts from a bright blue plateau to a darker blue
+                    // at the right edge. Require its color relationship through the strip.
+                    if (r >= 83 && g >= 113 && b >= 159 &&
+                        greenDelta >= 25 && greenDelta <= 49 && blueDelta >= 19 && blueDelta <= 61 &&
+                        Math.Abs(greenDelta * 10 - (r + 200)) < 115 &&
+                        Math.Abs(blueDelta * 10 - (820 - 3 * r)) < 95)
+                    {
+                        body[x]++;
+                        if (r > 151 && g > 187 && b > 215) light[x]++;
+                        if (r < 147 && g < 191) shade[x]++;
+                    }
+                    else if (allowDimRecovery && recentBox && r >= 46 && g >= 64 && b >= 92 &&
+                        greenDelta >= 12 && greenDelta <= 48 && blueDelta >= 10 && blueDelta <= 58 && (b - r) >= 28)
+                    {
+                        dimBody[x]++;
+                        if (b >= 135 && g >= 108) dimLight[x]++;
+                        if (b < 145) dimShade[x]++;
+                    }
+                    if (Math.Max(r, Math.Max(g, b)) < 30)
+                    {
+                        if (y < height / 3) top++;
+                        if (y >= height * 2 / 3) bottom++;
+                        target[x]++;
+                    }
+                }
+                targetUpper[x] = top;
+                targetLower[x] = bottom;
+            }
+
+            int vfxThresh = Math.Max(2, height / 4);
+            int vfxBridge = Math.Max(42, width / 16);
+            int normalBridge = Math.Max(12, width * 21 / 776);
+            int left, right, pixels;
+            bool usedDimPass = false;
+            bool foundRun = FindLargestHorizontalRun(body, columnMin, normalBridge,
+                vfxCol, vfxThresh, vfxBridge, out left, out right, out pixels);
+            if (!foundRun && allowDimRecovery && recentBox)
+            {
+                foundRun = FindLargestHorizontalRun(dimBody, columnMin, normalBridge,
+                    vfxCol, vfxThresh, vfxBridge, out left, out right, out pixels);
+                usedDimPass = foundRun;
+            }
+            if (!foundRun) return;
+
+            int span = right - left + 1;
+            if (span < Math.Max(20, width / 10) || span > width * 0.86) return;
+            var useLight = usedDimPass ? dimLight : light;
+            var useShade = usedDimPass ? dimShade : shade;
+            int lightCount = 0, shadeCount = 0;
+            double lightSum = 0, shadeSum = 0;
+            for (int x = left; x <= right; x++)
+            {
+                if (useLight[x] >= columnMin) { lightCount++; lightSum += x; }
+                if (useShade[x] >= columnMin) { shadeCount++; shadeSum += x; }
+            }
+
+            int edgeMargin = Math.Max(3, width / 155);
+            bool leftClipped = left <= edgeMargin;
+            bool rightClipped = right >= width - 1 - edgeMargin;
+            bool recentWidth = _estimatedBoxLength > 0 && nowSec - _lastBoxTimestampSec < 0.28;
+            bool clipped = recentWidth && span < _estimatedBoxLength * 0.97 && (leftClipped || rightClipped);
+            bool fullGradient = lightCount >= Math.Max(5, span * 0.20) && shadeCount >= Math.Max(4, span * 0.12)
+                && shadeSum / shadeCount - lightSum / lightCount >= span * 0.28;
+            if (!fullGradient && !(clipped && lightCount >= span * 0.28 && rightClipped)) return;
+            if (!clipped && recentWidth && Math.Abs(span - _estimatedBoxLength) > _estimatedBoxLength * 0.24)
+                return;
+
+            frame.BoxFound = true;
+            frame.BoxLeftX = clipped && leftClipped ? right - _estimatedBoxLength + 1 : left;
+            frame.BoxRightX = clipped && rightClipped ? left + _estimatedBoxLength - 1 : right;
+            frame.BoxCenterX = (frame.BoxLeftX + frame.BoxRightX) * 0.5;
+            frame.BoxLengthPx = frame.BoxRightX - frame.BoxLeftX + 1;
+            frame.BoxPixelCount = pixels;
+            frame.TrackingMode = usedDimPass ? "OnirifalxDimmed" : "OnirifalxGradient";
+            if (!clipped)
+                _estimatedBoxLength = recentWidth ? 0.92 * _estimatedBoxLength + 0.08 * span : span;
+            _lastKnownBoxCenterX = frame.BoxCenterX;
+            _hasKnownBoxCenter = true;
+            _lastBoxTimestampSec = nowSec;
+
+            double targetX;
+            int mass;
+            int narrow = Math.Max(14, width / 42);
+            var straight = new int[width];
+            for (int x = 0; x < width; x++)
+            {
+                int bandHits = Math.Max(2, height / 8);
+                bool sameLine = recentTarget && Math.Abs(x - _lastKnownTargetX) <= width * 0.045;
+                if ((targetUpper[x] >= bandHits && targetLower[x] >= bandHits) ||
+                    (sameLine && target[x] >= height * 0.52))
+                    straight[x] = target[x];
+            }
+            bool targetFound = FindBestColumnCluster(straight, targetMin, Math.Max(8, width / 45),
+                out targetX, out mass, narrow);
+            if (!targetFound)
+            {
+                // During a slash, the top and bottom of the line can fall in different columns.
+                int columnFloor = Math.Max(3, targetMin / 2);
+                int bandFloor = Math.Max(4, height / 4);
+                int x0 = 0;
+                while (x0 < width)
+                {
+                    if (target[x0] < columnFloor) { x0++; continue; }
+                    int first = x0, hits = 0, upper = 0, lower = 0;
+                    double weighted = 0;
+                    while (x0 < width && target[x0] >= columnFloor)
+                    {
+                        hits += target[x0];
+                        upper += targetUpper[x0];
+                        lower += targetLower[x0];
+                        weighted += x0 * target[x0];
+                        x0++;
+                    }
+                    double center = weighted / hits;
+                    bool closeToLast = recentTarget && Math.Abs(center - _lastKnownTargetX) <= width * 0.045;
+                    if (x0 - first < 2 || x0 - first > narrow || hits <= mass) continue;
+                    if ((upper < bandFloor || lower < bandFloor) && !(closeToLast && hits > height * 2)) continue;
+                    targetFound = true;
+                    targetX = center;
+                    mass = hits;
+                }
+            }
+            if (targetFound)
+            {
+                frame.TargetFound = true;
+                frame.TargetLineX = targetX;
+                frame.TargetPixelCount = mass;
+                _hasKnownTarget = true;
+                _lastKnownTargetX = targetX;
+                _lastTargetTimestampSec = nowSec;
+            }
+        }
+
+        /// <summary>
+        /// Natural-Feel Center-Lock Predictive PD Controller:
+        ///  - Keeps the fish line safely centered inside the control bar
+        ///  - Uses smooth sustained hold/release when chasing, predictive braking before overshoot,
+        ///    and human-like rhythmic cadence (MinSwitchIntervalMs) when hovering at center — NO robotic 90Hz click spam!
+        /// </summary>
+        public PdControlOutput ComputePdControl(TrackingFrameResult frame, RodProfile rod, MacroConfig cfg,
+            double deltaTimeSec, bool currentHolding, double nowSec = 0.0)
+        {
+            var outp = new PdControlOutput { ShouldHold = currentHolding, ModeLabel = "Idle" };
+            if (frame == null || !frame.TargetFound || frame.TargetIsCached || !frame.BoxFound || frame.BoxIsCached)
+            {
+                ResetControlMotion();
+                outp.ShouldHold = false;
+                return outp;
+            }
+            if (_lastControlObservationSec > 0 && nowSec > 0)
+            {
+                deltaTimeSec = nowSec - _lastControlObservationSec;
+                if (deltaTimeSec > 0.085 || deltaTimeSec <= 0) ResetControlMotion();
+            }
+            _lastControlObservationSec = nowSec;
+
+            if (nowSec <= 0.0)
+                nowSec = _hasSwitchedOnce ? _lastSwitchTimestampSec + Math.Max(0.01, deltaTimeSec) : Math.Max(0.01, deltaTimeSec);
+            if (!_hasSwitchedOnce)
+            {
+                _lastSwitchTimestampSec = nowSec - 1.0;
+                _hasSwitchedOnce = true;
+            }
+            double sinceSwitchMs = Math.Max(0.0, (nowSec - _lastSwitchTimestampSec) * 1000.0);
+            outp.CurrentHoldDwellMs = (int)Math.Round(sinceSwitchMs);
+
+            double kp = (rod != null && rod.CustomKp > 0) ? rod.CustomKp : cfg.Kp;
+            double kd = (rod != null && rod.CustomKd > 0) ? rod.CustomKd : cfg.Kd;
+            double deadzone = Math.Max(0.4, cfg.DeadzonePx);
+            double clamp = Math.Max(deadzone + 5.0, (rod != null && rod.CustomPdClamp > 0) ? rod.CustomPdClamp : cfg.PdClamp);
+            double alpha = Math.Max(0.15, Math.Min(1.0, cfg.DerivativeSmoothing));
+            double baseMinSwitchMs = Math.Max(10.0, Math.Min(140.0, cfg.MinSwitchIntervalMs > 0 ? cfg.MinSwitchIntervalMs : 45.0));
+
+            // Raw center error: > 0 means fish line is to the RIGHT of control bar center -> need HOLD
+            double error = frame.TargetLineX - frame.BoxCenterX;
+            outp.ErrorPx = error;
+
+            // Update smoothed box & target velocities + online asymmetric bar acceleration estimator
+            double boxVelAlpha = Math.Max(0.68, alpha);
+            double rawBoxVel = 0.0;
+            double rawTgtVel = 0.0;
+            double boxLen = frame.BoxLengthPx > 10.0 ? frame.BoxLengthPx : frame.FrameWidth * 0.25;
+            double halfBox = boxLen * 0.5;
+            double boxLeftEdge = frame.BoxCenterX - halfBox;
+            double boxRightEdge = frame.BoxCenterX + halfBox;
+
+            if (_estAccelRight <= 1.0) _estAccelRight = Math.Max(550.0, frame.FrameWidth * 1.22);
+            if (_estAccelLeft <= 1.0) _estAccelLeft = Math.Max(550.0, frame.FrameWidth * 1.04);
+
+            if (deltaTimeSec > 0.002 && deltaTimeSec < 0.35)
+            {
+                if (_hasLastBoxCenterForVel)
+                {
+                    rawBoxVel = (frame.BoxCenterX - _lastBoxCenterForVel) / deltaTimeSec;
+                    _filteredBoxVel = boxVelAlpha * rawBoxVel + (1.0 - boxVelAlpha) * _filteredBoxVel;
+
+                    // Learn real per-rod / per-resolution bar acceleration online away from walls
+                    bool awayFromWalls = boxLeftEdge > 12.0 && boxRightEdge < frame.FrameWidth - 12.0;
+                    if (currentHolding == _prevHoldForAccel) _sameHoldRunFrames++;
+                    else { _sameHoldRunFrames = 0; _prevHoldForAccel = currentHolding; }
+
+                    if (_hasPrevRawBoxVel && awayFromWalls && _sameHoldRunFrames >= 4 && deltaTimeSec >= 0.005 && deltaTimeSec <= 0.06)
+                    {
+                        double rawAcc = (rawBoxVel - _prevRawBoxVel) / deltaTimeSec;
+                        if (currentHolding && rawAcc >= 420.0 && rawAcc <= 2600.0)
+                            _estAccelRight = Math.Max(550.0, Math.Min(2200.0, 0.86 * _estAccelRight + 0.14 * rawAcc));
+                        else if (!currentHolding && rawAcc <= -420.0 && rawAcc >= -2600.0)
+                            _estAccelLeft = Math.Max(550.0, Math.Min(2200.0, 0.86 * _estAccelLeft + 0.14 * (-rawAcc)));
+                    }
+                    _prevRawBoxVel = rawBoxVel;
+                    _hasPrevRawBoxVel = true;
+                }
+                if (_hasLastTargetXForVel)
+                {
+                    rawTgtVel = (frame.TargetLineX - _lastTargetXForVel) / deltaTimeSec;
+                    // Fast fish-dart tracking (0.62+ EMA) so sudden Mythic/Exotic reversals register immediately
+                    double tgtAlpha = Math.Max(0.62, alpha);
+                    _filteredTargetVel = tgtAlpha * rawTgtVel + (1.0 - tgtAlpha) * _filteredTargetVel;
+                }
+            }
+            else
+            {
+                _filteredBoxVel = 0.0;
+                _filteredTargetVel = 0.0;
+                _hasPrevRawBoxVel = false;
+                _sameHoldRunFrames = 0;
+            }
+            _lastBoxCenterForVel = frame.BoxCenterX;
+            _hasLastBoxCenterForVel = true;
+            _lastTargetXForVel = frame.TargetLineX;
+            _hasLastTargetXForVel = true;
+
+            // Boundary override ONLY when fish is genuinely pinned in the extreme wall zone (~6-8.5% edge)
+            // and the bar's actual edge isn't already resting against that wall (prevents premature right-wall slamming on wide bars!)
+            double wallZone = Math.Min(halfBox * Math.Min(0.75, cfg.BoundaryMarginFactor * 1.18), frame.FrameWidth * 0.085);
+            if (frame.TargetLineX < wallZone && boxLeftEdge > 6.0)
+            {
+                outp.ShouldHold = false;
+                outp.ControlSignal = -clamp;
+                outp.ModeLabel = "BoundaryLeft";
+                if (outp.ShouldHold != currentHolding) _lastSwitchTimestampSec = nowSec;
+                _filteredErrorRate *= 0.5;
+                _lastError = error;
+                _hasLastError = true;
+                return outp;
+            }
+            if (frame.TargetLineX > frame.FrameWidth - wallZone && boxRightEdge < frame.FrameWidth - 6.0)
+            {
+                outp.ShouldHold = true;
+                outp.ControlSignal = clamp;
+                outp.ModeLabel = "BoundaryRight";
+                if (outp.ShouldHold != currentHolding) _lastSwitchTimestampSec = nowSec;
+                _filteredErrorRate *= 0.5;
+                _lastError = error;
+                _hasLastError = true;
+                return outp;
+            }
+
+            // Kinetic-Energy-Budgeted Switching Curve + Predictive PD Controller:
+            //  - Uses the bar's TRUE physical stopping distance (v_box * |v_box| / (2 * 0.85 * learnedAccel))
+            //    without squaring fish velocity (prevents both phantom 500px opposing-fish brakes AND reckless
+            //    excess speed buildup before sudden Mythic/Exotic reversals!).
+            //  - Applies a soft Kinetic-Energy Speed Governor when the fish is already safely inside the bar
+            //    so the bar stays nimble and reverses in ~0.12s instead of slingshotting past the fish!
+            //  - Learns asymmetric rightward thrust (_estAccelRight) and leftward gravity (_estAccelLeft) online!
+            double clampedBoxVel = Math.Max(-1200.0, Math.Min(1200.0, _filteredBoxVel));
+            double clampedTgtVel = Math.Max(-900.0, Math.Min(900.0, _filteredTargetVel));
+            bool fishFleeing = (error * clampedTgtVel) > 0.0;
+
+            double brakeAccel = (clampedBoxVel >= 0.0 ? _estAccelLeft : _estAccelRight) * 0.85;
+            double brakingDist = (clampedBoxVel * Math.Abs(clampedBoxVel)) / (2.0 * brakeAccel);
+
+            double leadSec = fishFleeing ? 0.066 : 0.044;
+            double maxFishLead = Math.Min(78.0, halfBox * 0.60);
+            double fishLead = Math.Max(-maxFishLead, Math.Min(maxFishLead, clampedTgtVel * leadSec));
+            double predictedBoxStop = frame.BoxCenterX + brakingDist + clampedBoxVel * 0.044;
+            double predictedTarget = frame.TargetLineX + fishLead;
+            double stoppingError = predictedTarget - predictedBoxStop;
+
+            double pTerm = kp * stoppingError;
+            double dTerm = 0.0;
+            if (_hasLastError && deltaTimeSec > 0.002 && deltaTimeSec < 0.35)
+            {
+                double rawRate = (error - _lastError) / deltaTimeSec;
+                _filteredErrorRate = alpha * rawRate + (1.0 - alpha) * _filteredErrorRate;
+                dTerm = kd * _filteredErrorRate * 0.22;
+            }
+            else
+            {
+                _filteredErrorRate = 0.0;
+            }
+
+            _lastError = error;
+            _hasLastError = true;
+
+            double signal = pTerm + dTerm;
+            if (signal > clamp) signal = clamp;
+            if (signal < -clamp) signal = -clamp;
+
+            outp.PTerm = pTerm;
+            outp.DTerm = dTerm;
+            outp.ControlSignal = signal;
+
+            // Adaptive hysteresis scales with bar width:
+            double hystPx = Math.Max(deadzone, Math.Min(7.5, boxLen * 0.016));
+            bool desiredHold;
+            string modeLabel;
+            if (signal > hystPx)
+            {
+                desiredHold = true;
+                modeLabel = "CenterLock";
+            }
+            else if (signal < -hystPx)
+            {
+                desiredHold = false;
+                modeLabel = "CenterLock";
+            }
+            else
+            {
+                if (Math.Abs(clampedBoxVel) > 28.0)
+                    desiredHold = clampedBoxVel < 0.0;
+                else
+                    desiredHold = !currentHolding;
+                modeLabel = "CenterHover";
+            }
+
+            // Kinetic-Energy Speed Governor (Perfect Catch Protector):
+            // When the fish is already safely inside the bar and the bar is closing toward it, softly cap excess
+            // bar momentum so a sudden fish reversal NEVER slingshots the bar off the fish!
+            if (Math.Abs(error) < halfBox * 0.62 && (error * clampedBoxVel) > 0.0)
+            {
+                double tgtComp = fishFleeing ? Math.Abs(clampedTgtVel) * 0.95 : 0.0;
+                double maxSafeVel = tgtComp + Math.Max(95.0, Math.Abs(error) * 1.9);
+                if (Math.Abs(clampedBoxVel) > maxSafeVel)
+                {
+                    desiredHold = clampedBoxVel < 0.0;
+                    modeLabel = "SpeedBrake";
+                }
+            }
+
+            // Perfect-Catch Edge Shield:
+            // Project 75ms ahead — if the fish threatens to leave the control bar edge, override artificial dwell
+            // immediately (0ms!) and never brake away from an actively escaping fish!
+            double projErr75 = (frame.TargetLineX + clampedTgtVel * 0.075) - (frame.BoxCenterX + clampedBoxVel * 0.075);
+            bool edgeDanger = Math.Abs(error) > halfBox * 0.48 || Math.Abs(projErr75) > halfBox * 0.64;
+            if (Math.Abs(error) > halfBox * 0.72 && error * (clampedTgtVel - clampedBoxVel) > -60.0)
+            {
+                desiredHold = error > 0.0;
+                modeLabel = "EdgeSave";
+            }
+
+            // Smart Commitment Dwell:
+            //  - Edge danger -> 0ms (instant reaction to protect Perfect Catch!)
+            //  - Braking reversal or sudden fish dart -> <= 10ms crisp response
+            //  - Outside tight calm band -> <= 20ms
+            //  - Truly calm & centered -> smooth natural dwell (baseMinSwitchMs, zero robotic 90Hz spam!)
+            double calmCenterBand = Math.Max(9.0, boxLen * 0.10);
+            bool suddenDart = Math.Abs(rawTgtVel) > 110.0 || Math.Abs(clampedTgtVel) > 95.0;
+            bool isBrakingReversal = (currentHolding && !desiredHold && clampedBoxVel > 35.0)
+                || (!currentHolding && desiredHold && clampedBoxVel < -35.0);
+            bool urgentOrBraking = isBrakingReversal || suddenDart || Math.Abs(clampedBoxVel) > 100.0;
+            bool outsideCalmCenter = Math.Abs(error) > calmCenterBand;
+
+            double requiredDwellMs;
+            if (edgeDanger)
+            {
+                requiredDwellMs = 0.0;
+            }
+            else if (urgentOrBraking)
+            {
+                requiredDwellMs = Math.Min(10.0, baseMinSwitchMs * 0.18);
+            }
+            else if (outsideCalmCenter)
+            {
+                requiredDwellMs = Math.Min(20.0, baseMinSwitchMs * 0.32);
+            }
+            else
+            {
+                double bias = Math.Max(-10.0, Math.Min(10.0, error * 0.35));
+                requiredDwellMs = currentHolding
+                    ? Math.Max(42.0, baseMinSwitchMs + bias)
+                    : Math.Max(42.0, baseMinSwitchMs - bias);
+            }
+
+            if (desiredHold != currentHolding && sinceSwitchMs < requiredDwellMs)
+            {
+                outp.ShouldHold = currentHolding;
+                outp.ModeLabel = modeLabel + "(Hold)";
+            }
+            else
+            {
+                outp.ShouldHold = desiredHold;
+                outp.ModeLabel = modeLabel;
+                if (desiredHold != currentHolding)
+                {
+                    _lastSwitchTimestampSec = nowSec;
+                    outp.CurrentHoldDwellMs = 0;
+                }
+            }
+
+            return outp;
+        }
+
+        /// <summary>
+        /// Detects the Fisch "SHAKE" white button inside ShakeArea.
+        /// Unlike IRUS (hardcoded 50..120px HoughCircles that fails on 1080p), this scales expected button radius
+        /// automatically to screen height and requires a dense circular/oval bright white cluster!
+        /// </summary>
+        public static ShakeTargetResult DetectShakeButton(Bitmap bmp, ShakeClickType clickType, int screenHeight)
+        {
+            var res = new ShakeTargetResult();
+            if (bmp == null || bmp.Width < 30 || bmp.Height < 30) return res;
+
+            byte[] buf;
+            int stride;
+            int bpp;
+            if (!CopyBitmapBytes(bmp, out buf, out stride, out bpp)) return res;
+
+            int w = bmp.Width;
+            int h = bmp.Height;
+
+            // Downsample grid (step 4px) for ultra-fast <1ms scanning across large ShakeArea
+            const int step = 4;
+            int gw = (w + step - 1) / step;
+            int gh = (h + step - 1) / step;
+            var grid = new bool[gw * gh];
+            int totalWhite = 0;
+
+            for (int gy = 0; gy < gh; gy++)
+            {
+                int y = Math.Min(h - 1, gy * step);
+                int rowOff = y * stride;
+                for (int gx = 0; gx < gw; gx++)
+                {
+                    int x = Math.Min(w - 1, gx * step);
+                    int idx = rowOff + x * bpp;
+                    // Near-pure white Shake button ring/text (RGB >= 242)
+                    if (buf[idx] >= 242 && buf[idx + 1] >= 242 && buf[idx + 2] >= 242)
+                    {
+                        grid[gy * gw + gx] = true;
+                        totalWhite++;
+                    }
+                }
+            }
+
+            res.WhitePixelCount = totalWhite * step * step;
+            if (totalWhite < 6) return res;
+
+            // Scale expected Shake circle diameter to monitor height (at 1080p radius ~32-75px; at 1440p ~44-100px)
+            double scale = Math.Max(0.5, screenHeight / 1080.0);
+            int minDiam = (int)Math.Round(44 * scale);
+            int maxDiam = (int)Math.Round(185 * scale);
+
+            // Connected component flood-fill on downsampled white grid (with 1-cell dilation bridge)
+            var visited = new bool[gw * gh];
+            var qx = new int[gw * gh];
+            var qy = new int[gw * gh];
+
+            double bestScore = -1.0;
+            int bestCx = 0, bestCy = 0, bestRad = 0;
+
+            for (int gy = 0; gy < gh; gy++)
+            {
+                for (int gx = 0; gx < gw; gx++)
+                {
+                    int startIdx = gy * gw + gx;
+                    if (!grid[startIdx] || visited[startIdx]) continue;
+
+                    int head = 0, tail = 0;
+                    qx[tail] = gx; qy[tail] = gy; tail++;
+                    visited[startIdx] = true;
+
+                    int minX = gx, maxX = gx, minY = gy, maxY = gy;
+                    long sumX = 0, sumY = 0;
+                    int count = 0;
+
+                    while (head < tail)
+                    {
+                        int cx = qx[head];
+                        int cy = qy[head];
+                        head++;
+                        count++;
+                        sumX += cx;
+                        sumY += cy;
+                        if (cx < minX) minX = cx;
+                        if (cx > maxX) maxX = cx;
+                        if (cy < minY) minY = cy;
+                        if (cy > maxY) maxY = cy;
+
+                        // Check 5x5 neighborhood (bridges ring gaps on the Shake circle)
+                        for (int dy = -2; dy <= 2; dy++)
+                        {
+                            int ny = cy + dy;
+                            if (ny < 0 || ny >= gh) continue;
+                            for (int dx = -2; dx <= 2; dx++)
+                            {
+                                int nx = cx + dx;
+                                if (nx < 0 || nx >= gw) continue;
+                                int ni = ny * gw + nx;
+                                if (grid[ni] && !visited[ni])
+                                {
+                                    visited[ni] = true;
+                                    qx[tail] = nx; qy[tail] = ny; tail++;
+                                }
+                            }
+                        }
+                    }
+
+                    int bw = (maxX - minX + 1) * step;
+                    int bh = (maxY - minY + 1) * step;
+                    double aspect = bh > 0 ? (double)bw / bh : 0;
+
+                    if (clickType == ShakeClickType.AutoScaledCircle)
+                    {
+                        // Shake button is roughly circular/oval (aspect 0.65..1.65) and within scaled diameter
+                        if (bw < minDiam || bh < minDiam || bw > maxDiam || bh > maxDiam) continue;
+                        if (aspect < 0.60 || aspect > 1.75) continue;
+                        if (count < 12) continue;
+
+                        double roundness = 1.0 - Math.Abs(1.0 - aspect);
+                        double score = count * (0.5 + roundness);
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestCx = (minX + maxX) * step / 2;
+                            bestCy = (minY + maxY) * step / 2;
+                            bestRad = (bw + bh) / 4;
+                        }
+                    }
+                    else
+                    {
+                        // WhiteCluster mode: any compact bright cluster >= 8 cells (avoids 1px glare & giant white sky)
+                        if (count < 8 || bw > maxDiam * 1.4 || bh > maxDiam * 1.4) continue;
+                        if (count > bestScore)
+                        {
+                            bestScore = count;
+                            bestCx = (int)((sumX / count) * step);
+                            bestCy = (int)((sumY / count) * step);
+                            bestRad = Math.Max(bw, bh) / 2;
+                        }
+                    }
+                }
+            }
+
+            if (bestScore > 0)
+            {
+                res.Found = true;
+                res.LocalX = Math.Max(0, Math.Min(w - 1, bestCx));
+                res.LocalY = Math.Max(0, Math.Min(h - 1, bestCy));
+                res.RadiusPx = bestRad;
+            }
+            return res;
+        }
+
+        public static bool HasSignificantWhitePixels(Bitmap bmp, int minWhitePixels)
+        {
+            if (bmp == null) return false;
+            byte[] buf;
+            int stride;
+            int bpp;
+            if (!CopyBitmapBytes(bmp, out buf, out stride, out bpp)) return false;
+
+            int count = 0;
+            int w = bmp.Width, h = bmp.Height;
+            for (int y = 0; y < h; y += 2)
+            {
+                int rowOff = y * stride;
+                for (int x = 0; x < w; x += 2)
+                {
+                    int idx = rowOff + x * bpp;
+                    if (buf[idx] >= 245 && buf[idx + 1] >= 245 && buf[idx + 2] >= 245)
+                    {
+                        count += 4;
+                        if (count >= minWhitePixels) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public static bool CopyBitmapBytes(Bitmap bmp, out byte[] bytes, out int stride, out int bpp)
+        {
+            bytes = null; stride = 0; bpp = 0;
+            if (bmp == null) return false;
+            var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            PixelFormat pf = bmp.PixelFormat == PixelFormat.Format32bppArgb || bmp.PixelFormat == PixelFormat.Format32bppRgb
+                ? bmp.PixelFormat
+                : PixelFormat.Format24bppRgb;
+            bpp = (pf == PixelFormat.Format24bppRgb) ? 3 : 4;
+            BitmapData data = null;
+            try
+            {
+                data = bmp.LockBits(rect, ImageLockMode.ReadOnly, pf);
+                stride = Math.Abs(data.Stride);
+                bytes = new byte[stride * bmp.Height];
+                Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (data != null) bmp.UnlockBits(data);
+            }
+        }
+
+        /// <summary>
+        /// Matches pixel RGB against target RGB with optional Screen-Dimming Compensation!
+        /// When Roblox/Fisch dims the bar (e.g. off-target progress loss or reeling vignette, 30-75% brightness),
+        /// every RGB channel scales down proportionally while chromaticity stays constant.
+        /// Bright pastel/white Slider Boxes (isBrightBox=true) safely track dimming down to 0.30x
+        /// (with an explicit brightness gap above dark track), while TargetLine stays strictly capped at maxScale=1.08
+        /// so darker target lines NEVER scale upward to falsely match brighter pastel control bars!
+        /// </summary>
+        private static bool MatchColorAdaptive(byte r, byte g, byte b, byte tr, byte tg, byte tb, int tol, bool allowDimming,
+            bool isBoxColor, bool isSolidBrightBox, int trackSum)
+        {
+            if (Math.Abs(r - tr) <= tol && Math.Abs(g - tg) <= tol && Math.Abs(b - tb) <= tol)
+                return true;
+
+            if (!allowDimming) return false;
+
+            int tSum = tr + tg + tb;
+            if (tSum < 50) return false; // Near-black colors already handled by direct tolerance
+
+            int pSum = r + g + b;
+            double minScale;
+            double maxScale;
+            if (isSolidBrightBox)
+            {
+                // Solid bright pastel/white box on dark track: match down to 0.64x directly in ColorCluster
+                // (avoids swallowing soft 0.30-0.60x buff glow halos around the bar on rods like Fabulous Rod!).
+                // Deeper dimming (0.20-0.63x) & semi-transparent background bleed are handled cleanly by
+                // FindAdaptiveContrastSliderBox against the live outer track baseline!
+                if (trackSum > 0 && trackSum < 210 && pSum < trackSum + 52) return false;
+                minScale = 0.64;
+                maxScale = 1.24;
+            }
+            else
+            {
+                int tMax = Math.Max(tr, Math.Max(tg, tb));
+                int tMin = Math.Min(tr, Math.Min(tg, tb));
+                int sat = tMax - tMin;
+                minScale = sat >= 36 ? 0.46 : 0.65;
+                // Keep bloom headroom (1.26x) for colored Box edges (e.g. Astraeus violet glow),
+                // but cap TargetLine/Arrow upward scaling at 1.08x so darker target lines NEVER match brighter pastel boxes!
+                maxScale = isBoxColor ? (sat >= 36 ? 1.26 : 1.20) : 1.08;
+            }
+
+            double scale = (double)pSum / tSum;
+            if (scale < minScale || scale > maxScale) return false;
+
+            double sr = tr * scale;
+            double sg = tg * scale;
+            double sb = tb * scale;
+            double dimTol = Math.Max(9.0, tol * 0.92);
+            return Math.Abs(r - sr) <= dimTol && Math.Abs(g - sg) <= dimTol && Math.Abs(b - sb) <= dimTol;
+        }
+
+        private static double ChromaticityDistance(byte r, byte g, byte b, byte tr, byte tg, byte tb)
+        {
+            int pSum = r + g + b;
+            int tSum = tr + tg + tb;
+            if (pSum < 30 || tSum < 30)
+            {
+                double dr0 = r - tr, dg0 = g - tg, db0 = b - tb;
+                return Math.Sqrt(dr0 * dr0 + dg0 * dg0 + db0 * db0);
+            }
+            double scale = (double)pSum / tSum;
+            // Combine dimmed chromaticity error with gentle brightness difference so bright pink box vs rose target separates cleanly
+            double dr = r - tr * scale;
+            double dg = g - tg * scale;
+            double db = b - tb * scale;
+            double chromaDist = Math.Sqrt(dr * dr + dg * dg + db * db);
+            double directDr = r - tr, directDg = g - tg, directDb = b - tb;
+            double directDist = Math.Sqrt(directDr * directDr + directDg * directDg + directDb * directDb);
+            return chromaDist + directDist * 0.15;
+        }
+
+        /// <summary>
+        /// Finds the single strongest contiguous column cluster (for Target Line or Arrow).
+        /// Prevents stray background pixels on the opposite side of the bar from skewing the average,
+        /// and when rejectRunWiderThan > 0, ignores wide slider-box floods so a wide bar NEVER fakes a thin Target Line!
+        /// </summary>
+        private static bool FindBestColumnCluster(int[] colHits, int minColHits, int maxClusterWidth,
+            out double centerX, out int totalMass, int rejectRunWiderThan = 0)
+        {
+            centerX = 0; totalMass = 0;
+            int w = colHits.Length;
+            int bestMass = 0;
+            double bestCenter = 0;
+
+            int x = 0;
+            while (x < w)
+            {
+                if (colHits[x] < minColHits) { x++; continue; }
+
+                if (rejectRunWiderThan > 0)
+                {
+                    // Measure true contiguous run width first; skip wide box-sized floods!
+                    int runStart = x;
+                    int runLast = x;
+                    int runGap = 0;
+                    int scan = x;
+                    while (scan < w)
+                    {
+                        if (colHits[scan] >= minColHits) { runLast = scan; runGap = 0; }
+                        else
+                        {
+                            runGap++;
+                            if (runGap > 2) break;
+                        }
+                        scan++;
+                    }
+                    int fullWidth = runLast - runStart + 1;
+                    if (fullWidth > rejectRunWiderThan)
+                    {
+                        x = runLast + 1;
+                        continue;
+                    }
+                }
+
+                int start = x;
+                int gap = 0;
+                int mass = 0;
+                double weighted = 0;
+                while (x < w)
+                {
+                    if (colHits[x] >= minColHits)
+                    {
+                        mass += colHits[x];
+                        weighted += x * colHits[x];
+                        gap = 0;
+                    }
+                    else
+                    {
+                        gap++;
+                        if (gap > 2) break;
+                    }
+                    if (x - start > maxClusterWidth) break;
+                    x++;
+                }
+
+                if (mass > bestMass)
+                {
+                    bestMass = mass;
+                    bestCenter = weighted / mass;
+                }
+            }
+
+            if (bestMass > 0)
+            {
+                centerX = bestCenter;
+                totalMass = bestMass;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Computes which vivid primary hues (Red, Green, Blue) legitimately belong to this rod's palette.
+        /// Any vivid primary hue NOT in the rod's palette is treated as foreign slash/enchantment VFX
+        /// (e.g. Rage/Peppermint red slashes or Piercing/Trident dark-blue slashes on Fabulous/Default rods!).
+        /// </summary>
+        private static void ComputeRodHueEnvelope(RodProfile rod, out bool hasRed, out bool hasGreen, out bool hasBlue)
+        {
+            hasRed = false;
+            hasGreen = false;
+            hasBlue = false;
+            int[] swatches = { rod.TrackColor, rod.TargetLineColor, rod.BoxColor1, rod.BoxColor2, rod.BoxColor3 };
+            for (int i = 0; i < swatches.Length; i++)
+            {
+                int c = swatches[i];
+                if (c <= 0) continue;
+                byte r, g, b;
+                RodProfile.SplitRgb(c, out r, out g, out b);
+                if (r - Math.Max(g, b) >= 42) hasRed = true;
+                if (g - Math.Max(r, b) >= 42) hasGreen = true;
+                if (b - Math.Max(r, g) >= 42) hasBlue = true;
+            }
+        }
+
+        private static bool IsForeignSlashVfx(byte r, byte g, byte b, bool rodHasRed, bool rodHasGreen, bool rodHasBlue)
+        {
+            if (!rodHasRed && (r - Math.Max(g, b)) >= 68) return true;
+            if (!rodHasGreen && (g - Math.Max(r, b)) >= 68) return true;
+            if (!rodHasBlue && (b - Math.Max(r, g)) >= 68) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Finds the largest contiguous horizontal run of box columns, bridging tiny gaps (target line crossing)
+        /// AND bridging wider foreign-VFX slash occlusions (e.g. Rage/Peppermint red slash slicing through the bar!).
+        /// </summary>
+        private static bool FindLargestHorizontalRun(int[] colHits, int minColHits, int maxGapPx,
+            int[] vfxColHits, int vfxColThreshold, int maxVfxGapPx,
+            out int bestLeft, out int bestRight, out int bestPixels)
+        {
+            bestLeft = 0; bestRight = 0; bestPixels = 0;
+            int w = colHits.Length;
+            int bestSpan = 0;
+            int normalGapLimit = Math.Max(maxGapPx, 10);
+
+            int x = 0;
+            while (x < w)
+            {
+                if (colHits[x] < minColHits) { x++; continue; }
+                int start = x;
+                int lastValid = x;
+                int pixels = 0;
+                int normalGap = 0;
+                int vfxGap = 0;
+
+                while (x < w)
+                {
+                    if (colHits[x] >= minColHits)
+                    {
+                        pixels += colHits[x];
+                        lastValid = x;
+                        normalGap = 0;
+                        vfxGap = 0;
+                    }
+                    else if (vfxColHits != null && vfxColHits[x] >= vfxColThreshold)
+                    {
+                        vfxGap++;
+                        if (vfxGap > maxVfxGapPx) break;
+                    }
+                    else
+                    {
+                        normalGap++;
+                        if (normalGap > normalGapLimit) break;
+                    }
+                    x++;
+                }
+
+                int span = lastValid - start + 1;
+                if (span > bestSpan || (span == bestSpan && pixels > bestPixels))
+                {
+                    bestSpan = span;
+                    bestLeft = start;
+                    bestRight = lastValid;
+                    bestPixels = pixels;
+                }
+            }
+
+            return bestSpan > 0;
+        }
+
+        /// <summary>
+        /// Scans outward (dir = -1 left or +1 right) up to maxDist pixels from a detected chevron
+        /// to snap onto a crisp thin vertical outer bar border line (uniform top-to-bottom bright vertical stroke).
+        /// </summary>
+        private static int SnapToOuterVerticalBorder(byte[] buf, int w, int h, int stride, int bpp, int startX, int dir, int maxDist)
+        {
+            int y0 = Math.Max(1, h / 8);
+            int y1 = Math.Min(h - 1, Math.Max(y0 + 2, (h * 7) / 8));
+            int rows = Math.Max(1, y1 - y0);
+            int bestX = startX;
+            double bestPeak = 0.0;
+
+            for (int d = 4; d <= maxDist; d++)
+            {
+                int x = startX + dir * d;
+                if (x < 1 || x >= w - 1) break;
+                double sumL = 0.0, sumSq = 0.0;
+                for (int y = y0; y < y1; y++)
+                {
+                    int idx = y * stride + x * bpp;
+                    double l = 0.299 * buf[idx + 2] + 0.587 * buf[idx + 1] + 0.114 * buf[idx];
+                    sumL += l;
+                    sumSq += l * l;
+                }
+                double meanL = sumL / rows;
+                double stdL = Math.Sqrt(Math.Max(0.0, (sumSq / rows) - (meanL * meanL)));
+                // Outer vertical bar border is bright (meanL >= 105) AND uniform top-to-bottom (stdL < 18)!
+                if (meanL >= 105.0 && stdL < 18.0 && meanL > bestPeak)
+                {
+                    bestPeak = meanL;
+                    bestX = x;
+                }
+            }
+            return bestX;
+        }
+
+        private static bool FindContrastTargetLine(byte[] buf, int w, int h, int stride, int bpp,
+            double minContrast, int skipEdgeLeft, int skipEdgeRight,
+            bool isDualEdgeBar, int[] box1ColHits, int[] box2ColHits,
+            bool rodHasRed, bool rodHasGreen, bool rodHasBlue, double preferTargetX, out double bestX)
+        {
+            bestX = 0;
+            if (w < 30 || h < 6) return false;
+
+            var colR = new double[w];
+            var colG = new double[w];
+            var colB = new double[w];
+            var colCnt = new int[w];
+            var topR = new double[w];
+            var topG = new double[w];
+            var topB = new double[w];
+            var topCnt = new int[w];
+            var botR = new double[w];
+            var botG = new double[w];
+            var botB = new double[w];
+            var botCnt = new int[w];
+            var colLumaSum = new double[w];
+            var colLumaSq = new double[w];
+            int y0 = Math.Max(1, h / 8);
+            int y1 = Math.Min(h - 1, Math.Max(y0 + 2, (h * 7) / 8));
+            int yMid = (y0 + y1) / 2;
+            int rows = Math.Max(1, y1 - y0);
+
+            for (int y = y0; y < y1; y++)
+            {
+                int rowOff = y * stride;
+                bool isTop = y < yMid;
+                for (int x = 0; x < w; x++)
+                {
+                    int idx = rowOff + x * bpp;
+                    byte pb = buf[idx];
+                    byte pg = buf[idx + 1];
+                    byte pr = buf[idx + 2];
+                    // Exclude vivid foreign-hue slash pixels (Rage red / Piercing blue / Spooky green) from contrast columns!
+                    if (IsForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue))
+                        continue;
+
+                    colB[x] += pb;
+                    colG[x] += pg;
+                    colR[x] += pr;
+                    colCnt[x]++;
+                    if (isTop) { topB[x] += pb; topG[x] += pg; topR[x] += pr; topCnt[x]++; }
+                    else { botB[x] += pb; botG[x] += pg; botR[x] += pr; botCnt[x]++; }
+
+                    double lum = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+                    colLumaSum[x] += lum;
+                    colLumaSq[x] += lum * lum;
+                }
+            }
+            for (int x = 0; x < w; x++)
+            {
+                if (colCnt[x] > 0) { colR[x] /= colCnt[x]; colG[x] /= colCnt[x]; colB[x] /= colCnt[x]; }
+                if (topCnt[x] > 0) { topR[x] /= topCnt[x]; topG[x] /= topCnt[x]; topB[x] /= topCnt[x]; }
+                if (botCnt[x] > 0) { botR[x] /= botCnt[x]; botG[x] /= botCnt[x]; botB[x] /= botCnt[x]; }
+            }
+
+            double maxScore = 0;
+            double bestRawContrast = 0;
+            int bestCol = -1;
+            const int delta = 5;
+            int minValidRows = Math.Max(2, rows / 2);
+            int minHalfRows = Math.Max(1, rows / 4);
+
+            for (int x = 7; x < w - 7; x++)
+            {
+                if (colCnt[x] < minValidRows || colCnt[x - delta] < minValidRows || colCnt[x + delta] < minValidRows)
+                    continue;
+                if ((skipEdgeLeft >= 0 && Math.Abs(x - skipEdgeLeft) <= 5)
+                 || (skipEdgeRight >= 0 && Math.Abs(x - skipEdgeRight) <= 5))
+                    continue;
+
+                double meanL = colLumaSum[x] / colCnt[x];
+                double varL = Math.Max(0.0, (colLumaSq[x] / colCnt[x]) - (meanL * meanL));
+                double stdL = Math.Sqrt(varL);
+
+                // On Dual-Edge bars, skip chevron columns & non-uniform diagonal/star shapes!
+                if (isDualEdgeBar)
+                {
+                    if (skipEdgeLeft >= 0 && x > skipEdgeLeft && x < skipEdgeLeft + 44 && box1ColHits != null && box1ColHits[x] >= 2)
+                        continue;
+                    if (skipEdgeRight >= 0 && x < skipEdgeRight && x > skipEdgeRight - 44 && box2ColHits != null && box2ColHits[x] >= 2)
+                        continue;
+
+                    if (stdL > 30.0) continue; // Real fish line is straight top-to-bottom (low vertical std!)
+                    if (colB[x] > colR[x] + 18.0 && meanL > 110.0) continue; // Ignore bright lavender center star flare
+                }
+
+                double dL = Math.Sqrt(
+                    (colR[x] - colR[x - delta]) * (colR[x] - colR[x - delta]) +
+                    (colG[x] - colG[x - delta]) * (colG[x] - colG[x - delta]) +
+                    (colB[x] - colB[x - delta]) * (colB[x] - colB[x - delta]));
+                double dR = Math.Sqrt(
+                    (colR[x] - colR[x + delta]) * (colR[x] - colR[x + delta]) +
+                    (colG[x] - colG[x + delta]) * (colG[x] - colG[x + delta]) +
+                    (colB[x] - colB[x + delta]) * (colB[x] - colB[x + delta]));
+                double d = Math.Min(dL, dR);
+
+                // Diagonal Slash & Partial-Height Arrow Immunity:
+                // Real fish target lines span BOTH top & bottom halves cleanly, whereas diagonal '\'/'/' slashes
+                // only illuminate one half at any off-center column x!
+                if (!isDualEdgeBar && topCnt[x] >= minHalfRows && botCnt[x] >= minHalfRows
+                    && topCnt[x - delta] >= minHalfRows && topCnt[x + delta] >= minHalfRows
+                    && botCnt[x - delta] >= minHalfRows && botCnt[x + delta] >= minHalfRows)
+                {
+                    double dtL = Math.Sqrt(
+                        (topR[x] - topR[x - delta]) * (topR[x] - topR[x - delta]) +
+                        (topG[x] - topG[x - delta]) * (topG[x] - topG[x - delta]) +
+                        (topB[x] - topB[x - delta]) * (topB[x] - topB[x - delta]));
+                    double dtR = Math.Sqrt(
+                        (topR[x] - topR[x + delta]) * (topR[x] - topR[x + delta]) +
+                        (topG[x] - topG[x + delta]) * (topG[x] - topG[x + delta]) +
+                        (topB[x] - topB[x + delta]) * (topB[x] - topB[x + delta]));
+                    double dbL = Math.Sqrt(
+                        (botR[x] - botR[x - delta]) * (botR[x] - botR[x - delta]) +
+                        (botG[x] - botG[x - delta]) * (botG[x] - botG[x - delta]) +
+                        (botB[x] - botB[x - delta]) * (botB[x] - botB[x - delta]));
+                    double dbR = Math.Sqrt(
+                        (botR[x] - botR[x + delta]) * (botR[x] - botR[x + delta]) +
+                        (botG[x] - botG[x + delta]) * (botG[x] - botG[x + delta]) +
+                        (botB[x] - botB[x + delta]) * (botB[x] - botB[x + delta]));
+                    double halfMin = Math.Min(Math.Min(dtL, dtR), Math.Min(dbL, dbR));
+                    if (halfMin < minContrast * 0.45)
+                        d *= 0.35; // Penalize diagonal slashes / partial icons that only hit top OR bottom half!
+                }
+
+                if (!isDualEdgeBar && stdL > 26.0)
+                    d *= 0.45;
+
+                double score = d;
+                // Gentle temporal continuity preference during active fishing so stunned fish stay locked through flashes
+                if (preferTargetX >= 0.0)
+                {
+                    double distPrev = Math.Abs(x - preferTargetX);
+                    score *= (1.0 + 0.18 * Math.Exp(-distPrev / 45.0));
+                }
+
+                if (score > maxScore)
+                {
+                    maxScore = score;
+                    bestRawContrast = d;
+                    bestCol = x;
+                }
+            }
+
+            if (bestCol >= 0 && bestRawContrast >= minContrast)
+            {
+                bestX = bestCol;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool FindContrastHollowDualEdge(byte[] buf, int w, int h, int stride, int bpp,
+            int rodTrackRgb, int[] trackColHits, int minColHeight,
+            bool rodHasRed, bool rodHasGreen, bool rodHasBlue, out int left, out int right)
+        {
+            left = 0; right = 0;
+            if (w < 80 || h < 8) return false;
+
+            byte kr, kg, kb;
+            RodProfile.SplitRgb(rodTrackRgb, out kr, out kg, out kb);
+            int y0 = Math.Max(1, h / 8);
+            int y1 = Math.Min(h - 1, h - Math.Max(1, h / 8));
+            int bandH = Math.Max(4, y1 - y0);
+            int minHits = Math.Max(4, (int)(bandH * 0.55));
+
+            var isEdgeCol = new bool[w];
+            var colR = new double[w];
+            var colG = new double[w];
+            var colB = new double[w];
+
+            for (int x = 0; x < w; x++)
+            {
+                int hits = 0;
+                double sr = 0, sg = 0, sb = 0, sl = 0, sl2 = 0;
+                for (int y = y0; y < y1; y++)
+                {
+                    int idx = y * stride + x * bpp;
+                    byte pb = buf[idx], pg = buf[idx + 1], pr = buf[idx + 2];
+                    if (IsForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue)) continue;
+                    int dr = pr - kr, dg = pg - kg, db = pb - kb;
+                    if (dr * dr + dg * dg + db * db >= 36 * 36)
+                    {
+                        hits++;
+                        sr += pr; sg += pg; sb += pb;
+                        double lum = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+                        sl += lum; sl2 += lum * lum;
+                    }
+                }
+                if (hits >= minHits)
+                {
+                    double meanL = sl / hits;
+                    double stdL = Math.Sqrt(Math.Max(0.0, (sl2 / hits) - meanL * meanL));
+                    if (stdL <= 28.0)
+                    {
+                        isEdgeCol[x] = true;
+                        colR[x] = sr / hits;
+                        colG[x] = sg / hits;
+                        colB[x] = sb / hits;
+                    }
+                }
+            }
+
+            // Collect thin vertical border runs (2..26px wide)
+            var runs = new System.Collections.Generic.List<Tuple<int, int>>();
+            int rs = -1;
+            for (int x = 0; x < w; x++)
+            {
+                if (isEdgeCol[x] && rs < 0) rs = x;
+                else if (!isEdgeCol[x] && rs >= 0)
+                {
+                    int rw = x - rs;
+                    if (rw >= 2 && rw <= 26) runs.Add(Tuple.Create(rs, x - 1));
+                    rs = -1;
+                }
+            }
+            if (rs >= 0)
+            {
+                int rw = w - rs;
+                if (rw >= 2 && rw <= 26) runs.Add(Tuple.Create(rs, w - 1));
+            }
+            if (runs.Count < 2) return false;
+
+            int bestSpan = -1;
+            int bestL = -1, bestR = -1;
+            for (int a = 0; a < runs.Count; a++)
+            {
+                int am = (runs[a].Item1 + runs[a].Item2) / 2;
+                for (int b = a + 1; b < runs.Count; b++)
+                {
+                    int span = runs[b].Item2 - runs[a].Item1 + 1;
+                    if (span < 60 || span > (int)(w * 0.92)) continue;
+                    int bm = (runs[b].Item1 + runs[b].Item2) / 2;
+                    double cd = Math.Sqrt(
+                        (colR[am] - colR[bm]) * (colR[am] - colR[bm]) +
+                        (colG[am] - colG[bm]) * (colG[am] - colG[bm]) +
+                        (colB[am] - colB[bm]) * (colB[am] - colB[bm]));
+                    if (cd > 55.0) continue;
+
+                    int inStart = runs[a].Item2 + 10;
+                    int inEnd = runs[b].Item1 - 10;
+                    if (inEnd <= inStart) continue;
+                    int trkCols = 0;
+                    int inTot = inEnd - inStart + 1;
+                    for (int x = inStart; x <= inEnd; x++)
+                    {
+                        if (trackColHits[x] >= minColHeight) trkCols++;
+                    }
+                    if ((double)trkCols / inTot >= 0.50 && span > bestSpan)
+                    {
+                        bestSpan = span;
+                        bestL = runs[a].Item1;
+                        bestR = runs[b].Item2;
+                    }
+                }
+            }
+
+            if (bestL >= 0 && bestR > bestL)
+            {
+                left = bestL;
+                right = bestR;
+                return true;
+            }
+            return false;
+        }
+
+        private static byte MedianSmall(byte[] vals, int count)
+        {
+            // Ultra-fast zero-GC insertion sort for small column slices (~10-24 pixels)
+            for (int i = 1; i < count; i++)
+            {
+                byte key = vals[i];
+                int j = i - 1;
+                while (j >= 0 && vals[j] > key)
+                {
+                    vals[j + 1] = vals[j];
+                    j--;
+                }
+                vals[j + 1] = key;
+            }
+            return vals[count / 2];
+        }
+
+        /// <summary>
+        /// Self-calibrating per-column median contrast box detector:
+        ///  1. Excludes vivid foreign-hue slash VFX (Rage red, Piercing blue, Spooky green)
+        ///  2. Computes per-column vertical MEDIAN RGB -> naturally erases diagonal '\'/'/' slashes!
+        ///  3. Measures the live outer track background from the darkest 35% of valid columns ->
+        ///     tracks BOTH semi-transparent dimmed bars (gray/brown/green-tinted!) AND glowing buff tracks (Fabulous 3-slash aura!)
+        ///  4. Bridges foreign-VFX slash occlusions up to 42px so thick slashes NEVER split the control bar!
+        /// </summary>
+        private static bool FindAdaptiveContrastSliderBox(byte[] buf, int w, int h, int stride, int bpp,
+            int rodTrackRgb, bool rodHasRed, bool rodHasGreen, bool rodHasBlue, bool requireTrackLikeBg,
+            out int left, out int right)
+        {
+            left = 0; right = 0;
+            if (w < 40 || h < 6) return false;
+
+            int y0 = h / 4;
+            int y1 = Math.Max(y0 + 2, (h * 3) / 4);
+            int bandH = y1 - y0;
+            int minValidPerCol = Math.Max(2, (bandH * 2) / 5);
+
+            var colR = new byte[w];
+            var colG = new byte[w];
+            var colB = new byte[w];
+            var vfxCol = new bool[w];
+            var validLumas = new double[w];
+            var validIdx = new int[w];
+            int validCount = 0;
+
+            var tmpR = new byte[bandH];
+            var tmpG = new byte[bandH];
+            var tmpB = new byte[bandH];
+
+            for (int x = 0; x < w; x++)
+            {
+                int n = 0;
+                for (int y = y0; y < y1; y++)
+                {
+                    int idx = y * stride + x * bpp;
+                    byte pb = buf[idx];
+                    byte pg = buf[idx + 1];
+                    byte pr = buf[idx + 2];
+                    if (IsForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue))
+                        continue;
+                    tmpR[n] = pr;
+                    tmpG[n] = pg;
+                    tmpB[n] = pb;
+                    n++;
+                }
+
+                if (n < minValidPerCol)
+                {
+                    vfxCol[x] = true;
+                }
+                else
+                {
+                    byte mr = MedianSmall(tmpR, n);
+                    byte mg = MedianSmall(tmpG, n);
+                    byte mb = MedianSmall(tmpB, n);
+                    colR[x] = mr;
+                    colG[x] = mg;
+                    colB[x] = mb;
+                    validLumas[validCount] = 0.299 * mr + 0.587 * mg + 0.114 * mb;
+                    validIdx[validCount] = x;
+                    validCount++;
+                }
+            }
+
+            if (validCount < (w * 35) / 100) return false;
+
+            // Sort valid column indices by luma to find the darkest 35% (live outer track baseline)
+            Array.Sort(validLumas, validIdx, 0, validCount);
+            int bgCount = Math.Max(10, (validCount * 35) / 100);
+
+            var bgRs = new byte[bgCount];
+            var bgGs = new byte[bgCount];
+            var bgBs = new byte[bgCount];
+            for (int i = 0; i < bgCount; i++)
+            {
+                int cx = validIdx[i];
+                bgRs[i] = colR[cx];
+                bgGs[i] = colG[cx];
+                bgBs[i] = colB[cx];
+            }
+            Array.Sort(bgRs);
+            Array.Sort(bgGs);
+            Array.Sort(bgBs);
+            byte bgR = bgRs[bgCount / 2];
+            byte bgG = bgGs[bgCount / 2];
+            byte bgB = bgBs[bgCount / 2];
+
+            if (requireTrackLikeBg)
+            {
+                // Empty post-catch ocean/terrain safeguard:
+                // When rod.TrackColor didn't directly match (<15% coverage, e.g. Fabulous 3-slash glowing track),
+                // ensure the measured background actually looks like a smooth UI track (dark/low-sat or near rodTrackRgb),
+                // NEVER bright blue ocean water or noisy 3D terrain!
+                double bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+                int bgSat = Math.Max(bgR, Math.Max(bgG, bgB)) - Math.Min(bgR, Math.Min(bgG, bgB));
+                double distToRodTrack = rodTrackRgb > 0
+                    ? RodProfile.ColorDistance((bgR << 16) | (bgG << 8) | bgB, rodTrackRgb)
+                    : 999.0;
+                if (bgLuma > 115.0 && distToRodTrack > 75.0) return false;
+                if (bgSat > 52 && distToRodTrack > 65.0) return false;
+
+                double spreadSum = 0.0;
+                for (int i = 0; i < bgCount; i++)
+                {
+                    int cx = validIdx[i];
+                    spreadSum += Math.Abs(colR[cx] - bgR) + Math.Abs(colG[cx] - bgG) + Math.Abs(colB[cx] - bgB);
+                }
+                if ((spreadSum / (bgCount * 3.0)) > 24.0) return false;
+            }
+
+            var distBg = new double[w];
+            var validDists = new double[validCount];
+            for (int i = 0; i < validCount; i++)
+            {
+                int cx = validIdx[i];
+                double dr = colR[cx] - bgR;
+                double dg = colG[cx] - bgG;
+                double db = colB[cx] - bgB;
+                double d = Math.Sqrt(dr * dr + dg * dg + db * db);
+                distBg[cx] = d;
+                validDists[i] = d;
+            }
+
+            Array.Sort(validDists);
+            double p92 = validDists[(validCount * 92) / 100];
+            if (p92 < 26.0) return false;
+
+            double thresh = Math.Max(25.0, Math.Min(72.0, p92 * 0.42));
+            int bestSpan = 0;
+            int bestL = 0, bestR = 0;
+            int vfxBridge = Math.Max(42, w / 16);
+
+            int pos = 0;
+            while (pos < w)
+            {
+                if (vfxCol[pos] || distBg[pos] <= thresh) { pos++; continue; }
+                int start = pos;
+                int lastValid = pos;
+                int normalGap = 0;
+                int vfxGap = 0;
+                while (pos < w)
+                {
+                    if (!vfxCol[pos] && distBg[pos] > thresh)
+                    {
+                        lastValid = pos;
+                        normalGap = 0;
+                        vfxGap = 0;
+                    }
+                    else if (vfxCol[pos])
+                    {
+                        vfxGap++;
+                        if (vfxGap > vfxBridge) break;
+                    }
+                    else
+                    {
+                        normalGap++;
+                        if (normalGap > 14) break;
+                    }
+                    pos++;
+                }
+
+                int span = lastValid - start + 1;
+                if (span > bestSpan)
+                {
+                    bestSpan = span;
+                    bestL = start;
+                    bestR = lastValid;
+                }
+            }
+
+            if (bestSpan >= 24 && bestSpan <= (int)(w * 0.90))
+            {
+                left = bestL;
+                right = bestR;
+                return true;
+            }
+            return false;
+        }
+    }
+}

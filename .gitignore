@@ -1,0 +1,21 @@
+# Build artifacts & local config
+build/
+bin/
+obj/
+*.exe
+*.dll
+*.zip
+*.bak
+*.log
+fischmacro-config.json
+fischmacro-config*.json.*
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local env & IDE files
+.env
+.env.*
+.vs/
+.vscode/
