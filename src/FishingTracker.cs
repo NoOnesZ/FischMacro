@@ -11,23 +11,17 @@ namespace FischMacro
         public int FrameHeight { get; set; }
 
         public bool TargetFound { get; set; }
-        public bool TargetIsCached { get; set; }
         public double TargetLineX { get; set; }
         public int TargetPixelCount { get; set; }
 
         public bool BoxFound { get; set; }
-        public bool BoxIsCached { get; set; }
         public double BoxLeftX { get; set; }
         public double BoxRightX { get; set; }
         public double BoxCenterX { get; set; }
         public double BoxLengthPx { get; set; }
         public int BoxPixelCount { get; set; }
         public double TrackCoverage { get; set; }
-        public string TrackingMode { get; set; } // "ColorCluster", "BoxAnchoredContrast", "TrackAnchoredContrast", "ArrowFallback", "ContrastFallback", "Cached", "None"
-
-        public bool ArrowFound { get; set; }
-        public double ArrowCenterX { get; set; }
-        public int ArrowPixelCount { get; set; }
+        public string TrackingMode { get; set; } // "ColorCluster", "DualEdgeSpan", "HollowContrast", "ContrastFallback", "OnirifalxGradient", "Astraeus", "None"
     }
 
     public sealed class PdControlOutput
@@ -35,8 +29,6 @@ namespace FischMacro
         public bool ShouldHold { get; set; }
         public double ErrorPx { get; set; }
         public double PTerm { get; set; }
-        public double DTerm { get; set; }
-        public double ControlSignal { get; set; }
         public int CurrentHoldDwellMs { get; set; }
         public string ModeLabel { get; set; } // "CenterLock", "CenterHover", "BoundaryLeft", "BoundaryRight"
     }
@@ -47,7 +39,6 @@ namespace FischMacro
         public int LocalX { get; set; }
         public int LocalY { get; set; }
         public int RadiusPx { get; set; }
-        public int WhitePixelCount { get; set; }
     }
 
     /// <summary>
@@ -80,8 +71,10 @@ namespace FischMacro
         private bool _hasLastTargetXForVel;
         private double _filteredTargetVel;
 
-        // Reuse column samples across frames in the 90 Hz capture loop.
+        // Reuse column buffers across frames in the 90+ Hz capture loop (zero per-frame GC churn).
         private int[] _astraRed, _astraGreen, _astraBlue;
+        private int[] _colTarget, _colTargetTop, _colTargetBot, _colBox, _colBox1, _colBox2, _colTrack, _colVfx;
+        private int[] _oniBody, _oniDimBody, _oniLight, _oniDimLight, _oniShade, _oniDimShade;
         private double _estimatedBoxLength;
         private double _lastKnownBoxCenterX;
         private bool _hasKnownBoxCenter;
@@ -91,10 +84,6 @@ namespace FischMacro
         private bool _hasKnownTarget;
         private double _lastTargetTimestampSec;
 
-        private bool _lastArrowHoldState;
-        private double _lastArrowX;
-        private bool _hasLastArrowX;
-
         private double _lastSwitchTimestampSec;
         private bool _hasSwitchedOnce;
 
@@ -103,6 +92,13 @@ namespace FischMacro
         private double _pendingBoxJumpX;
         private int _targetJumpConfirmCount;
         private double _pendingTargetJumpX;
+
+        private static int[] RentZeroedIntArray(ref int[] buf, int length)
+        {
+            if (buf == null || buf.Length != length) buf = new int[length];
+            else Array.Clear(buf, 0, length);
+            return buf;
+        }
 
         public void ResetSession()
         {
@@ -116,9 +112,6 @@ namespace FischMacro
             _lastKnownTargetX = 0.0;
             _hasKnownTarget = false;
             _lastTargetTimestampSec = 0.0;
-            _lastArrowHoldState = false;
-            _lastArrowX = 0.0;
-            _hasLastArrowX = false;
             _lastSwitchTimestampSec = 0.0;
             _hasSwitchedOnce = false;
             _boxJumpConfirmCount = 0;
@@ -140,23 +133,21 @@ namespace FischMacro
             _filteredTargetVel = 0;
         }
 
-        // Never let a stale estimate or a single unconfirmed arrow drive the mouse.
         public static bool IsUsable(TrackingFrameResult frame, MacroConfig cfg)
         {
-            return frame != null && frame.TargetFound && !frame.TargetIsCached &&
-                frame.BoxFound && !frame.BoxIsCached && frame.TrackingMode != "ArrowFallback" &&
+            return frame != null && frame.TargetFound && frame.BoxFound &&
                 frame.BoxPixelCount >= cfg.MinBoxPixelsToStart &&
                 (frame.TargetPixelCount >= cfg.MinTargetLinePixelsToStart ||
                  frame.TrackingMode == "BoxAnchoredContrast" || frame.TrackingMode == "TrackAnchoredContrast");
         }
 
-        // True only when live (non-cached) bar geometry is actually visible on screen.
+        // True only when live bar geometry is actually visible on screen.
         // Immune to dark ocean/night water matching TrackColor alone after the minigame closes!
         public static bool IsBarPresent(TrackingFrameResult frame)
         {
             if (frame == null) return false;
-            if (frame.BoxFound && !frame.BoxIsCached && frame.TrackingMode != "ArrowFallback") return true;
-            if (frame.TargetFound && !frame.TargetIsCached && frame.TrackCoverage >= 0.12) return true;
+            if (frame.BoxFound) return true;
+            if (frame.TargetFound && frame.TrackCoverage >= 0.12) return true;
             return false;
         }
 
@@ -234,7 +225,6 @@ namespace FischMacro
             }
 
             byte tr, tg, tb; RodProfile.SplitRgb(rod.TargetLineColor, out tr, out tg, out tb);
-            byte ar, ag, ab; RodProfile.SplitRgb(rod.ArrowColor, out ar, out ag, out ab);
             byte b1r, b1g, b1b; RodProfile.SplitRgb(rod.BoxColor1, out b1r, out b1g, out b1b);
             byte b2r, b2g, b2b; RodProfile.SplitRgb(rod.BoxColor2, out b2r, out b2g, out b2b);
             byte b3r, b3g, b3b; RodProfile.SplitRgb(rod.BoxColor3, out b3r, out b3g, out b3b);
@@ -242,10 +232,8 @@ namespace FischMacro
 
             int activeBoost = (allowContrastFallback && globalTolBoost > 0) ? Math.Min(18, globalTolBoost) : 0;
             int tTol = Math.Min(45, Math.Max(0, rod.TargetLineTolerance) + activeBoost);
-            int aTol = Math.Max(0, rod.ArrowTolerance);
             int bTol = Math.Min(45, Math.Max(0, rod.BoxColorTolerance) + activeBoost);
 
-            bool useArrow = rod.ArrowColor > 0;
             bool useB2 = rod.BoxColor2 > 0;
             bool useB3 = rod.BoxColor3 > 0;
             bool allowDim = rod.AdaptiveDimming;
@@ -287,22 +275,20 @@ namespace FischMacro
             bool rodHasRed, rodHasGreen, rodHasBlue;
             ComputeRodHueEnvelope(rod, out rodHasRed, out rodHasGreen, out rodHasBlue);
 
-            var targetColHits = new int[w];
-            var targetTopHits = new int[w];
-            var targetBotHits = new int[w];
-            var boxColHits = new int[w];
-            var box1ColHits = hasDistinctDualEdges ? new int[w] : null;
-            var box2ColHits = hasDistinctDualEdges ? new int[w] : null;
-            var arrowColHits = new int[w];
-            var trackColHits = new int[w];
-            var vfxColHits = new int[w];
+            var targetColHits = RentZeroedIntArray(ref _colTarget, w);
+            var targetTopHits = RentZeroedIntArray(ref _colTargetTop, w);
+            var targetBotHits = RentZeroedIntArray(ref _colTargetBot, w);
+            var boxColHits = RentZeroedIntArray(ref _colBox, w);
+            var box1ColHits = hasDistinctDualEdges ? RentZeroedIntArray(ref _colBox1, w) : null;
+            var box2ColHits = hasDistinctDualEdges ? RentZeroedIntArray(ref _colBox2, w) : null;
+            var trackColHits = RentZeroedIntArray(ref _colTrack, w);
+            var vfxColHits = RentZeroedIntArray(ref _colVfx, w);
             bool targetNotPurple = (tb <= tr + 10);
             int topBandEnd = Math.Max(2, h / 3);
             int botBandStart = Math.Min(h - 2, (h * 2) / 3);
 
             int targetTotal = 0;
             int boxTotal = 0;
-            int arrowTotal = 0;
 
             for (int y = 0; y < h; y++)
             {
@@ -383,18 +369,11 @@ namespace FischMacro
                         if (y < topBandEnd) targetTopHits[x]++;
                         else if (y >= botBandStart) targetBotHits[x]++;
                     }
-
-                    if (useArrow && MatchColorAdaptive(pr, pg, pb, ar, ag, ab, aTol, allowDim, false, false, 0))
-                    {
-                        arrowColHits[x]++;
-                        arrowTotal++;
-                    }
                 }
             }
 
             res.TargetPixelCount = targetTotal;
             res.BoxPixelCount = boxTotal;
-            res.ArrowPixelCount = arrowTotal;
 
             // Forgiving vertical column threshold (capped at 5px so tall/padded FishArea boxes NEVER drop thin bars!)
             int minColHeight = Math.Max(2, Math.Min(5, h / 8));
@@ -892,89 +871,6 @@ namespace FischMacro
                 }
             }
 
-            // 3. ARROW FALLBACK (strict last-resort ONLY if BOTH ColorCluster AND AdaptiveContrastSliderBox missed!):
-            //    Reject wide dimmed-box floods (arrowActiveCols > 48px) AND reject single-frame teleports!
-            if (useArrow && arrowTotal > 0)
-            {
-                int arrowActiveCols = 0;
-                for (int x = 0; x < w; x++)
-                {
-                    if (arrowColHits[x] >= 2) arrowActiveCols++;
-                }
-                int maxRealArrowCols = Math.Max(48, w / 10);
-                if (arrowActiveCols <= maxRealArrowCols)
-                {
-                    double ax;
-                    int amass;
-                    if (FindBestColumnCluster(arrowColHits, 1, 18, out ax, out amass, 32))
-                    {
-                        res.ArrowFound = true;
-                        res.ArrowCenterX = ax;
-
-                        if (!res.BoxFound)
-                        {
-                            if (_hasLastArrowX && isHoldingNow != _lastArrowHoldState)
-                            {
-                                double measured = Math.Abs(ax - _lastArrowX);
-                                if (measured >= 16.0 && measured <= w * 0.85)
-                                    _estimatedBoxLength = _estimatedBoxLength <= 1.0 ? measured : (_estimatedBoxLength * 0.6 + measured * 0.4);
-                            }
-                            _lastArrowX = ax;
-                            _hasLastArrowX = true;
-                            _lastArrowHoldState = isHoldingNow;
-
-                            double estLen = _estimatedBoxLength > 10.0 ? _estimatedBoxLength : Math.Max(40.0, w * (rod.ControlWidthPercent / 100.0));
-                            double left = isHoldingNow ? Math.Max(0, ax - estLen) : ax;
-                            double right = Math.Min(w - 1, left + estLen);
-                            double candCenter = (left + right) * 0.5;
-                            bool allowArrow = !(_hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.20
-                                && Math.Abs(candCenter - _lastKnownBoxCenterX) > Math.Max(95.0, w * 0.16));
-                            if (allowArrow)
-                            {
-                                res.BoxFound = true;
-                                res.BoxLeftX = left;
-                                res.BoxRightX = right;
-                                res.BoxLengthPx = right - left;
-                                res.BoxCenterX = candCenter;
-                                res.BoxPixelCount = Math.Max(res.BoxPixelCount, (int)estLen * 2);
-                                res.TrackingMode = "ArrowFallback";
-                                _lastKnownBoxCenterX = res.BoxCenterX;
-                                _hasKnownBoxCenter = true;
-                                _lastBoxTimestampSec = nowSec;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 5. SHORT CONTINUITY CACHE DURING ACTIVE FISHING ONLY:
-            // Bridges brief slash/particle occlusions (0.10-0.30s stun bursts!) WHILE the fishing bar/track is still on screen!
-            // If BOTH Box and Track vanished completely (catch ended), NEVER keep stale cached boxes/targets alive!
-            if (allowContrastFallback && (res.BoxFound || res.TrackCoverage >= 0.15))
-            {
-                if (!res.BoxFound && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.35)
-                {
-                    double estLen = _estimatedBoxLength > 10.0 ? _estimatedBoxLength : w * (rod.ControlWidthPercent / 100.0);
-                    res.BoxFound = true;
-                    res.BoxIsCached = true;
-                    res.BoxCenterX = _lastKnownBoxCenterX;
-                    res.BoxLengthPx = estLen;
-                    res.BoxLeftX = Math.Max(0, _lastKnownBoxCenterX - estLen * 0.5);
-                    res.BoxRightX = Math.Min(w - 1, _lastKnownBoxCenterX + estLen * 0.5);
-                    res.TrackingMode = "Cached";
-                }
-
-                if (!res.TargetFound && res.BoxFound && _hasKnownTarget && (nowSec - _lastTargetTimestampSec) < 0.30)
-                {
-                    double dtMissing = Math.Max(0.0, nowSec - _lastTargetTimestampSec);
-                    // Slashed fish are stunned stationary, so damp velocity extrapolation gently (0.35x)
-                    double extrapX = _lastKnownTargetX + _filteredTargetVel * dtMissing * 0.35;
-                    res.TargetFound = true;
-                    res.TargetIsCached = true;
-                    res.TargetLineX = Math.Max(0.0, Math.Min(w - 1.0, extrapX));
-                }
-            }
-
             return res;
         }
 
@@ -1101,16 +997,16 @@ namespace FischMacro
         {
             int width = frame.FrameWidth;
             int height = frame.FrameHeight;
-            var body = new int[width];
-            var dimBody = allowDimRecovery ? new int[width] : null;
-            var light = new int[width];
-            var dimLight = allowDimRecovery ? new int[width] : null;
-            var shade = new int[width];
-            var dimShade = allowDimRecovery ? new int[width] : null;
-            var vfxCol = new int[width];
-            var target = new int[width];
-            var targetUpper = new int[width];
-            var targetLower = new int[width];
+            var body = RentZeroedIntArray(ref _oniBody, width);
+            var dimBody = allowDimRecovery ? RentZeroedIntArray(ref _oniDimBody, width) : null;
+            var light = RentZeroedIntArray(ref _oniLight, width);
+            var dimLight = allowDimRecovery ? RentZeroedIntArray(ref _oniDimLight, width) : null;
+            var shade = RentZeroedIntArray(ref _oniShade, width);
+            var dimShade = allowDimRecovery ? RentZeroedIntArray(ref _oniDimShade, width) : null;
+            var vfxCol = RentZeroedIntArray(ref _colVfx, width);
+            var target = RentZeroedIntArray(ref _colTarget, width);
+            var targetUpper = RentZeroedIntArray(ref _colTargetTop, width);
+            var targetLower = RentZeroedIntArray(ref _colTargetBot, width);
             int columnMin = Math.Max(3, height * 35 / 100);
             int targetMin = Math.Max(4, height * 42 / 100);
             bool recentTarget = _hasKnownTarget && nowSec - _lastTargetTimestampSec < 0.14;
@@ -1293,7 +1189,7 @@ namespace FischMacro
             double deltaTimeSec, bool currentHolding, double nowSec = 0.0)
         {
             var outp = new PdControlOutput { ShouldHold = currentHolding, ModeLabel = "Idle" };
-            if (frame == null || !frame.TargetFound || frame.TargetIsCached || !frame.BoxFound || frame.BoxIsCached)
+            if (frame == null || !frame.TargetFound || !frame.BoxFound)
             {
                 ResetControlMotion();
                 outp.ShouldHold = false;
@@ -1326,10 +1222,10 @@ namespace FischMacro
             double sinceSwitchMs = Math.Max(0.0, (nowSec - _lastSwitchTimestampSec) * 1000.0);
             outp.CurrentHoldDwellMs = (int)Math.Round(sinceSwitchMs);
 
-            double kp = (rod != null && rod.CustomKp > 0) ? rod.CustomKp : cfg.Kp;
-            double kd = (rod != null && rod.CustomKd > 0) ? rod.CustomKd : cfg.Kd;
+            double kp = cfg.Kp;
+            double kd = cfg.Kd;
             double deadzone = Math.Max(0.4, cfg.DeadzonePx);
-            double clamp = Math.Max(deadzone + 5.0, (rod != null && rod.CustomPdClamp > 0) ? rod.CustomPdClamp : cfg.PdClamp);
+            double clamp = Math.Max(deadzone + 5.0, cfg.PdClamp);
             double alpha = Math.Max(0.15, Math.Min(1.0, cfg.DerivativeSmoothing));
             double baseMinSwitchMs = Math.Max(10.0, Math.Min(140.0, cfg.MinSwitchIntervalMs > 0 ? cfg.MinSwitchIntervalMs : 45.0));
 
@@ -1402,7 +1298,6 @@ namespace FischMacro
             if (frame.TargetLineX < wallZone && boxLeftEdge > 6.0)
             {
                 outp.ShouldHold = false;
-                outp.ControlSignal = -clamp;
                 outp.ModeLabel = "BoundaryLeft";
                 if (outp.ShouldHold != currentHolding) _lastSwitchTimestampSec = nowSec;
                 _filteredErrorRate *= 0.5;
@@ -1413,7 +1308,6 @@ namespace FischMacro
             if (frame.TargetLineX > frame.FrameWidth - wallZone && boxRightEdge < frame.FrameWidth - 6.0)
             {
                 outp.ShouldHold = true;
-                outp.ControlSignal = clamp;
                 outp.ModeLabel = "BoundaryRight";
                 if (outp.ShouldHold != currentHolding) _lastSwitchTimestampSec = nowSec;
                 _filteredErrorRate *= 0.5;
@@ -1464,8 +1358,6 @@ namespace FischMacro
             if (signal < -clamp) signal = -clamp;
 
             outp.PTerm = pTerm;
-            outp.DTerm = dTerm;
-            outp.ControlSignal = signal;
 
             // Adaptive hysteresis scales with bar width:
             double hystPx = Math.Max(deadzone, Math.Min(7.5, boxLen * 0.016));
@@ -1609,7 +1501,6 @@ namespace FischMacro
                 }
             }
 
-            res.WhitePixelCount = totalWhite * step * step;
             if (totalWhite < 6) return res;
 
             // Scale expected Shake circle diameter to monitor height (at 1080p radius ~32-75px; at 1440p ~44-100px)
@@ -1716,32 +1607,6 @@ namespace FischMacro
                 res.RadiusPx = bestRad;
             }
             return res;
-        }
-
-        public static bool HasSignificantWhitePixels(Bitmap bmp, int minWhitePixels)
-        {
-            if (bmp == null) return false;
-            byte[] buf;
-            int stride;
-            int bpp;
-            if (!CopyBitmapBytes(bmp, out buf, out stride, out bpp)) return false;
-
-            int count = 0;
-            int w = bmp.Width, h = bmp.Height;
-            for (int y = 0; y < h; y += 2)
-            {
-                int rowOff = y * stride;
-                for (int x = 0; x < w; x += 2)
-                {
-                    int idx = rowOff + x * bpp;
-                    if (buf[idx] >= 245 && buf[idx + 1] >= 245 && buf[idx + 2] >= 245)
-                    {
-                        count += 4;
-                        if (count >= minWhitePixels) return true;
-                    }
-                }
-            }
-            return false;
         }
 
         public static bool CopyBitmapBytes(Bitmap bmp, out byte[] bytes, out int stride, out int bpp)

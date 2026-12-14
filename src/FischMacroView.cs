@@ -104,8 +104,7 @@ namespace FischMacro
         private TextBox _labDescBox;
         private TextBox _labTolTargetBox, _labTolBoxBox, _labFpsBox;
         private CheckBox _labContrastCheck;
-        private TextBox _labTrackHexBox, _labTargetHexBox, _labBox1HexBox, _labBox2HexBox, _labBox3HexBox, _labArrowHexBox;
-        private Border _labTrackSw, _labTargetSw, _labBox1Sw, _labBox2Sw, _labBox3Sw, _labArrowSw;
+        private TextBox _labTrackHexBox, _labTargetHexBox, _labBox1HexBox, _labBox2HexBox, _labBox3HexBox;
         private Button _labUseMatchedBtn, _labSave, _labApply;
         private int _labGeneration;
         private bool _burstBusy;
@@ -115,9 +114,8 @@ namespace FischMacro
 
         // Tab 3: Advanced (Collapsible Power-User Settings)
         private TextBlock _advRodSummaryText, _advCastSummaryText, _advPdSummaryText;
-        private TextBox _profTargetHexBox, _profBox1HexBox, _profBox2HexBox, _profBox3HexBox, _profArrowHexBox, _profTrackHexBox;
-        private Border _profTargetSw, _profBox1Sw, _profBox2Sw, _profBox3Sw, _profArrowSw, _profTrackSw;
-        private TextBox _profTolTargetBox, _profTolBoxBox, _profTolArrowBox, _profSpeedFpsBox;
+        private TextBox _profTargetHexBox, _profBox1HexBox, _profBox2HexBox, _profBox3HexBox, _profTrackHexBox;
+        private TextBox _profTolTargetBox, _profTolBoxBox, _profSpeedFpsBox;
         private CheckBox _profContrastCheck, _profDimmingCheck, _profSkipShakeCheck;
         private TextBlock _profSaveFeedbackText;
 
@@ -135,8 +133,6 @@ namespace FischMacro
 
         private bool _suppressUiEvents;
         private bool _disposed;
-
-        public event Action<bool> ThemeToggled;
 
         public FischMacroView(MacroEngine engine, string configPath, MacroTheme initialTheme,
             Func<IntPtr> resolveRobloxHwnd, Action<string> externalLogger)
@@ -190,7 +186,6 @@ namespace FischMacro
             string labBox1 = hadLab && _labBox1HexBox != null ? _labBox1HexBox.Text : null;
             string labBox2 = hadLab && _labBox2HexBox != null ? _labBox2HexBox.Text : null;
             string labBox3 = hadLab && _labBox3HexBox != null ? _labBox3HexBox.Text : null;
-            string labArrow = hadLab && _labArrowHexBox != null ? _labArrowHexBox.Text : null;
             string labName = hadLab && _labNameBox != null ? _labNameBox.Text : null;
             string labDesc = hadLab && _labDescBox != null ? _labDescBox.Text : null;
             string labTolT = hadLab && _labTolTargetBox != null ? _labTolTargetBox.Text : null;
@@ -218,7 +213,6 @@ namespace FischMacro
                     if (_labBox1HexBox != null && labBox1 != null) _labBox1HexBox.Text = labBox1;
                     if (_labBox2HexBox != null && labBox2 != null) _labBox2HexBox.Text = labBox2;
                     if (_labBox3HexBox != null && labBox3 != null) _labBox3HexBox.Text = labBox3;
-                    if (_labArrowHexBox != null && labArrow != null) _labArrowHexBox.Text = labArrow;
                     if (_labNameBox != null && labName != null) _labNameBox.Text = labName;
                     if (_labDescBox != null && labDesc != null) _labDescBox.Text = labDesc;
                     if (_labTolTargetBox != null && labTolT != null) _labTolTargetBox.Text = labTolT;
@@ -1105,7 +1099,6 @@ namespace FischMacro
             _eyedropperTargetCombo.Items.Add("Control Bar Color 1");
             _eyedropperTargetCombo.Items.Add("Control Bar Color 2");
             _eyedropperTargetCombo.Items.Add("Control Bar Color 3");
-            _eyedropperTargetCombo.Items.Add("Direction Arrow");
             _eyedropperTargetCombo.Items.Add("Track Background");
             _eyedropperTargetCombo.SelectedIndex = 0;
             eyeRow.Children.Add(_eyedropperTargetCombo);
@@ -1220,12 +1213,11 @@ namespace FischMacro
             colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            AddLabColorField(colorGrid, 0, 0, "Fish Line", out _labTargetHexBox, out _labTargetSw);
-            AddLabColorField(colorGrid, 0, 2, "Track BG", out _labTrackHexBox, out _labTrackSw);
-            AddLabColorField(colorGrid, 1, 0, "Bar Color 1", out _labBox1HexBox, out _labBox1Sw);
-            AddLabColorField(colorGrid, 1, 2, "Bar Color 2", out _labBox2HexBox, out _labBox2Sw);
-            AddLabColorField(colorGrid, 2, 0, "Bar Color 3", out _labBox3HexBox, out _labBox3Sw);
-            AddLabColorField(colorGrid, 2, 2, "Arrow", out _labArrowHexBox, out _labArrowSw);
+            AddLabColorField(colorGrid, 0, 0, "Fish Line", out _labTargetHexBox);
+            AddLabColorField(colorGrid, 0, 2, "Track BG", out _labTrackHexBox);
+            AddLabColorField(colorGrid, 1, 0, "Bar Color 1", out _labBox1HexBox);
+            AddLabColorField(colorGrid, 1, 2, "Bar Color 2", out _labBox2HexBox);
+            AddLabColorField(colorGrid, 2, 0, "Bar Color 3", out _labBox3HexBox);
             Grid.SetColumn(colorGrid, 2);
             saveCols.Children.Add(colorGrid);
 
@@ -1263,23 +1255,20 @@ namespace FischMacro
             colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            AddProfileColorField(colorGrid, 0, 0, "Fish Line", out _profTargetHexBox, out _profTargetSw);
-            AddProfileColorField(colorGrid, 0, 2, "Track BG", out _profTrackHexBox, out _profTrackSw);
-            AddProfileColorField(colorGrid, 1, 0, "Bar Color 1", out _profBox1HexBox, out _profBox1Sw);
-            AddProfileColorField(colorGrid, 1, 2, "Bar Color 2", out _profBox2HexBox, out _profBox2Sw);
-            AddProfileColorField(colorGrid, 2, 0, "Bar Color 3", out _profBox3HexBox, out _profBox3Sw);
-            AddProfileColorField(colorGrid, 2, 2, "Arrow", out _profArrowHexBox, out _profArrowSw);
+            AddProfileColorField(colorGrid, 0, 0, "Fish Line", out _profTargetHexBox);
+            AddProfileColorField(colorGrid, 0, 2, "Track BG", out _profTrackHexBox);
+            AddProfileColorField(colorGrid, 1, 0, "Bar Color 1", out _profBox1HexBox);
+            AddProfileColorField(colorGrid, 1, 2, "Bar Color 2", out _profBox2HexBox);
+            AddProfileColorField(colorGrid, 2, 0, "Bar Color 3", out _profBox3HexBox);
             rodAdv.Children.Add(colorGrid);
 
             var tolRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 8), VerticalAlignment = VerticalAlignment.Center };
             _profTolTargetBox = UiFactory.MakeTextBox(_theme, "24", 48);
             _profTolBoxBox = UiFactory.MakeTextBox(_theme, "24", 48);
-            _profTolArrowBox = UiFactory.MakeTextBox(_theme, "6", 48);
             _profSpeedFpsBox = UiFactory.MakeTextBox(_theme, "90", 52);
 
             AddMiniField(tolRow, "Line Tol (±RGB)", _profTolTargetBox);
             AddMiniField(tolRow, "Bar Tol (±RGB)", _profTolBoxBox);
-            AddMiniField(tolRow, "Arrow Tol", _profTolArrowBox);
             AddMiniField(tolRow, "Scan Speed (FPS)", _profSpeedFpsBox);
 
             foreach (int presetFps in new[] { 60, 90, 120 })
@@ -1538,23 +1527,23 @@ namespace FischMacro
             parent.Children.Add(sp);
         }
 
-        private void AddProfileColorField(Grid grid, int row, int col, string label, out TextBox hexBox, out Border swatch)
+        private void AddProfileColorField(Grid grid, int row, int col, string label, out TextBox hexBox)
         {
-            var sp = BuildCompactColorPickerRow(label, out hexBox, out swatch, () => RenderBarPreviewCanvas());
+            var sp = BuildCompactColorPickerRow(label, out hexBox, () => RenderBarPreviewCanvas());
             Grid.SetRow(sp, row);
             Grid.SetColumn(sp, col);
             grid.Children.Add(sp);
         }
 
-        private void AddLabColorField(Grid grid, int row, int col, string label, out TextBox hexBox, out Border swatch)
+        private void AddLabColorField(Grid grid, int row, int col, string label, out TextBox hexBox)
         {
-            var sp = BuildCompactColorPickerRow(label, out hexBox, out swatch, () => RunLiveLabTrackerTest());
+            var sp = BuildCompactColorPickerRow(label, out hexBox, () => RunLiveLabTrackerTest());
             Grid.SetRow(sp, row);
             Grid.SetColumn(sp, col);
             grid.Children.Add(sp);
         }
 
-        private DockPanel BuildCompactColorPickerRow(string label, out TextBox hexBox, out Border swatch, Action onColorChanged)
+        private DockPanel BuildCompactColorPickerRow(string label, out TextBox hexBox, Action onColorChanged)
         {
             var dp = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
             var lbl = new TextBlock
@@ -1608,7 +1597,6 @@ namespace FischMacro
             dp.Children.Add(tb);
 
             hexBox = tb;
-            swatch = sw;
             return dp;
         }
 
@@ -1695,16 +1683,29 @@ namespace FischMacro
             }
         }
 
+        private IntPtr ResolveTargetRobloxHwnd()
+        {
+            IntPtr hwnd = IntPtr.Zero;
+            if (_resolveRobloxHwnd != null) { try { hwnd = _resolveRobloxHwnd(); } catch { } }
+            return hwnd != IntPtr.Zero ? hwnd : NativeMethods.FindRobloxWindow();
+        }
+
+        private static Bitmap CaptureVirtualScreen(out int vl, out int vt)
+        {
+            int vw, vh;
+            NativeMethods.GetVirtualScreenBounds(out vl, out vt, out vw, out vh);
+            if (vw <= 0 || vh <= 0) NativeMethods.GetPrimaryScreenSize(out vw, out vh);
+            return NativeMethods.CaptureScreenRegion(vl, vt, vw, vh);
+        }
+
         private bool LaunchScreenColorPicker(string slotLabel, TextBox targetHexBox)
         {
             if (_inModalDialog) return false;
             _inModalDialog = true;
             try
             {
-                int vl, vt, vw, vh;
-                NativeMethods.GetVirtualScreenBounds(out vl, out vt, out vw, out vh);
-                if (vw <= 0 || vh <= 0) NativeMethods.GetPrimaryScreenSize(out vw, out vh);
-                using (var screen = NativeMethods.CaptureScreenRegion(vl, vt, vw, vh))
+                int vl, vt;
+                using (var screen = CaptureVirtualScreen(out vl, out vt))
                 {
                     if (screen == null) return false;
                     var picker = new ScreenColorPickerWindow(screen, slotLabel, vl, vt);
@@ -1899,19 +1900,10 @@ namespace FischMacro
                 _profBox1HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor1);
                 _profBox2HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor2);
                 _profBox3HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor3);
-                _profArrowHexBox.Text = RodProfile.ToHex(_selectedRod.ArrowColor);
                 _profTrackHexBox.Text = RodProfile.ToHex(_selectedRod.TrackColor);
-
-                _profTargetSw.Background = MacroTheme.FromRgbInt(_selectedRod.TargetLineColor);
-                _profBox1Sw.Background = MacroTheme.FromRgbInt(_selectedRod.BoxColor1);
-                _profBox2Sw.Background = MacroTheme.FromRgbInt(_selectedRod.BoxColor2);
-                _profBox3Sw.Background = MacroTheme.FromRgbInt(_selectedRod.BoxColor3);
-                _profArrowSw.Background = MacroTheme.FromRgbInt(_selectedRod.ArrowColor);
-                _profTrackSw.Background = MacroTheme.FromRgbInt(_selectedRod.TrackColor);
 
                 _profTolTargetBox.Text = _selectedRod.TargetLineTolerance.ToString(CultureInfo.InvariantCulture);
                 _profTolBoxBox.Text = _selectedRod.BoxColorTolerance.ToString(CultureInfo.InvariantCulture);
-                _profTolArrowBox.Text = _selectedRod.ArrowTolerance.ToString(CultureInfo.InvariantCulture);
                 int fps = _selectedRod.DetectionFps >= 15 ? _selectedRod.DetectionFps : _cfg.TargetFps;
                 _profSpeedFpsBox.Text = fps.ToString(CultureInfo.InvariantCulture);
                 _profSkipShakeCheck.IsChecked = _selectedRod.SkipShake;
@@ -1944,12 +1936,10 @@ namespace FischMacro
             _selectedRod.BoxColor1 = RodProfile.ParseHex(_profBox1HexBox.Text, _selectedRod.BoxColor1);
             _selectedRod.BoxColor2 = RodProfile.ParseHex(_profBox2HexBox.Text, 0);
             _selectedRod.BoxColor3 = RodProfile.ParseHex(_profBox3HexBox.Text, 0);
-            _selectedRod.ArrowColor = RodProfile.ParseHex(_profArrowHexBox.Text, 0);
             _selectedRod.TrackColor = RodProfile.ParseHex(_profTrackHexBox.Text, _selectedRod.TrackColor);
 
             _selectedRod.TargetLineTolerance = Math.Max(0, Math.Min(45, ParseI(_profTolTargetBox.Text, _selectedRod.TargetLineTolerance)));
             _selectedRod.BoxColorTolerance = Math.Max(0, Math.Min(45, ParseI(_profTolBoxBox.Text, _selectedRod.BoxColorTolerance)));
-            _selectedRod.ArrowTolerance = Math.Max(0, Math.Min(35, ParseI(_profTolArrowBox.Text, _selectedRod.ArrowTolerance)));
             _selectedRod.DetectionFps = Math.Max(15, Math.Min(144, ParseI(_profSpeedFpsBox.Text, _cfg.TargetFps)));
             _selectedRod.SkipShake = _profSkipShakeCheck.IsChecked == true;
             _selectedRod.AdaptiveDimming = _profDimmingCheck.IsChecked == true;
@@ -2095,10 +2085,8 @@ namespace FischMacro
                     return;
                 }
                 var t = new FishingTracker();
-                var f = t.AnalyzeFishFrame(bmp, _selectedRod, false, 1.0, false);
-                bool triggers = f.TargetFound && !f.TargetIsCached
-                    && (f.TargetPixelCount >= _cfg.MinTargetLinePixelsToStart || f.TrackingMode == "BoxAnchoredContrast" || f.TrackingMode == "TrackAnchoredContrast")
-                    && f.BoxFound && f.BoxPixelCount >= _cfg.MinBoxPixelsToStart;
+                var f = t.AnalyzeFishFrame(bmp, _selectedRod, false, 1.0, false, _cfg.GlobalToleranceBoost, _cfg.GlobalEnhancedTracking);
+                bool triggers = FishingTracker.IsUsable(f, _cfg);
                 string msg = triggers
                     ? string.Format("BAR DETECTED ({0}) — Target={1}px, Bar={2}px, Track={3:0}%", f.TrackingMode, f.TargetPixelCount, f.BoxPixelCount, f.TrackCoverage * 100.0)
                     : string.Format("IDLE Clean (Auto-Cast OK) — Target={0}px, Bar={1}px, Track={2:0}%", f.TargetPixelCount, f.BoxPixelCount, f.TrackCoverage * 100.0);
@@ -2115,9 +2103,7 @@ namespace FischMacro
                 return;
             }
             // Hand focus to Roblox right on the UI thread (owns foreground) before worker runs the hold!
-            IntPtr hwnd = IntPtr.Zero;
-            if (_resolveRobloxHwnd != null) { try { hwnd = _resolveRobloxHwnd(); } catch { } }
-            if (hwnd == IntPtr.Zero) hwnd = NativeMethods.FindRobloxWindow();
+            IntPtr hwnd = ResolveTargetRobloxHwnd();
             if (hwnd != IntPtr.Zero) NativeMethods.TryFocusWindow(hwnd);
 
             _quickFeedbackText.Text = "Running Test Cast in Roblox...";
@@ -2374,12 +2360,7 @@ namespace FischMacro
             _ocrStatusText.Text = "Scanning Roblox hotbar with Windows OCR...";
             try
             {
-                IntPtr hwnd = IntPtr.Zero;
-                if (_resolveRobloxHwnd != null)
-                {
-                    try { hwnd = _resolveRobloxHwnd(); } catch { }
-                }
-                if (hwnd == IntPtr.Zero) hwnd = NativeMethods.FindRobloxWindow();
+                IntPtr hwnd = ResolveTargetRobloxHwnd();
                 var catSnapshot = _catalog.ToList();
                 var res = await Task.Run(() => RodOcrDetector.DetectRodFromScreenAsync(catSnapshot, hwnd));
                 if (_disposed) return;
@@ -2463,10 +2444,8 @@ namespace FischMacro
             _inModalDialog = true;
             try
             {
-                int vl, vt, vw, vh;
-                NativeMethods.GetVirtualScreenBounds(out vl, out vt, out vw, out vh);
-                if (vw <= 0 || vh <= 0) NativeMethods.GetPrimaryScreenSize(out vw, out vh);
-                using (var screen = NativeMethods.CaptureScreenRegion(vl, vt, vw, vh))
+                int vl, vt;
+                using (var screen = CaptureVirtualScreen(out vl, out vt))
                 {
                     if (screen == null) return;
                     var win = new FreezeCaptureWindow(screen, vl, vt);
@@ -2511,7 +2490,7 @@ namespace FischMacro
             try
             {
                 foreach (var box in new[] { _labNameBox, _labTargetHexBox, _labTrackHexBox, _labBox1HexBox,
-                    _labBox2HexBox, _labBox3HexBox, _labArrowHexBox }) box.Text = "";
+                    _labBox2HexBox, _labBox3HexBox }) box.Text = "";
             }
             finally { _suppressUiEvents = false; }
         }
@@ -2604,7 +2583,6 @@ namespace FischMacro
             int b1Rgb = RodProfile.ParseHex(_labBox1HexBox != null ? _labBox1HexBox.Text : "", 0xF1F1F1);
             int b2Rgb = RodProfile.ParseHex(_labBox2HexBox != null ? _labBox2HexBox.Text : "", 0);
             int b3Rgb = RodProfile.ParseHex(_labBox3HexBox != null ? _labBox3HexBox.Text : "", 0);
-            int arrRgb = RodProfile.ParseHex(_labArrowHexBox != null ? _labArrowHexBox.Text : "", 0);
 
             int tTol = Math.Max(0, Math.Min(45, ParseI(_labTolTargetBox != null ? _labTolTargetBox.Text : "18", 18)));
             int bTol = Math.Max(0, Math.Min(45, ParseI(_labTolBoxBox != null ? _labTolBoxBox.Text : "18", 18)));
@@ -2625,10 +2603,10 @@ namespace FischMacro
                 BoxColor1 = b1Rgb,
                 BoxColor2 = b2Rgb,
                 BoxColor3 = b3Rgb,
-                ArrowColor = arrRgb,
+                ArrowColor = 0,
                 TargetLineTolerance = tTol,
                 BoxColorTolerance = bTol,
-                ArrowTolerance = arrRgb > 0 ? 8 : 0,
+                ArrowTolerance = 0,
                 DetectionFps = fps,
                 AdaptiveDimming = true,
                 SkipShake = false,
@@ -2639,7 +2617,7 @@ namespace FischMacro
         private string LabSettingsKey(RodProfile r)
         {
             return string.Join("/", r.TrackColor, r.TargetLineColor, r.BoxColor1, r.BoxColor2, r.BoxColor3,
-                r.ArrowColor, r.TargetLineTolerance, r.BoxColorTolerance, r.UseContrastFallback,
+                r.TargetLineTolerance, r.BoxColorTolerance, r.UseContrastFallback,
                 _cfg.GlobalToleranceBoost, _cfg.GlobalEnhancedTracking, _cfg.MinTargetLinePixelsToStart, _cfg.MinBoxPixelsToStart);
         }
 
@@ -2647,11 +2625,11 @@ namespace FischMacro
         {
             if (_labSourceBitmap == null || _labAnalysis == null || !_labAnalysis.Success ||
                 _labLiveTest == null || !_labLiveTest.PassedNormal) return false;
-            foreach (var box in new[] { _labTargetHexBox, _labTrackHexBox, _labBox1HexBox, _labBox2HexBox, _labBox3HexBox, _labArrowHexBox })
+            foreach (var box in new[] { _labTargetHexBox, _labTrackHexBox, _labBox1HexBox, _labBox2HexBox, _labBox3HexBox })
             {
                 string value = box.Text.Trim();
                 if (value.Equals("None", StringComparison.OrdinalIgnoreCase) &&
-                    (box == _labBox2HexBox || box == _labBox3HexBox || box == _labArrowHexBox)) continue;
+                    (box == _labBox2HexBox || box == _labBox3HexBox)) continue;
                 if (value.StartsWith("#")) value = value.Substring(1);
                 if (value.Length != 6 || RodProfile.ParseHex(value, -1) < 0) return false;
             }
@@ -2732,7 +2710,6 @@ namespace FischMacro
                     _labBox1HexBox.Text = RodProfile.ToHex(_labAnalysis.BoxColor1);
                     _labBox2HexBox.Text = RodProfile.ToHex(_labAnalysis.BoxColor2);
                     _labBox3HexBox.Text = RodProfile.ToHex(_labAnalysis.BoxColor3);
-                    _labArrowHexBox.Text = RodProfile.ToHex(_labAnalysis.ArrowColor);
 
                     if (_labTolTargetBox != null) _labTolTargetBox.Text = _labAnalysis.SuggestedTargetTolerance.ToString(CultureInfo.InvariantCulture);
                     if (_labTolBoxBox != null) _labTolBoxBox.Text = _labAnalysis.SuggestedBoxTolerance.ToString(CultureInfo.InvariantCulture);
@@ -2770,17 +2747,8 @@ namespace FischMacro
             if (_labEmptyStatePanel != null) _labEmptyStatePanel.Visibility = Visibility.Collapsed;
             bool showDim = _labDimPreviewToggle != null && _labDimPreviewToggle.IsChecked == true;
             using (var annotated = BarImageAnalyzer.RenderAnnotatedPreview(_labSourceBitmap, _labAnalysis, _labLiveTest, showDim))
-            using (var ms = new MemoryStream())
             {
-                annotated.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-                ms.Position = 0;
-                var bi = new BitmapImage();
-                bi.BeginInit();
-                bi.CacheOption = BitmapCacheOption.OnLoad;
-                bi.StreamSource = ms;
-                bi.EndInit();
-                bi.Freeze();
-                _labPreviewImage.Source = bi;
+                _labPreviewImage.Source = FreezeCaptureWindow.BitmapToImageSource(annotated);
             }
         }
 
@@ -2811,8 +2779,7 @@ namespace FischMacro
                 case 1: _labBox1HexBox.Text = hex; break;
                 case 2: _labBox2HexBox.Text = hex; break;
                 case 3: _labBox3HexBox.Text = hex; break;
-                case 4: _labArrowHexBox.Text = hex; break;
-                case 5: _labTrackHexBox.Text = hex; break;
+                case 4: _labTrackHexBox.Text = hex; break;
             }
             _labStatusText.Text = string.Format("Picked {0} -> applied to {1}.", hex, _eyedropperTargetCombo.SelectedItem);
         }
@@ -2944,9 +2911,7 @@ namespace FischMacro
             {
                 if (_overlaysVisible) HideOverlays();
                 // Hand foreground focus directly to Roblox on the UI thread (clicking Start in FischMacro now focuses Roblox 100%!)
-                IntPtr hwnd = IntPtr.Zero;
-                if (_resolveRobloxHwnd != null) { try { hwnd = _resolveRobloxHwnd(); } catch { } }
-                if (hwnd == IntPtr.Zero) hwnd = NativeMethods.FindRobloxWindow();
+                IntPtr hwnd = ResolveTargetRobloxHwnd();
                 if (hwnd != IntPtr.Zero) NativeMethods.TryFocusWindow(hwnd);
                 _engine.Start();
             }
@@ -3221,8 +3186,6 @@ namespace FischMacro
             _cfg.DarkTheme = dark;
             PersistAndApplyConfig();
             ApplyTheme(dark ? MacroTheme.CreateDark() : MacroTheme.CreateLight());
-            var h = ThemeToggled;
-            if (h != null) h(dark);
         }
 
         public void Dispose()

@@ -83,7 +83,7 @@ namespace FischMacro
             };
             var verText = new TextBlock
             {
-                Text = "v1.0.5",
+                Text = "v1.0.6",
                 Foreground = theme.Accent,
                 FontWeight = FontWeights.SemiBold,
                 FontSize = 10.5

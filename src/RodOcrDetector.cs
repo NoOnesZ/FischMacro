@@ -14,7 +14,6 @@ namespace FischMacro
 {
     public sealed class RodOcrResult
     {
-        public bool Available { get; set; }
         public string StatusMessage { get; set; }
         public List<string> RawLines { get; set; }
         public RodMatchResult BestMatch { get; set; }
@@ -102,7 +101,6 @@ namespace FischMacro
                 {
                     return new RodOcrResult
                     {
-                        Available = GetEngine() != null,
                         StatusMessage = "Failed to capture hotbar screen region."
                     };
                 }
@@ -114,7 +112,6 @@ namespace FischMacro
         {
             var result = new RodOcrResult();
             var engine = GetEngine();
-            result.Available = engine != null;
             if (engine == null)
             {
                 result.StatusMessage = "Windows OCR is unavailable (make sure an English language pack is installed in Windows).";

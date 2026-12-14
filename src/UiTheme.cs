@@ -646,46 +646,6 @@ namespace FischMacro
             };
         }
 
-        public static Border MakeSubCard(MacroTheme t, UIElement child, Thickness? margin = null)
-        {
-            return new Border
-            {
-                Background = t.BgElevated,
-                BorderBrush = t.BorderSubtle,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(12, 10, 12, 10),
-                Margin = margin ?? new Thickness(0, 0, 0, 8),
-                Child = child
-            };
-        }
-
-        public static StackPanel MakeHeaderBlock(MacroTheme t, string title, string subtitle)
-        {
-            var sp = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
-            sp.Children.Add(new TextBlock
-            {
-                Text = title,
-                Foreground = t.TextPrimary,
-                FontFamily = UiFont,
-                FontSize = 14,
-                FontWeight = FontWeights.Bold
-            });
-            if (!string.IsNullOrEmpty(subtitle))
-            {
-                sp.Children.Add(new TextBlock
-                {
-                    Text = subtitle,
-                    Foreground = t.TextSecondary,
-                    FontFamily = UiFont,
-                    FontSize = 11.5,
-                    TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(0, 3, 0, 0)
-                });
-            }
-            return sp;
-        }
-
         public static Button MakeButton(MacroTheme t, string text, WpfBrush bg, WpfBrush fg, RoutedEventHandler onClick, double minWidth = 0, double radius = 7)
         {
             var btn = new Button
@@ -740,17 +700,6 @@ namespace FischMacro
             };
             if (!double.IsNaN(width) && width > 0) cb.Width = width;
             return cb;
-        }
-
-        public static Border MakeDivider(MacroTheme t)
-        {
-            return new Border
-            {
-                Height = 1,
-                Background = t.BorderSubtle,
-                Opacity = 0.65,
-                Margin = new Thickness(0, 8, 0, 10)
-            };
         }
 
         /// <summary>

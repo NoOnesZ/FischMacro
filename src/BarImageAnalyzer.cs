@@ -33,7 +33,6 @@ namespace FischMacro
 
         public int SuggestedTargetTolerance { get; set; }
         public int SuggestedBoxTolerance { get; set; }
-        public int SuggestedArrowTolerance { get; set; }
         public double EstimatedBoxWidthPercent { get; set; }
         public double EstimatedControlStat { get; set; }
         public bool RecommendContrastFallback { get; set; }
@@ -52,8 +51,6 @@ namespace FischMacro
 
     public sealed class LabTrackerTestResult
     {
-        public int BandOffsetY { get; set; }
-        public int BandHeight { get; set; }
         public TrackingFrameResult NormalFrame { get; set; }
         public TrackingFrameResult DimmedFrame { get; set; }
         public bool PassedNormal { get; set; }
@@ -99,7 +96,6 @@ namespace FischMacro
             a.SuggestedBoxTolerance = profile.BoxColorTolerance;
             a.SuggestedTargetTolerance = profile.TargetLineTolerance;
             a.RecommendContrastFallback = profile.UseContrastFallback;
-            a.SuggestedArrowTolerance = 0;
             if (a.Success) a.ClosestCatalogMatch = new RodMatchResult { Rod = profile.Clone(), Score = 1 };
             a.DiagnosticNote = a.Summary = a.Success ? profile.Name + " bar and fish line detected" : "Gradient found. Capture again with the fish line visible.";
             return true;
@@ -111,7 +107,6 @@ namespace FischMacro
             {
                 SuggestedTargetTolerance = 18,
                 SuggestedBoxTolerance = 18,
-                SuggestedArrowTolerance = 8,
                 RecommendContrastFallback = true
             };
             if (bmp == null || bmp.Width < 40 || bmp.Height < 12)
@@ -705,7 +700,6 @@ namespace FischMacro
 
             // Keep ArrowColor = 0 by default for newly extracted custom rods (avoids dimmed-bar ArrowFallback collision!)
             res.ArrowColor = 0;
-            res.SuggestedArrowTolerance = 0;
             res.Success = res.HasSliderBox && res.HasTargetLine && res.BoxColor1 != 0;
 
             // 9. Match extracted color signature against built-in Custom UI catalog
@@ -848,8 +842,6 @@ namespace FischMacro
 
             if (source.Height <= 64) { yTop = 0; bh = source.Height; }
             var cfg = settings ?? new MacroConfig();
-            res.BandOffsetY = yTop;
-            res.BandHeight = bh;
 
             using (var strip = new Bitmap(source.Width, bh, PixelFormat.Format24bppRgb))
             {
@@ -964,11 +956,6 @@ namespace FischMacro
             int cy = Math.Max(0, Math.Min(bmp.Height - 1, y));
             var c = bmp.GetPixel(cx, cy);
             return (c.R << 16) | (c.G << 8) | c.B;
-        }
-
-        public static Bitmap RenderAnnotatedPreview(Bitmap source, BarAnalysisResult analysis)
-        {
-            return RenderAnnotatedPreview(source, analysis, null, false);
         }
 
         public static Bitmap RenderAnnotatedPreview(Bitmap source, BarAnalysisResult analysis,

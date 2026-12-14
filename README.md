@@ -14,8 +14,8 @@ Purely external Roblox **Fisch** fishing macro for Windows x64 (WPF, `.NET Frame
   - Filters vivid foreign-hue slash VFX (Rage/Peppermint **RED**, Piercing/Trident **DARK BLUE**, Spooky **GREEN**) and bridges slash gaps up to `42px`.
   - Self-calibrating per-column median contrast box tracks semi-transparent dimmed bars and 3-slash buff halos without `ArrowFallback` teleports.
   - Full support for **Hollow Dual-Edge** bars (e.g., `Astraeus Serenade` and single-color bordered bars) plus a dedicated gradient & slash-proof tracker for **`Onirifalx`**.
-- **Auto-Cast Charge Meter, Catch Confirmation & Watchdog (`MacroEngine.cs`):**
-  - Live cast charge meter reader (`CastMeter`), catch progress strip & banner OCR confirmation, brief-occlusion hold grace (`<36ms`), and no-bite recast watchdog.
+- **Auto-Cast Charge Meter, Bar-Clear Recast & Watchdog (`MacroEngine.cs`):**
+  - Live cast charge meter reader (`CastMeter`), instant bar-clear recast (`IsBarPresent`), color-agnostic catch progress strip, brief-occlusion hold grace (`<36ms`), and no-bite recast watchdog.
 - **Default UI + 80+ Built-In Custom UI Rods + Visibility Filter:**
   - Click **`Choose UIs...`** in **Quick Fish** to pick only the Custom UI rods you own/use (`Default UI` and `[Mine]` rods always remain visible; OCR/Color Lab automatically unhides matched rods).
   - Built-in Windows WinRT OCR (`Auto-Detect Rod (OCR)`) identifies your equipped rod from the Roblox hotbar.

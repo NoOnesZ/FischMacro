@@ -32,11 +32,6 @@ namespace FischMacro
 
         // Per-rod Detection Speed (FPS, 0 = use global TargetFps)
         public int DetectionFps { get; set; }
-
-        // Optional per-rod PD overrides (<= 0 means use global tuning)
-        public double CustomKp { get; set; }
-        public double CustomKd { get; set; }
-        public double CustomPdClamp { get; set; }
         public bool IsUserCreated { get; set; }
 
         public double ControlWidthPercent
@@ -99,7 +94,6 @@ namespace FischMacro
         public string DetectedRodName { get; set; }
         public bool MappedToDefaultUi { get; set; }
         public double Score { get; set; }
-        public string MatchedText { get; set; }
     }
 
     public static class RodCatalog
@@ -239,7 +233,6 @@ namespace FischMacro
 
             RodProfile bestRaw = null;
             double bestScore = 0.0;
-            string bestMatched = null;
 
             foreach (var rod in searchPool)
             {
@@ -258,7 +251,6 @@ namespace FischMacro
                     {
                         bestRaw = rod;
                         bestScore = score;
-                        bestMatched = rod.Name;
                     }
                     continue;
                 }
@@ -270,7 +262,6 @@ namespace FischMacro
                     {
                         bestRaw = rod;
                         bestScore = sim;
-                        bestMatched = line;
                     }
 
                     string[] lineWords = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
@@ -285,7 +276,6 @@ namespace FischMacro
                             {
                                 bestRaw = rod;
                                 bestScore = wsim;
-                                bestMatched = window;
                             }
                         }
                     }
@@ -311,8 +301,7 @@ namespace FischMacro
                 Rod = resolved,
                 DetectedRodName = bestRaw.Name,
                 MappedToDefaultUi = mapToDefault,
-                Score = bestScore,
-                MatchedText = bestMatched
+                Score = bestScore
             };
         }
 
@@ -352,8 +341,7 @@ namespace FischMacro
                 Rod = bestRod,
                 DetectedRodName = bestRod.Name,
                 MappedToDefaultUi = string.Equals(bestRod.Name, RodProfile.DefaultUiName, StringComparison.OrdinalIgnoreCase),
-                Score = score,
-                MatchedText = "Color Match"
+                Score = score
             };
         }
 

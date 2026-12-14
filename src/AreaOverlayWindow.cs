@@ -253,7 +253,6 @@ namespace FischMacro
         private WpfPoint _startDip;
 
         public Bitmap CroppedResult { get; private set; }
-        public ScreenRect SelectedPhysicalRect { get; private set; }
 
         public FreezeCaptureWindow(Bitmap frozenScreen, int originX = 0, int originY = 0)
         {
@@ -382,7 +381,6 @@ namespace FischMacro
 
             if (pw >= 30 && ph >= 12)
             {
-                SelectedPhysicalRect = new ScreenRect(px, py, pw, ph);
                 CroppedResult = _frozenScreen.Clone(new System.Drawing.Rectangle(px, py, pw, ph), _frozenScreen.PixelFormat);
                 DialogResult = true;
             }
@@ -429,7 +427,6 @@ namespace FischMacro
         private readonly WpfShapes.Rectangle[,] _cells;
 
         public int PickedRgb { get; private set; }
-        public bool HasPicked { get; private set; }
 
         public ScreenColorPickerWindow(Bitmap frozenScreen, string targetLabel, int originX = 0, int originY = 0)
         {
@@ -621,7 +618,6 @@ namespace FischMacro
             int py = Math.Max(0, Math.Min(_frozenScreen.Height - 1, (int)Math.Round(pos.Y * _frozenScreen.Height / ActualHeight)));
             var c = _frozenScreen.GetPixel(px, py);
             PickedRgb = (c.R << 16) | (c.G << 8) | c.B;
-            HasPicked = true;
             DialogResult = true;
             Close();
         }

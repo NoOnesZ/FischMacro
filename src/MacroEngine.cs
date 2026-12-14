@@ -49,7 +49,6 @@ namespace FischMacro
         public event Action<bool> RunningStateChanged;
 
         public bool IsRunning { get { return _running; } }
-        public MacroState CurrentState { get { return _state; } }
 
         public MacroEngine(MacroConfig initialConfig, Func<IntPtr> preferredRobloxHwnd = null)
         {
@@ -57,11 +56,6 @@ namespace FischMacro
             _config = initialConfig != null ? initialConfig.Clone() : new MacroConfig();
             _catalog = RodCatalog.BuildMergedCatalog(_config.CustomRods);
             _activeRod = ResolveRod(_config.SelectedRodName);
-        }
-
-        public void SetRobloxWindowResolver(Func<IntPtr> resolver)
-        {
-            lock (_lock) _preferredRobloxHwnd = resolver;
         }
 
         public MacroConfig GetConfigSnapshot()
@@ -76,7 +70,7 @@ namespace FischMacro
 
         public RodProfile GetActiveRodSnapshot()
         {
-            lock (_lock) return _activeRod != null ? _activeRod.Clone() : RodCatalogData.GetBuiltInProfiles()[0].Clone();
+            lock (_lock) return _activeRod != null ? _activeRod.Clone() : RodCatalog.CreateDefaultUiProfile();
         }
 
         public void ApplyConfig(MacroConfig newConfig)
@@ -212,8 +206,8 @@ namespace FischMacro
             int consecutiveDetectFrames = 0;
             bool unexpectedCrash = false;
 
-            int screenW, screenH;
-            NativeMethods.GetPrimaryScreenSize(out screenW, out screenH);
+            int ignoredScreenW, screenH;
+            NativeMethods.GetPrimaryScreenSize(out ignoredScreenW, out screenH);
             bool timerBoosted = false;
             var fastFishCapture = new NativeMethods.FastScreenCapture();
             var fastLumaCapture = new NativeMethods.FastScreenCapture();

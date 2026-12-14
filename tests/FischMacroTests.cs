@@ -78,9 +78,9 @@ public static class FischMacroTests
             {
                 tracker.AnalyzeFishFrame(first, rod, false, 1);
                 var f = tracker.AnalyzeFishFrame(next, rod, false, 1.011);
-                Assert(!f.TargetFound || f.TargetIsCached, "Accepted one-frame teleport");
+                Assert(!f.TargetFound, "Accepted one-frame teleport");
                 var confirmed = tracker.AnalyzeFishFrame(next, rod, false, 1.023);
-                Assert(confirmed.TargetFound && !confirmed.TargetIsCached && Math.Abs(confirmed.TargetLineX - 695) < 3, "Never recovered");
+                Assert(confirmed.TargetFound && Math.Abs(confirmed.TargetLineX - 695) < 3, "Never recovered");
             }
         });
         Run("Profile saves preserve global FPS and failed scans cannot overwrite Default UI", () =>
@@ -412,9 +412,9 @@ public static class FischMacroTests
         frame.BoxCenterX = 360;
         var resumed = tracker.ComputePdControl(frame, rod, config, 1 / 60.0, false, 1.22);
         Assert(resumed.ShouldHold, "Reacquisition must not treat 220 ms of movement as one frame");
-        frame.TargetIsCached = true;
-        var cached = tracker.ComputePdControl(frame, rod, config, 1 / 60.0, true, 1.24);
-        Assert(!cached.ShouldHold, "Cached positions must not keep mouse down");
+        frame.TargetFound = false;
+        var missing = tracker.ComputePdControl(frame, rod, config, 1 / 60.0, true, 1.24);
+        Assert(!missing.ShouldHold, "Missing target must not keep mouse down");
     }
 
     private static void TestPdController()
@@ -1700,7 +1700,7 @@ public static class FischMacroTests
             using (var vioDim = new SolidBrush(Color.FromArgb(72, 40, 115))) g.FillRectangle(vioDim, 570, 0, 5, 36);
             using (var tgt = new SolidBrush(Color.FromArgb(140, 122, 130))) g.FillRectangle(tgt, 362, 0, 5, 36);
             var fDim = tracker.AnalyzeFishFrame(dimmed, rod, true, 1.03, true);
-            Assert(fDim.BoxFound && !fDim.BoxIsCached && FishingTracker.IsBarPresent(fDim),
+            Assert(fDim.BoxFound && FishingTracker.IsBarPresent(fDim),
                 "Dimmed 45% Astraeus hollow bar lost! Mode=" + fDim.TrackingMode);
             Assert(Math.Abs(fDim.BoxCenterX - 382.0) <= 8.0, "Dimmed Astraeus center off: " + fDim.BoxCenterX);
         }
@@ -1714,7 +1714,7 @@ public static class FischMacroTests
             using (var vio = new SolidBrush(Color.FromArgb(160, 89, 255))) g.FillRectangle(vio, 570, 0, 5, 36);
             using (var tgt = new SolidBrush(Color.FromArgb(140, 122, 130))) g.FillRectangle(tgt, 365, 0, 5, 36);
             var fSl = tracker.AnalyzeFishFrame(slashed, rod, true, 1.05, true);
-            Assert(fSl.BoxFound && !fSl.BoxIsCached && FishingTracker.IsBarPresent(fSl),
+            Assert(fSl.BoxFound && FishingTracker.IsBarPresent(fSl),
                 "Single-border occluded Astraeus bar lost! Mode=" + fSl.TrackingMode);
             Assert(Math.Abs(fSl.BoxCenterX - 382.0) <= 10.0, "Single-border occluded center off: " + fSl.BoxCenterX);
         }
