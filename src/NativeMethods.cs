@@ -136,6 +136,10 @@ namespace FischMacro
         [DllImport("user32.dll")]
         public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
 
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
+
         public const uint GA_ROOT = 2;
         public const int VK_LBUTTON = 0x01;
 
@@ -241,18 +245,26 @@ namespace FischMacro
             return firstFound;
         }
 
+        private static IntPtr ResolveRootWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr root = GetAncestor(hwnd, GA_ROOT);
+            return root != IntPtr.Zero ? root : hwnd;
+        }
+
         public static bool TryFocusWindow(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
-            if (IsIconic(hwnd)) ShowWindow(hwnd, 9); // SW_RESTORE
-            if (GetForegroundWindow() == hwnd) return true;
+            IntPtr root = ResolveRootWindow(hwnd);
+            if (IsIconic(root)) ShowWindow(root, 9); // SW_RESTORE
+            if (GetForegroundWindow() == root) return true;
 
             IntPtr fg = GetForegroundWindow();
             uint curTid = GetCurrentThreadId();
             uint fgPid;
             uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
             uint targetPid;
-            uint targetTid = GetWindowThreadProcessId(hwnd, out targetPid);
+            uint targetTid = GetWindowThreadProcessId(root, out targetPid);
 
             bool attachedFg = false;
             bool attachedTarget = false;
@@ -263,8 +275,8 @@ namespace FischMacro
                 if (targetTid != 0 && targetTid != curTid && targetTid != fgTid)
                     attachedTarget = AttachThreadInput(curTid, targetTid, true);
 
-                BringWindowToTop(hwnd);
-                SetForegroundWindow(hwnd);
+                BringWindowToTop(root);
+                SetForegroundWindow(root);
             }
             catch { }
             finally
@@ -273,30 +285,34 @@ namespace FischMacro
                 if (attachedFg) AttachThreadInput(curTid, fgTid, false);
             }
 
-            if (GetForegroundWindow() != hwnd)
+            if (GetForegroundWindow() != root)
             {
                 System.Threading.Thread.Sleep(60);
             }
-            return GetForegroundWindow() == hwnd;
+            return GetForegroundWindow() == root;
         }
 
         public static bool IsWindowFocusedAndAlive(IntPtr hwnd)
         {
-            if (hwnd == IntPtr.Zero) return false;
-            return IsWindow(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd;
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
+            IntPtr root = ResolveRootWindow(hwnd);
+            return !IsIconic(root) && GetForegroundWindow() == root;
         }
 
         /// <summary>
-        /// Checks whether screen coordinate (x, y) is unobstructed and actually hits the target root window
-        /// (prevents Always-On-Top overlays or FischMacro's own window from stealing clicks!).
+        /// Checks whether screen coordinate (x, y) is unobstructed and hits the target Roblox window
+        /// (supports both standalone top-level Roblox windows and child Roblox windows docked inside RoMulti!).
         /// </summary>
-        public static bool IsPointOnWindow(IntPtr targetRootHwnd, int x, int y)
+        public static bool IsPointOnWindow(IntPtr targetHwnd, int x, int y)
         {
-            if (targetRootHwnd == IntPtr.Zero) return false;
+            if (targetHwnd == IntPtr.Zero) return false;
             IntPtr hit = WindowFromPoint(new POINT { X = x, Y = y });
             if (hit == IntPtr.Zero) return false;
-            IntPtr root = GetAncestor(hit, GA_ROOT);
-            return hit == targetRootHwnd || root == targetRootHwnd;
+            if (hit == targetHwnd || IsChild(targetHwnd, hit)) return true;
+            IntPtr targetRoot = ResolveRootWindow(targetHwnd);
+            if (targetRoot == targetHwnd)
+                return GetAncestor(hit, GA_ROOT) == targetHwnd;
+            return false;
         }
 
         /// <summary>

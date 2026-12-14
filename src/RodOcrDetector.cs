@@ -166,41 +166,6 @@ namespace FischMacro
             return result;
         }
 
-        public static async Task<string> ReadCatchBannerAsync(Bitmap source)
-        {
-            // The capture belongs to this request even if fishing resumes before OCR finishes.
-            using (source)
-            {
-                try
-                {
-                    var engine = GetEngine();
-                    if (engine == null) return null;
-                    var allLines = new List<string>();
-                    using (var image = UpscaleBitmap(source, 1.75))
-                    {
-                        var lines1 = await RunOcrPassAsync(engine, image).ConfigureAwait(false);
-                        allLines.AddRange(lines1);
-                    }
-                    string text1 = string.Join(" ", allLines);
-                    bool completeOutcome = FishingStats.IsFailure(text1) || FishingStats.IsCatch(text1);
-                    // Pass 2: high-contrast inverted grayscale catches glowing gold/white text over bright cosmic particles!
-                    if (!completeOutcome)
-                    {
-                        using (var inv = CreateInvertedGrayscaleUpscaled(source, 1.75))
-                        {
-                            var lines2 = await RunOcrPassAsync(engine, inv).ConfigureAwait(false);
-                            allLines.AddRange(lines2);
-                        }
-                    }
-                    string combined = string.Join(" ", DedupeLines(allLines));
-                    if (FishingStats.IsCatch(combined) || FishingStats.IsFailure(combined))
-                        return combined.ToLowerInvariant();
-                }
-                catch { } // Visual tracking still works when OCR is unavailable.
-                return null;
-            }
-        }
-
         private static async Task<List<string>> RunOcrPassAsync(OcrEngine engine, Bitmap bmp)
         {
             var lines = new List<string>();

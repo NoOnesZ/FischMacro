@@ -24,7 +24,6 @@ Purely external Roblox **Fisch** fishing macro for Windows x64 (WPF, `.NET Frame
   - Unquantized median RGB extraction, solid & hollow dual-edge detection, full-height + vertical-protrusion Fish Line detection, and an 11×11 magnifier screen eyedropper.
   - **Burst · Auto** samples the visible red box nine times. Five frames nominate colors and tolerances. Four separate frames check line position, bar geometry and movement. Keep the bar visible and moving. Use **Save New** for a separate copy or **Apply to Active** to replace active colors. An unverified burst cannot overwrite a profile.
   - Single images support manual editing and a dimmed preview. Only a moving burst can earn a green verification badge. Agreement measures visual consistency, not the probability of catching a fish.
-- **Session statistics** reset at Start. English OCR confirms catches and supported loss messages. Each fight counts once. Timeouts, interruptions and unreadable results stay in Unknown. Rates include unknown fights in the denominator and can undercount successes. A gap is a tracking interruption of at least 85 ms while the bar appears present. Scan time measures work through the control decision, excluding display and game latency.
 - **Clean Dark / Light WPF UI:** 3 focused tabs (**Quick Fish**, **Color Lab**, **Advanced**), toggleable **Live Monitor** and **Activity Log**, and full theme sync inside RoMulti.
 
 ## Usage

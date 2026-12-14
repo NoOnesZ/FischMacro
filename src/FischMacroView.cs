@@ -48,7 +48,6 @@ namespace FischMacro
         private Border _statusBadge;
         private TextBlock _statusBadgeText;
         private TextBlock _headerDetailText;
-        private TextBlock _fishCountText, _sessionStats;
         private TextBlock _fpsText;
         private Button _startStopBtn;
         private Button _overlayBtn;
@@ -312,29 +311,9 @@ namespace FischMacro
             _statusBadge.Child = _statusBadgeText;
             topLine.Children.Add(_statusBadge);
 
-            _fishCountText = new TextBlock
-            {
-                Text = "Catches: 0",
-                Foreground = _theme.TextPrimary,
-                FontWeight = FontWeights.SemiBold,
-                FontSize = 12.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 10, 0)
-            };
-            topLine.Children.Add(_fishCountText);
-
-            topLine.Children.Add(new TextBlock
-            {
-                Text = "·",
-                Foreground = _theme.TextMuted,
-                FontSize = 12,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 10, 0)
-            });
-
             _fpsText = new TextBlock
             {
-                Text = "Speed: -- FPS",
+                Text = "-- FPS",
                 Foreground = _theme.TextMuted,
                 FontSize = 11.5,
                 VerticalAlignment = VerticalAlignment.Center
@@ -351,14 +330,6 @@ namespace FischMacro
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
             leftHdr.Children.Add(_headerDetailText);
-            _sessionStats = new TextBlock
-            {
-                Text = "Session · No completed fights",
-                Foreground = _theme.TextSecondary, FontSize = 11.5, Margin = new Thickness(0, 3, 8, 0),
-                TextWrapping = TextWrapping.Wrap,
-                ToolTip = "Session since Start. Rates use all completed fights, including unknown results. Gaps count tracking losses over 85 ms."
-            };
-            leftHdr.Children.Add(_sessionStats);
 
             Grid.SetColumn(leftHdr, 0);
             hdrGrid.Children.Add(leftHdr);
@@ -3126,18 +3097,8 @@ namespace FischMacro
                     _statusBadgeText.Foreground = _theme.TextSecondary;
                 }
 
-                _fishCountText.Text = "Catches: " + t.FishCaughtCount;
                 _fpsText.Text = t.ActualFps > 1 ? string.Format("{0:0} FPS", t.ActualFps) : "-- FPS";
                 if (t.ScanMs > 0) _fpsText.Text += string.Format(" · Scan {0:0.0} ms", t.ScanMs);
-                var stats = t.Stats;
-                if (stats != null)
-                {
-                    int total = stats.Caught + stats.Failed + stats.Unknown;
-                    _sessionStats.Text = (total == 0 ? "No completed fights" :
-                        string.Format("{0} fights · Caught {1} ({2:0.#}%) · Failed {3} · Unknown {4}",
-                            total, stats.Caught, stats.Caught * 100.0 / total, stats.Failed, stats.Unknown))
-                        + " · Gaps " + stats.TrackingLosses;
-                }
                 _headerDetailText.Text = t.StatusDetail ?? "";
 
                 if (_cfg.ShowLivePreview)

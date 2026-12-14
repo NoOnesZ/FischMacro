@@ -127,17 +127,6 @@ public static class FischMacroTests
             }
             finally { foreach (var frame in frames) frame.Dispose(); }
         });
-        Run("Only explicit outcomes enter catch metrics, repeated catches count per fight", () =>
-        {
-            var stats = new FishingStats();
-            stats.Finish(null);
-            stats.Finish("You just caught a fish");
-            stats.Finish("You just caught a fish");
-            stats.Finish("You just caught a fish. Perfect Catch!");
-            stats.Finish("The fish got away!");
-            stats.Finish("Perfect Cast!");
-            Assert(stats.Caught == 3 && stats.Failed == 1 && stats.Unknown == 2, "Outcome accounting");
-        });
         Run("Duplicate scans do not inflate the next velocity estimate", () =>
         {
             var cfg = new MacroConfig();
@@ -189,7 +178,6 @@ public static class FischMacroTests
         Run("Astraeus rejects bait text and tracks both rails when the gold arrow disappears", TestAstraeusRails);
         Run("Astraeus dimmed hollow tracking, single-border slash occlusion & dark-water bar-clear detection", TestAstraeusDimmedHollowAndBarPresence);
         Run("Color-agnostic catch progress strip reads Onirifalx, Astraeus, Fabulous, Default & empty", TestColorAgnosticCatchProgress);
-        Run("FishingStats pending resolution, duplicate handling and live catch banner OCR", TestPendingBannerStatsAndOcr);
 
         Console.WriteLine();
         Console.WriteLine(string.Format("=== FischMacroTests: {0} passed, {1} failed, {2} skipped ===", _passed, _failed, _skipped));
@@ -1785,47 +1773,5 @@ public static class FischMacroTests
         }
         double pe = MacroEngine.ReadCatchProgressFromBuffer(emptyBuf, 776, 36, eStride, 4);
         Assert(pe >= 0.0 && pe < 0.05, "Empty progress strip read " + pe);
-    }
-
-    private static void TestPendingBannerStatsAndOcr()
-    {
-        var stats = new FishingStats();
-        // Fight 1 exits fast on bar-clear -> starts honestly in Unknown -> background OCR resolves Catch.
-        stats.Finish(null);
-        Assert(stats.Unknown == 1 && stats.Caught == 0, "Fast exit should start in Unknown");
-        Assert(!stats.ResolvePendingUnknown("Perfect Cast!"), "Perfect Cast must NOT resolve as a catch");
-        Assert(stats.Unknown == 1 && stats.Caught == 0, "Perfect Cast mutated stats");
-        Assert(stats.ResolvePendingUnknown("You just caught a 42.5kg Mythical Fish!"), "Catch banner should resolve pending Unknown");
-        Assert(stats.Unknown == 0 && stats.Caught == 1, "Resolved catch count mismatch");
-        Assert(!stats.ResolvePendingUnknown("PERFECT CATCH!"), "Repeated toast must never double-count");
-        Assert(stats.Caught == 1, "A second banner changed the catch count");
-
-        // Fight 2: loss resolved in background
-        stats.Finish(null);
-        Assert(stats.ResolvePendingUnknown("The fish got away!"), "Loss banner should resolve pending Unknown");
-        Assert(stats.Failed == 1 && stats.Unknown == 0, "Resolved loss count mismatch");
-
-        // Fight 3: live WinRT OCR on bright gold PERFECT CATCH + white You just caught over cosmic background!
-        if (RodOcrDetector.GetAvailableLanguageTag() != null)
-        {
-            var bmp = new Bitmap(760, 150, PixelFormat.Format24bppRgb);
-            using (var g = Graphics.FromImage(bmp))
-            {
-                g.Clear(Color.FromArgb(44, 30, 68));
-                using (var fGold = new Font("Segoe UI", 22, FontStyle.Bold))
-                using (var fWhite = new Font("Segoe UI", 18, FontStyle.Bold))
-                using (var brGold = new SolidBrush(Color.FromArgb(255, 224, 92)))
-                using (var brWhite = new SolidBrush(Color.White))
-                {
-                    g.DrawString("PERFECT CATCH!", fGold, brGold, 220, 22);
-                    g.DrawString("You just caught a 18.4kg Cosmic Fish!", fWhite, brWhite, 120, 78);
-                }
-            }
-            string ocrText = RodOcrDetector.ReadCatchBannerAsync(bmp).GetAwaiter().GetResult();
-            Assert(!string.IsNullOrEmpty(ocrText), "ReadCatchBannerAsync missed rendered Perfect Catch banner");
-            stats.Finish(ocrText);
-            Assert(stats.Caught == 2,
-                "Rendered catch banner was not counted once. Got " + ocrText);
-        }
     }
 }

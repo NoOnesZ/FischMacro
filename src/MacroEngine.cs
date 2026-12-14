@@ -1,10 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
 using System.Linq;
 using System.Threading;
-using System.Threading.Tasks;
 
 namespace FischMacro
 {
@@ -17,55 +15,6 @@ namespace FischMacro
         Fishing
     }
 
-    public sealed class FishingStats
-    {
-        public int Caught { get; private set; }
-        public int Failed { get; private set; }
-        public int Unknown { get; private set; }
-        public int TrackingLosses { get; internal set; }
-
-        internal static bool IsFailure(string text)
-        {
-            if (string.IsNullOrEmpty(text)) return false;
-            return text.IndexOf("fish got away", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                text.IndexOf("you lost the fish", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        internal static bool IsCatch(string text)
-        {
-            if (string.IsNullOrEmpty(text)) return false;
-            return text.IndexOf("you just caught", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                text.IndexOf("just caught", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                text.IndexOf("you caught", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                text.IndexOf("perfect catch", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        public void Finish(string banner)
-        {
-            if (banner == null) { Unknown++; return; }
-            if (IsFailure(banner)) { Failed++; return; }
-            if (!IsCatch(banner)) { Unknown++; return; }
-            Caught++;
-        }
-
-        public bool ResolvePendingUnknown(string banner)
-        {
-            if (Unknown <= 0 || string.IsNullOrEmpty(banner)) return false;
-            if (IsFailure(banner))
-            {
-                Unknown--;
-                Failed++;
-                return true;
-            }
-            if (!IsCatch(banner)) return false;
-            Unknown--;
-            Caught++;
-            return true;
-        }
-
-        internal FishingStats Snapshot() { return (FishingStats)MemberwiseClone(); }
-    }
-
     public sealed class MacroTelemetry
     {
         public MacroState State { get; set; }
@@ -73,8 +22,6 @@ namespace FischMacro
         public bool IsHoldingMouse { get; set; }
         public double ActualFps { get; set; }
         public double CatchElapsedSec { get; set; }
-        public int FishCaughtCount { get; set; }
-        public FishingStats Stats { get; set; }
         public double ScanMs { get; set; }
 
         public TrackingFrameResult LastFrame { get; set; }
@@ -95,7 +42,6 @@ namespace FischMacro
         private volatile bool _disposed;
         private volatile bool _isHoldingClick;
         private MacroState _state = MacroState.Stopped;
-        private FishingStats _stats = new FishingStats();
         private double _scanMs;
 
         public event Action<MacroTelemetry> TelemetryUpdated;
@@ -159,7 +105,6 @@ namespace FischMacro
             lock (_lock)
             {
                 if (_disposed || _running) return;
-                _stats = new FishingStats();
                 _scanMs = 0;
                 _running = true;
                 _state = MacroState.Idle;
@@ -247,12 +192,7 @@ namespace FischMacro
             double barGoneStartSec = 0.0;
             int barGoneFrames = 0;
             double fishingStartSec = 0.0;
-            double lastBannerScanSec = double.NegativeInfinity;
-            double lastPostBannerScanSec = double.NegativeInfinity;
-            Task<string> bannerScan = null;
-            bool pendingFightUnknown = false;
-            double pendingFightDeadlineSec = 0.0;
-            bool lostThisGap = false;
+            double lastProgressScanSec = double.NegativeInfinity;
             bool sampledProgress = false;
             bool progressWasFull = false;
             bool didStartupZoom = false;
@@ -316,9 +256,6 @@ namespace FischMacro
                         ReleaseMouseIfHeld();
                         if (!waitingForFocus)
                         {
-                            if (_state == MacroState.Fishing) _stats.Finish(null);
-                            bannerScan = null;
-                            pendingFightUnknown = false;
                             barGoneStartSec = 0.0;
                             barGoneFrames = 0;
                             _tracker.ResetSession();
@@ -387,9 +324,6 @@ namespace FischMacro
                             targetLostStartSec = 0.0;
                             barGoneStartSec = 0.0;
                             barGoneFrames = 0;
-                            bannerScan = null;
-                            pendingFightUnknown = false;
-                            lostThisGap = false;
                             fishingStartSec = nowSec;
                             sampledProgress = false;
                             progressWasFull = false;
@@ -409,11 +343,9 @@ namespace FischMacro
                             targetLostStartSec = 0.0;
                             barGoneStartSec = 0.0;
                             barGoneFrames = 0;
-                            lostThisGap = false;
-                            bannerScan = null;
-                            if (nowSec - lastBannerScanSec >= 0.20 && !progressWasFull)
+                            if (nowSec - lastProgressScanSec >= 0.20 && !progressWasFull)
                             {
-                                lastBannerScanSec = nowSec;
+                                lastProgressScanSec = nowSec;
                                 double progress = ReadCatchProgress(meterCapture, cfg.FishArea, activeRobloxHwnd);
                                 if (progress >= 0 && progress < 0.80) sampledProgress = true;
                                 if (sampledProgress && progress >= 0.93) progressWasFull = true;
@@ -437,11 +369,6 @@ namespace FischMacro
                             {
                                 barGoneStartSec = 0.0;
                                 barGoneFrames = 0;
-                                if (!lostThisGap && missingFor >= 0.085)
-                                {
-                                    _stats.TrackingLosses++;
-                                    lostThisGap = true;
-                                }
                             }
                             else
                             {
@@ -455,51 +382,13 @@ namespace FischMacro
                                 ReleaseMouseIfHeld();
                             if (!barStillOnScreen || missingFor >= 0.085)
                                 _tracker.ResetControlMotion();
-                            string detectedBanner = null;
-                            if (missingFor >= 0.16 && bannerScan != null && bannerScan.IsCompleted)
-                            {
-                                if (bannerScan.Status == TaskStatus.RanToCompletion)
-                                    detectedBanner = bannerScan.Result;
-                                bannerScan = null;
-                            }
-                            if (!timedOut && detectedBanner == null && bannerScan == null && missingFor >= 0.14 &&
-                                nowSec - lastBannerScanSec >= 0.22)
-                            {
-                                lastBannerScanSec = nowSec;
-                                Bitmap banner = CaptureCatchBanner(cfg.FishArea, activeRobloxHwnd);
-                                if (banner != null)
-                                    bannerScan = Task.Run(() => RodOcrDetector.ReadCatchBannerAsync(banner));
-                            }
                             // Bar-disappearance drives fast recast: when live bar geometry is completely gone
-                            // for >= 0.22s (>= 5 consecutive frames), leave Fishing immediately while keeping
-                            // banner OCR running in Idle until the outcome is known.
+                            // for >= 0.22s (>= 5 consecutive frames), leave Fishing immediately and prepare the next cast!
                             double barGoneFor = barGoneStartSec > 0.0 ? (nowSec - barGoneStartSec) : 0.0;
                             bool barCleared = !barStillOnScreen && barGoneFrames >= 5 && barGoneFor >= 0.22;
-                            bool bannerReady = detectedBanner != null;
                             bool clearAfterProgress = progressWasFull && !barStillOnScreen && barGoneFrames >= 3 && barGoneFor >= 0.14;
-                            if (timedOut || bannerReady || clearAfterProgress || barCleared || missingFor >= cfg.TargetLostCooldownSeconds)
+                            if (timedOut || clearAfterProgress || barCleared || missingFor >= cfg.TargetLostCooldownSeconds)
                             {
-                                if (timedOut)
-                                {
-                                    _stats.Finish(null);
-                                    pendingFightUnknown = false;
-                                    bannerScan = null;
-                                }
-                                else if (detectedBanner != null)
-                                {
-                                    _stats.Finish(detectedBanner);
-                                    pendingFightUnknown = false;
-                                    bannerScan = null;
-                                }
-                                else
-                                {
-                                    // Fight exited cleanly on bar-clear before the toast finished fading in:
-                                    // start in Unknown honestly and keep banner OCR alive into Idle/pre-cast!
-                                    _stats.Finish(null);
-                                    pendingFightUnknown = true;
-                                    pendingFightDeadlineSec = targetLostStartSec + 2.2;
-                                    lastPostBannerScanSec = lastBannerScanSec;
-                                }
                                 _state = MacroState.Idle;
                                 _tracker.ResetSession();
                                 consecutiveDetectFrames = 0;
@@ -514,10 +403,7 @@ namespace FischMacro
                                 {
                                     // Overlap post-catch recovery delay from the exact moment the bar vanished (~1s after catch on smooth ping).
                                     nextCastActionSec = Math.Max(nowSec, targetLostStartSec + cfg.PostCatchDelaySeconds);
-                                    string finishReason = detectedBanner != null
-                                        ? (FishingStats.IsFailure(detectedBanner) ? "Fish lost" : "Catch confirmed")
-                                        : (barCleared || clearAfterProgress ? "Bar cleared" : "Unconfirmed result");
-                                    EmitLog(string.Format("{0} after {1:0.0}s.", finishReason, targetLostStartSec - fishingStartSec));
+                                    EmitLog(string.Format("Bar cleared after {0:0.0}s -> preparing next cast.", targetLostStartSec - fishingStartSec));
                                 }
                                 targetLostStartSec = 0;
                                 barGoneStartSec = 0;
@@ -797,35 +683,6 @@ namespace FischMacro
                         }
                     }
 
-                    // Resolve only outstanding fights, without delaying the next cast.
-                    if (_state != MacroState.Fishing && pendingFightUnknown)
-                    {
-                        if (nowSec >= pendingFightDeadlineSec)
-                        {
-                            pendingFightUnknown = false;
-                            bannerScan = null;
-                        }
-                        else if (bannerScan != null && bannerScan.IsCompleted)
-                        {
-                            string resBanner = bannerScan.Status == TaskStatus.RanToCompletion ? bannerScan.Result : null;
-                            bannerScan = null;
-                            if (_stats.ResolvePendingUnknown(resBanner))
-                            {
-                                pendingFightUnknown = false;
-                                EmitLog(FishingStats.IsFailure(resBanner) ? "Fish lost (confirmed)." : "Catch confirmed.");
-                                lastUiEmitSec = nowSec;
-                                PublishTelemetry(detail, frame, pdOut, emaFps, 0);
-                            }
-                        }
-                        else if (bannerScan == null && nowSec - lastPostBannerScanSec >= 0.24 && activeRobloxHwnd != IntPtr.Zero)
-                        {
-                            lastPostBannerScanSec = nowSec;
-                            Bitmap postBanner = CaptureCatchBanner(cfg.FishArea, activeRobloxHwnd);
-                            if (postBanner != null)
-                                bannerScan = Task.Run(() => RodOcrDetector.ReadCatchBannerAsync(postBanner));
-                        }
-                    }
-
                     // 3. Throttled UI telemetry (~12 Hz max — NEVER floods WPF Dispatcher at 120 FPS!)
                     if (nowSec - lastUiEmitSec >= 0.08)
                     {
@@ -851,7 +708,6 @@ namespace FischMacro
             }
             finally
             {
-                if (_state == MacroState.Fishing) _stats.Finish(null);
                 fastFishCapture.Dispose();
                 fastLumaCapture.Dispose();
                 meterCapture.Dispose();
@@ -872,32 +728,6 @@ namespace FischMacro
                     PublishTelemetry("Stopped (error)", null, null, 0);
                 }
             }
-        }
-
-        private static Bitmap CaptureCatchBanner(ScreenRect fishArea, IntPtr hwnd)
-        {
-            if (fishArea == null || !fishArea.IsValid) return null;
-            int minX = 0, minY = 0, maxX, maxY;
-            NativeMethods.GetPrimaryScreenSize(out maxX, out maxY);
-            NativeMethods.RECT bounds;
-            if (hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(hwnd, out bounds) &&
-                bounds.Right - bounds.Left >= 300 && bounds.Bottom - bounds.Top >= 200)
-            {
-                minX = bounds.Left;
-                minY = bounds.Top;
-                maxX = bounds.Right;
-                maxY = bounds.Bottom;
-            }
-            int padX = Math.Max(80, fishArea.Width / 8);
-            int bannerHeight = Math.Max(160, fishArea.Height * 5);
-            int x1 = Math.Max(minX, fishArea.X - padX);
-            int x2 = Math.Min(maxX, fishArea.X + fishArea.Width + padX);
-            int y2 = Math.Min(maxY, fishArea.Y);
-            int y1 = Math.Max(minY, y2 - bannerHeight);
-            int w = x2 - x1;
-            int h = y2 - y1;
-            if (w < 80 || h < 24) return null;
-            return NativeMethods.CaptureScreenRegion(x1, y1, w, h);
         }
 
         private static double ReadCatchProgress(NativeMethods.FastScreenCapture capture, ScreenRect fishArea, IntPtr hwnd)
@@ -1081,8 +911,6 @@ namespace FischMacro
                 IsHoldingMouse = _isHoldingClick,
                 ActualFps = fps,
                 CatchElapsedSec = catchElapsedSec,
-                FishCaughtCount = _stats.Caught,
-                Stats = _stats.Snapshot(),
                 ScanMs = _state == MacroState.Fishing ? _scanMs : 0,
                 LastFrame = frame,
                 LastControl = pd

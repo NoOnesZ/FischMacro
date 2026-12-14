@@ -22,7 +22,7 @@ namespace FischMacro
 
         public string Id { get { return "fisch-macro"; } }
         public string DisplayName { get { return "Fisch Macro"; } }
-        public string Version { get { return "1.0.4"; } }
+        public string Version { get { return "1.0.5"; } }
         public bool HasActiveBackgroundWork { get { return _engine != null && _engine.IsRunning; } }
 
         public void Initialize(IRoMultiHost host)
@@ -102,6 +102,9 @@ namespace FischMacro
                     var list = _host.GetInstances();
                     if (list != null && list.Count > 0)
                     {
+                        IntPtr fg = NativeMethods.GetForegroundWindow();
+                        var focused = list.FirstOrDefault(i => i != null && i.WindowHandle != IntPtr.Zero && i.WindowHandle == fg);
+                        if (focused != null) return focused.WindowHandle;
                         var main = list.FirstOrDefault(i => i != null && i.IsMain && i.WindowHandle != IntPtr.Zero)
                                 ?? list.FirstOrDefault(i => i != null && i.WindowHandle != IntPtr.Zero);
                         if (main != null) return main.WindowHandle;
