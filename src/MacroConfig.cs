@@ -87,8 +87,11 @@ namespace FischMacro
         public int ShakeClickCount { get; set; }
         public int ShakeDuplicateOverrideMs { get; set; }
 
-        // PD Controller & Tracking Tuning
+        // PD Controller & Global Tracking Tuning (applies across Default UI + ALL Custom UI rods)
         public int TargetFps { get; set; }
+        public bool GlobalOverrideFps { get; set; } // Ensures all Custom UIs run at >= TargetFps instead of legacy 60 FPS
+        public bool GlobalEnhancedTracking { get; set; } // Universal Gradient Segments + Edge-Clip + Slash-Split Target + VFX Immunity
+        public int GlobalToleranceBoost { get; set; } // Optional global +RGB headroom (0..18) added during active fishing across all rods
         public double Kp { get; set; }
         public double Kd { get; set; }
         public double DerivativeSmoothing { get; set; } // 0.1..1.0 EMA alpha (lower = smoother)
@@ -166,6 +169,9 @@ namespace FischMacro
             ShakeDuplicateOverrideMs = 900;
 
             TargetFps = 90;
+            GlobalOverrideFps = true;
+            GlobalEnhancedTracking = true;
+            GlobalToleranceBoost = 0;
             Kp = 1.45;
             Kd = 0.28;
             DerivativeSmoothing = 0.50;
@@ -209,6 +215,7 @@ namespace FischMacro
             if (string.IsNullOrWhiteSpace(NavigationKey)) NavigationKey = "\\";
 
             TargetFps = ClampInt(TargetFps, 15, 144);
+            GlobalToleranceBoost = ClampInt(GlobalToleranceBoost, 0, 18);
             CastHoldSeconds = ClampDouble(CastHoldSeconds, 0.15, 3.0);
             CastWaitSeconds = ClampDouble(CastWaitSeconds, 0.8, 10.0);
             PostCatchDelaySeconds = PostCatchDelaySeconds <= 0.05

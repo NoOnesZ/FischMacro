@@ -283,7 +283,8 @@ namespace FischMacro
                         out fishBuf, out fishStride, out fishBpp))
                     {
                         frame = _tracker.AnalyzeFishBuffer(fishBuf, cfg.FishArea.Width, cfg.FishArea.Height,
-                            fishStride, fishBpp, rod, _isHoldingClick, nowSec, allowFallback);
+                            fishStride, fishBpp, rod, _isHoldingClick, nowSec, allowFallback,
+                            cfg.GlobalToleranceBoost, cfg.GlobalEnhancedTracking);
                     }
 
                     bool targetReal = frame != null && frame.TargetFound && !frame.TargetIsCached;
@@ -698,10 +699,10 @@ namespace FischMacro
                         PublishTelemetry(detail, frame, pdOut, emaFps, catchElapsed);
                     }
 
-                    // 4. Precise frame pacing (uses per-rod DetectionFps if set, else global TargetFps)
-                    int effectiveFps = (rod != null && rod.DetectionFps >= 15 && rod.DetectionFps <= 144)
-                        ? rod.DetectionFps
-                        : Math.Max(15, cfg.TargetFps);
+                    // 4. Precise frame pacing (GlobalOverrideFps ensures ALL Custom UIs benefit from global TargetFps!)
+                    int baseFps = Math.Max(15, Math.Min(144, cfg.TargetFps));
+                    int rodFps = (rod != null && rod.DetectionFps >= 15 && rod.DetectionFps <= 144) ? rod.DetectionFps : baseFps;
+                    int effectiveFps = cfg.GlobalOverrideFps ? Math.Max(baseFps, rodFps) : rodFps;
                     double targetFrameMs = 1000.0 / effectiveFps;
                     double elapsedMs = (sw.Elapsed.TotalSeconds - nowSec) * 1000.0;
                     int sleepMs = (int)Math.Floor(targetFrameMs - elapsedMs);

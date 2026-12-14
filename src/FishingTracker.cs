@@ -138,7 +138,8 @@ namespace FischMacro
             _filteredTargetVel = 0;
         }
 
-        public TrackingFrameResult AnalyzeFishFrame(Bitmap bmp, RodProfile rod, bool isHoldingNow, double nowSec, bool allowContrastFallback = true)
+        public TrackingFrameResult AnalyzeFishFrame(Bitmap bmp, RodProfile rod, bool isHoldingNow, double nowSec,
+            bool allowContrastFallback = true, int globalTolBoost = 0, bool enhancedTracking = true)
         {
             var res = new TrackingFrameResult { TrackingMode = "None" };
             if (bmp == null || rod == null) return res;
@@ -154,11 +155,12 @@ namespace FischMacro
             int bpp;
             if (!CopyBitmapBytes(bmp, out buf, out stride, out bpp)) return res;
 
-            return AnalyzeFishBuffer(buf, w, h, stride, bpp, rod, isHoldingNow, nowSec, allowContrastFallback);
+            return AnalyzeFishBuffer(buf, w, h, stride, bpp, rod, isHoldingNow, nowSec, allowContrastFallback, globalTolBoost, enhancedTracking);
         }
 
         public TrackingFrameResult AnalyzeFishBuffer(byte[] buf, int w, int h, int stride, int bpp,
-            RodProfile rod, bool isHoldingNow, double nowSec, bool allowContrastFallback = true)
+            RodProfile rod, bool isHoldingNow, double nowSec, bool allowContrastFallback = true,
+            int globalTolBoost = 0, bool enhancedTracking = true)
         {
             var res = new TrackingFrameResult
             {
@@ -185,9 +187,10 @@ namespace FischMacro
             byte b3r, b3g, b3b; RodProfile.SplitRgb(rod.BoxColor3, out b3r, out b3g, out b3b);
             byte kr, kg, kb; RodProfile.SplitRgb(rod.TrackColor, out kr, out kg, out kb);
 
-            int tTol = Math.Max(0, rod.TargetLineTolerance);
+            int activeBoost = (allowContrastFallback && globalTolBoost > 0) ? Math.Min(18, globalTolBoost) : 0;
+            int tTol = Math.Min(45, Math.Max(0, rod.TargetLineTolerance) + activeBoost);
             int aTol = Math.Max(0, rod.ArrowTolerance);
-            int bTol = Math.Max(0, rod.BoxColorTolerance);
+            int bTol = Math.Min(45, Math.Max(0, rod.BoxColorTolerance) + activeBoost);
 
             bool useArrow = rod.ArrowColor > 0;
             bool useB2 = rod.BoxColor2 > 0;
@@ -199,11 +202,24 @@ namespace FischMacro
             bool excludeTrackFromBox = hasTrackColor && RodProfile.ColorDistance(rod.TrackColor, rod.BoxColor1) > 34.0;
             bool excludeTrackFromTarget = hasTrackColor && RodProfile.ColorDistance(rod.TrackColor, rod.TargetLineColor) > 24.0;
             bool hasDistinctDualEdges = useB2 && RodProfile.ColorDistance(rod.BoxColor1, rod.BoxColor2) > 45.0;
-            // Solid bright/pastel bars (non-dual-edge, e.g. Default UI & Fabulous Rod) can dim down to 0.30x;
-            // keep Dual-Edge hollow bars (like Astraeus Serenade) at standard 0.46x so dark hollow interiors never fake a border!
-            bool b1Bright = !hasDistinctDualEdges && excludeTrackFromBox && (b1r + b1g + b1b) >= 360;
-            bool b2Bright = !hasDistinctDualEdges && useB2 && excludeTrackFromBox && (b2r + b2g + b2b) >= 360;
-            bool b3Bright = !hasDistinctDualEdges && useB3 && excludeTrackFromBox && (b3r + b3g + b3b) >= 360;
+            // Universal RGB-Segment Gradient Matching for ALL multi-color Custom UIs (Castbound, Masterline, Rainbow Cluster,
+            // Chrysalis, Fabulous, Maelstrom, etc.) — guarded so dark hollow interiors (e.g. Astraeus Serenade) NEVER false-match!
+            int g12dx = b2r - b1r, g12dy = b2g - b1g, g12dz = b2b - b1b;
+            int g12LenSq = g12dx * g12dx + g12dy * g12dy + g12dz * g12dz;
+            int g12MidRgb = (((b1r + b2r) / 2) << 16) | (((b1g + b2g) / 2) << 8) | ((b1b + b2b) / 2);
+            bool useGrad12 = enhancedTracking && useB2 && g12LenSq >= 28 * 28
+                && (!hasTrackColor || RodProfile.ColorDistance(g12MidRgb, rod.TrackColor) > 44.0);
+            int g23dx = b3r - b2r, g23dy = b3g - b2g, g23dz = b3b - b2b;
+            int g23LenSq = g23dx * g23dx + g23dy * g23dy + g23dz * g23dz;
+            int g23MidRgb = (((b2r + b3r) / 2) << 16) | (((b2g + b3g) / 2) << 8) | ((b2b + b3b) / 2);
+            bool useGrad23 = enhancedTracking && useB2 && useB3 && g23LenSq >= 28 * 28
+                && (!hasTrackColor || RodProfile.ColorDistance(g23MidRgb, rod.TrackColor) > 44.0);
+
+            // Bright solid/gradient bars match dimmed brightness safely down to 0.64x directly in ColorCluster
+            // (deeper dimming handled cleanly by FindAdaptiveContrastSliderBox); hollow interiors stay far below trackSum + 52!
+            bool b1Bright = excludeTrackFromBox && (b1r + b1g + b1b) >= 360 && (!hasTrackColor || RodProfile.ColorDistance(rod.BoxColor1, rod.TrackColor) > 60.0);
+            bool b2Bright = useB2 && excludeTrackFromBox && (b2r + b2g + b2b) >= 360 && (!hasTrackColor || RodProfile.ColorDistance(rod.BoxColor2, rod.TrackColor) > 60.0);
+            bool b3Bright = useB3 && excludeTrackFromBox && (b3r + b3g + b3b) >= 360 && (!hasTrackColor || RodProfile.ColorDistance(rod.BoxColor3, rod.TrackColor) > 60.0);
             // If TargetLine color is close to any BoxColor (e.g. Fabulous Rod pastel pink #E8C1D1 vs #FFE3F5),
             // disambiguate pixels so the control bar itself NEVER pollutes TargetLine hits!
             bool targetCloseToBox =
@@ -219,8 +235,8 @@ namespace FischMacro
             ComputeRodHueEnvelope(rod, out rodHasRed, out rodHasGreen, out rodHasBlue);
 
             var targetColHits = new int[w];
-            var targetTopHits = hasDistinctDualEdges ? new int[w] : null;
-            var targetBotHits = hasDistinctDualEdges ? new int[w] : null;
+            var targetTopHits = new int[w];
+            var targetBotHits = new int[w];
             var boxColHits = new int[w];
             var box1ColHits = hasDistinctDualEdges ? new int[w] : null;
             var box2ColHits = hasDistinctDualEdges ? new int[w] : null;
@@ -245,7 +261,7 @@ namespace FischMacro
                     byte pg = buf[idx + 1];
                     byte pr = buf[idx + 2];
 
-                    if (IsForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue))
+                    if (enhancedTracking && IsForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue))
                     {
                         vfxColHits[x]++;
                         continue;
@@ -254,10 +270,19 @@ namespace FischMacro
                     bool isTrackLike = hasTrackColor && MatchColorAdaptive(pr, pg, pb, kr, kg, kb, 16, allowDim, false, false, 0);
                     if (isTrackLike) trackColHits[x]++;
 
-                    bool hitB1 = !(excludeTrackFromBox && isTrackLike) && MatchColorAdaptive(pr, pg, pb, b1r, b1g, b1b, bTol, allowDim, true, b1Bright, trackSum);
-                    bool hitB2 = useB2 && !(excludeTrackFromBox && isTrackLike) && MatchColorAdaptive(pr, pg, pb, b2r, b2g, b2b, bTol, allowDim, true, b2Bright, trackSum);
-                    bool hitB3 = useB3 && !(excludeTrackFromBox && isTrackLike) && MatchColorAdaptive(pr, pg, pb, b3r, b3g, b3b, bTol, allowDim, true, b3Bright, trackSum);
-                    bool hitAnyBox = hitB1 || hitB2 || hitB3;
+                    bool blockBoxByTrack = excludeTrackFromBox && isTrackLike;
+                    bool hitB1 = !blockBoxByTrack && MatchColorAdaptive(pr, pg, pb, b1r, b1g, b1b, bTol, allowDim, true, b1Bright, trackSum);
+                    bool hitB2 = useB2 && !blockBoxByTrack && MatchColorAdaptive(pr, pg, pb, b2r, b2g, b2b, bTol, allowDim, true, b2Bright, trackSum);
+                    bool hitB3 = useB3 && !blockBoxByTrack && MatchColorAdaptive(pr, pg, pb, b3r, b3g, b3b, bTol, allowDim, true, b3Bright, trackSum);
+                    bool hitGrad = false;
+                    if (!blockBoxByTrack && !hitB1 && !hitB2 && !hitB3)
+                    {
+                        if (useGrad12 && MatchColorGradientSegment(pr, pg, pb, b1r, b1g, b1b, g12dx, g12dy, g12dz, g12LenSq, bTol, allowDim, trackSum))
+                            hitGrad = true;
+                        else if (useGrad23 && MatchColorGradientSegment(pr, pg, pb, b2r, b2g, b2b, g23dx, g23dy, g23dz, g23LenSq, bTol, allowDim, trackSum))
+                            hitGrad = true;
+                    }
+                    bool hitAnyBox = hitB1 || hitB2 || hitB3 || hitGrad;
 
                     bool isTrackExactForTarget = excludeTrackFromTarget
                         && Math.Abs(pr - kr) <= 10 && Math.Abs(pg - kg) <= 10 && Math.Abs(pb - kb) <= 10;
@@ -302,11 +327,8 @@ namespace FischMacro
                     {
                         targetColHits[x]++;
                         targetTotal++;
-                        if (hasDistinctDualEdges)
-                        {
-                            if (y < topBandEnd) targetTopHits[x]++;
-                            else if (y >= botBandStart) targetBotHits[x]++;
-                        }
+                        if (y < topBandEnd) targetTopHits[x]++;
+                        else if (y >= botBandStart) targetBotHits[x]++;
                     }
 
                     if (useArrow && MatchColorAdaptive(pr, pg, pb, ar, ag, ab, aTol, allowDim, false, false, 0))
@@ -502,15 +524,61 @@ namespace FischMacro
 
             if (res.BoxFound && boxFromColor)
             {
-                if (_estimatedBoxLength <= 1.0)
-                    _estimatedBoxLength = res.BoxLengthPx;
-                else
-                    _estimatedBoxLength = _estimatedBoxLength * 0.75 + res.BoxLengthPx * 0.25;
+                // Universal Edge-Clipping Compensation + 1-Frame Anti-Teleport Guard (all Custom UIs!)
+                bool recentWidth = _estimatedBoxLength >= 36.0 && (nowSec - _lastBoxTimestampSec) < 0.35;
+                int edgeMargin = Math.Max(3, w / 155);
+                bool leftClipped = res.BoxLeftX <= edgeMargin;
+                bool rightClipped = res.BoxRightX >= w - 1 - edgeMargin;
+                bool clipped = enhancedTracking && recentWidth && (leftClipped ^ rightClipped) && res.BoxLengthPx < _estimatedBoxLength * 0.96;
 
-                _lastKnownBoxCenterX = res.BoxCenterX;
-                _hasKnownBoxCenter = true;
-                _lastBoxTimestampSec = nowSec;
-                _boxJumpConfirmCount = 0;
+                if (clipped)
+                {
+                    res.BoxLeftX = leftClipped ? res.BoxRightX - _estimatedBoxLength + 1.0 : res.BoxLeftX;
+                    res.BoxRightX = rightClipped ? res.BoxLeftX + _estimatedBoxLength - 1.0 : res.BoxRightX;
+                    res.BoxCenterX = (res.BoxLeftX + res.BoxRightX) * 0.5;
+                    res.BoxLengthPx = res.BoxRightX - res.BoxLeftX + 1.0;
+                }
+
+                bool acceptColorBox = true;
+                if (enhancedTracking && allowContrastFallback && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.12)
+                {
+                    double jumpPx = Math.Abs(res.BoxCenterX - _lastKnownBoxCenterX);
+                    if (jumpPx > Math.Max(110.0, w * 0.18))
+                    {
+                        if (_boxJumpConfirmCount > 0 && Math.Abs(res.BoxCenterX - _pendingBoxJumpX) <= 40.0)
+                            _boxJumpConfirmCount++;
+                        else
+                        {
+                            _boxJumpConfirmCount = 1;
+                            _pendingBoxJumpX = res.BoxCenterX;
+                        }
+                        if (_boxJumpConfirmCount < 2)
+                        {
+                            acceptColorBox = false;
+                            res.BoxFound = false;
+                            boxFromColor = false;
+                        }
+                    }
+                    else
+                    {
+                        _boxJumpConfirmCount = 0;
+                    }
+                }
+
+                if (acceptColorBox)
+                {
+                    if (!clipped)
+                    {
+                        if (_estimatedBoxLength <= 1.0)
+                            _estimatedBoxLength = res.BoxLengthPx;
+                        else if (Math.Abs(res.BoxLengthPx - _estimatedBoxLength) <= _estimatedBoxLength * 0.35)
+                            _estimatedBoxLength = _estimatedBoxLength * 0.86 + res.BoxLengthPx * 0.14;
+                    }
+                    _lastKnownBoxCenterX = res.BoxCenterX;
+                    _hasKnownBoxCenter = true;
+                    _lastBoxTimestampSec = nowSec;
+                    _boxJumpConfirmCount = 0;
+                }
             }
 
             // 1c. SELF-CALIBRATING MEDIAN CONTRAST BOX (runs BEFORE TargetLine & BEFORE ArrowFallback!):
@@ -627,12 +695,77 @@ namespace FischMacro
                 }
             }
 
-            double bestTargetX;
-            int bestTargetMass;
-            // On Dual-Edge bars require stronger vertical coverage for color match so faint glow/chevron speckles don't steal it.
-            // Pass rejectRunWiderThan = 26 so a wide 150-300px slider bar matching TargetLineColor NEVER fakes a thin fish target line!
+            double bestTargetX = 0;
+            int bestTargetMass = 0;
+            // Universal Vertical Straightness + Slash-Split Recovery + Temporal Continuity (ALL Custom UIs!):
+            //  Pass 1: Prefer full-height vertical columns hitting BOTH top & bottom thirds (rejects middle-only arrows/stars & diagonal slashes!)
+            //  Pass 2: If a slash tilted/split the Fish Line across adjacent columns, sum top+bottom hits across the cluster width
+            //  Pass 3: Standard column cluster fallback for thin/cropped bars
             int targetMinH = isDualEdgeBar ? Math.Max(minColHeight + 2, (int)(h * 0.35)) : minColHeight;
-            if (barContextExists && FindBestColumnCluster(targetColHits, targetMinH, 14, out bestTargetX, out bestTargetMass, 26))
+            bool recentTgt = allowContrastFallback && _hasKnownTarget && (nowSec - _lastTargetTimestampSec) < 0.18;
+            double preferTgtX = recentTgt ? _lastKnownTargetX : -1.0;
+            bool foundColorTarget = false;
+
+            if (barContextExists)
+            {
+                if (enhancedTracking && h >= 12)
+                {
+                    int bandMin = Math.Max(1, h / 10);
+                    var straightTarget = new int[w];
+                    for (int x = 0; x < w; x++)
+                    {
+                        if (targetColHits[x] < targetMinH) continue;
+                        bool sameLine = recentTgt && Math.Abs(x - _lastKnownTargetX) <= w * 0.055;
+                        if ((targetTopHits[x] >= bandMin && targetBotHits[x] >= bandMin) ||
+                            (sameLine && targetColHits[x] >= Math.Max(targetMinH, (int)(h * 0.45))))
+                            straightTarget[x] = targetColHits[x];
+                    }
+                    foundColorTarget = FindBestColumnCluster(straightTarget, targetMinH, 14, out bestTargetX, out bestTargetMass, 26, preferTgtX);
+
+                    // Pass 2: Slash-deformed/tilted Fish Line recovery across adjacent columns
+                    if (!foundColorTarget)
+                    {
+                        int colFloor = Math.Max(2, targetMinH / 2);
+                        int bandFloor = Math.Max(2, h / 6);
+                        double bestSlashScore = 0;
+                        int sx = 0;
+                        while (sx < w)
+                        {
+                            if (targetColHits[sx] < colFloor) { sx++; continue; }
+                            int first = sx, hits = 0, upper = 0, lower = 0;
+                            double weighted = 0;
+                            while (sx < w && targetColHits[sx] >= colFloor)
+                            {
+                                hits += targetColHits[sx];
+                                upper += targetTopHits[sx];
+                                lower += targetBotHits[sx];
+                                weighted += sx * targetColHits[sx];
+                                sx++;
+                            }
+                            int cw = sx - first;
+                            if (cw < 2 || cw > 26 || hits < targetMinH * 2) continue;
+                            double cx = weighted / hits;
+                            bool closeToLast = recentTgt && Math.Abs(cx - _lastKnownTargetX) <= w * 0.055;
+                            if ((upper < bandFloor || lower < bandFloor) && !(closeToLast && hits >= h * 2)) continue;
+                            double sc = hits * (closeToLast ? 1.35 : 1.0);
+                            if (sc > bestSlashScore)
+                            {
+                                bestSlashScore = sc;
+                                bestTargetX = cx;
+                                bestTargetMass = hits;
+                                foundColorTarget = true;
+                            }
+                        }
+                    }
+                }
+
+                if (!foundColorTarget)
+                {
+                    foundColorTarget = FindBestColumnCluster(targetColHits, targetMinH, 14, out bestTargetX, out bestTargetMass, 26, preferTgtX);
+                }
+            }
+
+            if (foundColorTarget)
             {
                 res.TargetFound = true;
                 res.TargetLineX = bestTargetX;
@@ -1506,12 +1639,43 @@ namespace FischMacro
         /// Prevents stray background pixels on the opposite side of the bar from skewing the average,
         /// and when rejectRunWiderThan > 0, ignores wide slider-box floods so a wide bar NEVER fakes a thin Target Line!
         /// </summary>
+        private static bool MatchColorGradientSegment(byte r, byte g, byte b,
+            byte aR, byte aG, byte aB, int dx, int dy, int dz, int lenSq,
+            int tol, bool allowDimming, int trackSum)
+        {
+            if (lenSq <= 0) return false;
+            // Project pixel (r,g,b) onto RGB line segment A -> B (t clamped to [0,1])
+            double t = ((r - aR) * dx + (g - aG) * dy + (b - aB) * dz) / (double)lenSq;
+            if (t < 0.0) t = 0.0;
+            else if (t > 1.0) t = 1.0;
+
+            double mr = aR + t * dx;
+            double mg = aG + t * dy;
+            double mb = aB + t * dz;
+
+            if (Math.Abs(r - mr) <= tol && Math.Abs(g - mg) <= tol && Math.Abs(b - mb) <= tol)
+                return true;
+
+            if (!allowDimming) return false;
+            double mSum = mr + mg + mb;
+            if (mSum < 120.0) return false;
+            int pSum = r + g + b;
+            // Keep hollow dark interiors cleanly excluded (must stay above dark track baseline!)
+            if (trackSum > 0 && trackSum < 210 && pSum < trackSum + 52) return false;
+            double scale = pSum / mSum;
+            if (scale < 0.64 || scale > 1.24) return false;
+
+            double dimTol = Math.Max(9.0, tol * 0.90);
+            return Math.Abs(r - mr * scale) <= dimTol && Math.Abs(g - mg * scale) <= dimTol && Math.Abs(b - mb * scale) <= dimTol;
+        }
+
         private static bool FindBestColumnCluster(int[] colHits, int minColHits, int maxClusterWidth,
-            out double centerX, out int totalMass, int rejectRunWiderThan = 0)
+            out double centerX, out int totalMass, int rejectRunWiderThan = 0, double preferX = -1.0)
         {
             centerX = 0; totalMass = 0;
             int w = colHits.Length;
             int bestMass = 0;
+            double bestScore = 0;
             double bestCenter = 0;
 
             int x = 0;
@@ -1565,10 +1729,21 @@ namespace FischMacro
                     x++;
                 }
 
-                if (mass > bestMass)
+                if (mass > 0)
                 {
-                    bestMass = mass;
-                    bestCenter = weighted / mass;
+                    double candCenter = weighted / mass;
+                    double score = mass;
+                    if (preferX >= 0.0)
+                    {
+                        double dist = Math.Abs(candCenter - preferX);
+                        score *= (1.0 + 0.28 * Math.Exp(-dist / 50.0));
+                    }
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestMass = mass;
+                        bestCenter = candCenter;
+                    }
                 }
             }
 

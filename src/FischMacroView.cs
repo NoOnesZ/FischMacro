@@ -127,6 +127,8 @@ namespace FischMacro
 
         private TextBox _kpBox, _kdBox, _dSmoothBox, _deadzoneBox, _minSwitchMsBox, _pdClampBox, _boundaryBox;
         private TextBox _minTargetPxBox, _minBoxPxBox, _lostCooldownBox;
+        private TextBox _globalFpsBox, _globalTolBoostBox;
+        private CheckBox _globalOverrideFpsCheck, _globalEnhancedTrackingCheck;
 
         private bool _suppressUiEvents;
         private bool _disposed;
@@ -737,9 +739,9 @@ namespace FischMacro
             // 4. Reeling Feel
             var feelPills = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             AddSegmentedPill(feelPills, _reelFeelPills, "Calm", () => ApplyQuickReelFeel(0));
-            AddSegmentedPill(feelPills, _reelFeelPills, "Balanced (Best)", () => ApplyQuickReelFeel(1));
+            AddSegmentedPill(feelPills, _reelFeelPills, "Perfect-Catch", () => ApplyQuickReelFeel(1));
             AddSegmentedPill(feelPills, _reelFeelPills, "Fast Fish", () => ApplyQuickReelFeel(2));
-            easyCardInner.Children.Add(MakeQuickControlRow("Reeling Feel", "Smooth center-lock braking response", feelPills, true));
+            easyCardInner.Children.Add(MakeQuickControlRow("Reeling Feel", "Kinetic-energy center-lock (all rods)", feelPills, true));
 
             // 5. Recast Fallback
             var wdPills = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
@@ -1410,13 +1412,38 @@ namespace FischMacro
             stack.Children.Add(MakeCollapsibleCard("Cast Timing, Post-Catch Delay, Watchdog, Shake & Hotkeys",
                 "Configure cast hold, post-catch pause (1.6s), recast watchdog (7.5s), and hotkeys.", castAdv, false, out _advCastSummaryText));
 
-            // --- EXPANDER 3: PD TUNING & DETECTION THRESHOLDS ---
+            // --- EXPANDER 3: GLOBAL TRACKING (ALL CUSTOM UIs) & PD TUNING ---
             var pdAdv = new StackPanel();
+
+            var fpsPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _globalFpsBox = UiFactory.MakeTextBox(_theme, "90", 54);
+            _globalFpsBox.Margin = new Thickness(0, 0, 6, 0);
+            fpsPanel.Children.Add(_globalFpsBox);
+            foreach (int gFps in new[] { 60, 90, 120 })
+            {
+                int val = gFps;
+                var fb = UiFactory.MakeButton(_theme, val.ToString(CultureInfo.InvariantCulture), _theme.BgElevated, _theme.TextSecondary,
+                    (s, e) => _globalFpsBox.Text = val.ToString(CultureInfo.InvariantCulture), 0, 6);
+                fb.Padding = new Thickness(8, 3, 8, 3);
+                fb.FontSize = 10.5;
+                fb.Margin = new Thickness(0, 0, 4, 0);
+                fpsPanel.Children.Add(fb);
+            }
+            _globalOverrideFpsCheck = UiFactory.MakeToggle(_theme, "Apply to all Custom UIs", true);
+            _globalEnhancedTrackingCheck = UiFactory.MakeToggle(_theme, "Enabled (Recommended)", true);
+            _globalTolBoostBox = UiFactory.MakeTextBox(_theme, "0", 80);
+
+            pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Global Scan Speed (FPS)", "High-speed capture rate shared across Default UI + all Custom UI rods (90 or 120 recommended).", fpsPanel));
+            pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Override Per-Rod 60 FPS Cap", "Ensures all built-in Custom UI rods run at least at Global Scan Speed.", _globalOverrideFpsCheck));
+            pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Universal Enhanced Tracking (All Rods)", "Enables RGB-segment gradient lock, edge-clip width recovery, slash-split target lock & VFX immunity for every Custom UI.", _globalEnhancedTrackingCheck));
+            pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Global Color Tolerance Boost (+RGB)", "Extra active-fishing RGB headroom (0-18) applied globally across all Custom UIs (0 = exact defaults).", _globalTolBoostBox));
+            pdAdv.Children.Add(new Border { Height = 1, Background = _theme.BorderSubtle, Margin = new Thickness(0, 6, 0, 8) });
+
             _kpBox = UiFactory.MakeTextBox(_theme, "1.45", 80);
             _kdBox = UiFactory.MakeTextBox(_theme, "0.28", 80);
             _dSmoothBox = UiFactory.MakeTextBox(_theme, "0.50", 80);
             _deadzoneBox = UiFactory.MakeTextBox(_theme, "1.8", 80);
-            _minSwitchMsBox = UiFactory.MakeTextBox(_theme, "42", 80);
+            _minSwitchMsBox = UiFactory.MakeTextBox(_theme, "75", 80);
             _pdClampBox = UiFactory.MakeTextBox(_theme, "45.0", 80);
             _boundaryBox = UiFactory.MakeTextBox(_theme, "0.50", 80);
             _minTargetPxBox = UiFactory.MakeTextBox(_theme, "6", 80);
@@ -1427,21 +1454,21 @@ namespace FischMacro
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "KD (Predictive Braking)", "Slows the bar before reaching center to prevent overshoot (0.20-0.40).", _kdBox));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Derivative Smoothing (0.1-1.0)", "Smooths pixel velocity jitter (0.45-0.60 recommended).", _dSmoothBox));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Center Deadzone (px)", "Calm center hover tolerance (1.2-2.5 px).", _deadzoneBox));
-            pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Natural Click Rhythm / Min Dwell (ms)", "Human-like tap cadence near center (35-60ms). Large darts still override in ~14ms.", _minSwitchMsBox));
+            pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Natural Click Rhythm / Min Dwell (ms)", "Human-like tap cadence near center (45-75ms). Edge-Shield overrides in 0ms.", _minSwitchMsBox));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "PD Signal Clamp", "Max control output (always kept > Deadzone + 5).", _pdClampBox));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Wall Boundary Factor (0.15-0.90)", "How close to left/right walls to hold continuously (0.50 recommended).", _boundaryBox));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Min Target Line Pixels", "Minimum fish-line pixels to start reeling (default 6).", _minTargetPxBox));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Min Control Bar Pixels", "Minimum slider-box pixels to confirm bar presence (default 28).", _minBoxPxBox));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Target Lost Cooldown (seconds)", "How long the fish line stays gone before catch finishes (1.0-1.4s).", _lostCooldownBox));
 
-            var savePdBtn = UiFactory.MakeButton(_theme, "Save PD Tuning", _theme.GreenBg, _theme.Green, (s, e) => SaveGlobalSettingsFromUi("PD Tuning settings saved."));
+            var savePdBtn = UiFactory.MakeButton(_theme, "Save Global Tracking & PD", _theme.GreenBg, _theme.Green, (s, e) => SaveGlobalSettingsFromUi("Global Tracking & PD settings saved for all rods."));
             savePdBtn.BorderBrush = _theme.Green;
             savePdBtn.HorizontalAlignment = HorizontalAlignment.Left;
             savePdBtn.Margin = new Thickness(0, 6, 0, 0);
             pdAdv.Children.Add(savePdBtn);
 
-            stack.Children.Add(MakeCollapsibleCard("PD Controller & Pixel Thresholds (Expert)",
-                "Fine-tune KP, KD, Natural Dwell (ms), and bar detection thresholds.", pdAdv, false, out _advPdSummaryText));
+            stack.Children.Add(MakeCollapsibleCard("Global Tracking (All Custom UIs) & PD Controller",
+                "Global Scan FPS, Universal Gradient/Slash/Edge-Clip Tracking, Tolerance Boost, and PD physics.", pdAdv, false, out _advPdSummaryText));
 
             return stack;
         }
@@ -1813,6 +1840,11 @@ namespace FischMacro
                 _hkFreezeBox.Text = _cfg.FreezeDetectKey;
                 _hkEmergencyBox.Text = _cfg.EmergencyStopKey;
 
+                if (_globalFpsBox != null) _globalFpsBox.Text = _cfg.TargetFps.ToString(CultureInfo.InvariantCulture);
+                if (_globalOverrideFpsCheck != null) _globalOverrideFpsCheck.IsChecked = _cfg.GlobalOverrideFps;
+                if (_globalEnhancedTrackingCheck != null) _globalEnhancedTrackingCheck.IsChecked = _cfg.GlobalEnhancedTracking;
+                if (_globalTolBoostBox != null) _globalTolBoostBox.Text = _cfg.GlobalToleranceBoost.ToString(CultureInfo.InvariantCulture);
+
                 _kpBox.Text = _cfg.Kp.ToString("0.00", CultureInfo.InvariantCulture);
                 _kdBox.Text = _cfg.Kd.ToString("0.00", CultureInfo.InvariantCulture);
                 _dSmoothBox.Text = _cfg.DerivativeSmoothing.ToString("0.00", CultureInfo.InvariantCulture);
@@ -1835,8 +1867,19 @@ namespace FischMacro
                 if (_advPdSummaryText != null)
                 {
                     _advPdSummaryText.Text = string.Format(CultureInfo.InvariantCulture,
-                        "KP {0:0.2} · KD {1:0.2} · Dwell {2}ms",
-                        _cfg.Kp, _cfg.Kd, _cfg.MinSwitchIntervalMs);
+                        "{0} FPS · {1} · Tol +{2} · KP {3:0.2}",
+                        _cfg.TargetFps,
+                        _cfg.GlobalEnhancedTracking ? "Global+" : "Standard",
+                        _cfg.GlobalToleranceBoost,
+                        _cfg.Kp);
+                }
+                if (_quickFeedbackText != null)
+                {
+                    _quickFeedbackText.Text = string.Format(CultureInfo.InvariantCulture,
+                        "Global Tracking ({0} FPS): {1}{2}",
+                        _cfg.TargetFps,
+                        _cfg.GlobalEnhancedTracking ? "Gradient + Slash + Dimming + Edge-Shield ON" : "Standard mode",
+                        _cfg.GlobalToleranceBoost > 0 ? " · Tol +" + _cfg.GlobalToleranceBoost : "");
                 }
             }
             finally
@@ -2044,8 +2087,11 @@ namespace FischMacro
                 _barLegendBoxTxt.Text = box1Rgb > 0 ? RodProfile.ToHex(box1Rgb) : "#000000";
                 _barLegendTargetSw.Background = targetRgb > 0 ? MacroTheme.FromRgbInt(targetRgb) : MacroTheme.B(8, 8, 10);
                 _barLegendTargetTxt.Text = targetRgb > 0 ? RodProfile.ToHex(targetRgb) : "#000000";
-                int fps = _selectedRod.DetectionFps >= 15 ? _selectedRod.DetectionFps : _cfg.TargetFps;
-                _barLegendFpsTxt.Text = fps + " FPS";
+                int rodFps = _selectedRod.DetectionFps >= 15 ? _selectedRod.DetectionFps : _cfg.TargetFps;
+                int effFps = _cfg.GlobalOverrideFps ? Math.Max(_cfg.TargetFps, rodFps) : rodFps;
+                _barLegendFpsTxt.Text = _cfg.GlobalOverrideFps && effFps > rodFps
+                    ? effFps + " FPS (Global)"
+                    : effFps + " FPS";
             }
         }
 
@@ -2131,6 +2177,11 @@ namespace FischMacro
             _cfg.ToggleOverlayKey = string.IsNullOrWhiteSpace(_hkOverlayBox.Text) ? "F8" : _hkOverlayBox.Text.Trim().ToUpperInvariant();
             _cfg.FreezeDetectKey = string.IsNullOrWhiteSpace(_hkFreezeBox.Text) ? "F9" : _hkFreezeBox.Text.Trim().ToUpperInvariant();
             _cfg.EmergencyStopKey = string.IsNullOrWhiteSpace(_hkEmergencyBox.Text) ? "F12" : _hkEmergencyBox.Text.Trim().ToUpperInvariant();
+
+            if (_globalFpsBox != null) _cfg.TargetFps = ParseI(_globalFpsBox.Text, _cfg.TargetFps);
+            if (_globalOverrideFpsCheck != null) _cfg.GlobalOverrideFps = _globalOverrideFpsCheck.IsChecked == true;
+            if (_globalEnhancedTrackingCheck != null) _cfg.GlobalEnhancedTracking = _globalEnhancedTrackingCheck.IsChecked == true;
+            if (_globalTolBoostBox != null) _cfg.GlobalToleranceBoost = ParseI(_globalTolBoostBox.Text, _cfg.GlobalToleranceBoost);
 
             _cfg.Kp = ParseD(_kpBox.Text, _cfg.Kp);
             _cfg.Kd = ParseD(_kdBox.Text, _cfg.Kd);

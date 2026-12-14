@@ -43,6 +43,8 @@ public static class FischMacroTests
         Run("Color Lab detects hollow dual-edge bar & passes live 100% + 45% dimmed verification", TestColorLabLiveTrackerAndHollowBar);
         Run("Kinetic-energy governor achieves ~100% catch & 75-100% perfect catch across realistic & recorded fights", TestPerfectCatchKineticGovernorAndRealCsv);
         Run("Onirifalx gradient tracker bridges RED/GREEN slash VFX & dimmed bars with zero phantom frames", TestOnirifalxSlashAndDimmedTracking);
+        Run("Universal global tracking locks Castbound/Masterline/Rainbow gradients, edge-clips & slash-split targets", TestUniversalGradientEdgeClipAndSlashTargetForAllRods);
+        Run("Global tracking settings (FPS override, Enhanced Tracking, Tolerance Boost) sanitize & persist", TestGlobalTrackingConfigAndFpsOverride);
 
         Console.WriteLine();
         Console.WriteLine(string.Format("=== FischMacroTests: {0} passed, {1} failed ===", _passed, _failed));
@@ -1359,6 +1361,131 @@ public static class FischMacroTests
                 g.Clear(Color.FromArgb(30, 88, 130));
             var fEmpty = tracker.AnalyzeFishFrame(ocean, oni, false, 1.06, true);
             Assert(!fEmpty.BoxFound, "Empty ocean falsely matched Onirifalx!");
+        }
+    }
+
+    private static void TestUniversalGradientEdgeClipAndSlashTargetForAllRods()
+    {
+        // 1. Smooth horizontal gradient on Castbound (#6EFFCB -> #7C94FC, 117 RGB apart!) + Rainbow Cluster (#F48F8A -> #9470BB -> #6EC8E8)
+        string[] gradRods = { "Castbound", "Masterline Rod", "Rainbow Cluster Rod" };
+        foreach (string rodName in gradRods)
+        {
+            var rod = RodCatalog.GetBuiltInDefaultByName(rodName);
+            Assert(rod != null, "Missing rod: " + rodName);
+            var tracker = new FishingTracker();
+
+            byte b1r, b1g, b1b, b2r, b2g, b2b, tr, tg, tb, kr, kg, kb;
+            RodProfile.SplitRgb(rod.BoxColor1, out b1r, out b1g, out b1b);
+            RodProfile.SplitRgb(rod.BoxColor2, out b2r, out b2g, out b2b);
+            RodProfile.SplitRgb(rod.TargetLineColor, out tr, out tg, out tb);
+            RodProfile.SplitRgb(rod.TrackColor, out kr, out kg, out kb);
+
+            // Frame 1: Full gradient bar x=220..460 (width=240, center=340) with Fish Line at x=310 + middle-only distractor icon at x=620!
+            using (var bmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.FromArgb(kr, kg, kb));
+                    for (int x = 220; x <= 460; x++)
+                    {
+                        double u = (x - 220) / 240.0;
+                        int rr = (int)Math.Round(b1r * (1 - u) + b2r * u);
+                        int gg = (int)Math.Round(b1g * (1 - u) + b2g * u);
+                        int bb = (int)Math.Round(b1b * (1 - u) + b2b * u);
+                        using (var pen = new Pen(Color.FromArgb(rr, gg, bb)))
+                            g.DrawLine(pen, x, 3, x, 32);
+                    }
+                    // Full-height Fish Target Line at x=310
+                    using (var tbr = new SolidBrush(Color.FromArgb(tr, tg, tb)))
+                    {
+                        g.FillRectangle(tbr, 308, 0, 5, 36);
+                        // Middle-only decorative blob matching target color at x=620 (must be ignored by Top+Bottom straightness!)
+                        g.FillRectangle(tbr, 616, 13, 10, 10);
+                    }
+                }
+
+                var f1 = tracker.AnalyzeFishFrame(bmp, rod, true, 1.00, true, 0, true);
+                Assert(f1.BoxFound && f1.TrackingMode == "ColorCluster", rodName + " gradient box failed: " + f1.TrackingMode);
+                Assert(Math.Abs(f1.BoxLengthPx - 241.0) <= 8.0, rodName + " gradient bar split/shrunk! Len=" + f1.BoxLengthPx);
+                Assert(Math.Abs(f1.BoxCenterX - 340.0) <= 5.0, rodName + " gradient center off: " + f1.BoxCenterX);
+                Assert(f1.TargetFound && Math.Abs(f1.TargetLineX - 310.0) <= 5.0, rodName + " target stolen by middle distractor: " + f1.TargetLineX);
+            }
+
+            // Frame 2: Left edge-clipping (bar slides 40px past left edge -> visible x=0..200, true unclipped center = 80!)
+            using (var clipBmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(clipBmp))
+                {
+                    g.Clear(Color.FromArgb(kr, kg, kb));
+                    for (int x = 0; x <= 200; x++)
+                    {
+                        double u = (x + 40) / 240.0;
+                        int rr = (int)Math.Round(b1r * (1 - u) + b2r * u);
+                        int gg = (int)Math.Round(b1g * (1 - u) + b2g * u);
+                        int bb = (int)Math.Round(b1b * (1 - u) + b2b * u);
+                        using (var pen = new Pen(Color.FromArgb(rr, gg, bb)))
+                            g.DrawLine(pen, x, 3, x, 32);
+                    }
+                    // Slash-split/tilted Fish Target Line (top half at x=306, bottom half shifted to x=311!)
+                    using (var tbr = new SolidBrush(Color.FromArgb(tr, tg, tb)))
+                    {
+                        g.FillRectangle(tbr, 305, 0, 5, 16);
+                        g.FillRectangle(tbr, 309, 20, 5, 16);
+                    }
+                }
+
+                var f2 = tracker.AnalyzeFishFrame(clipBmp, rod, false, 1.20, true, 0, true);
+                Assert(f2.BoxFound, rodName + " edge-clipped bar lost!");
+                Assert(Math.Abs(f2.BoxCenterX - 80.5) <= 8.0, rodName + " edge-clipped center not compensated! Got " + f2.BoxCenterX);
+                Assert(f2.TargetFound && Math.Abs(f2.TargetLineX - 309.5) <= 8.0, rodName + " slash-split target line missed! Got " + f2.TargetLineX);
+            }
+        }
+
+        // 2. Global Tolerance Boost (+10 RGB shader shift) rescues tight-tolerance Custom UI during active fishing!
+        var chrysalis = RodCatalog.GetBuiltInDefaultByName("Chrysalis"); // tight BoxTol=10
+        var trBoost = new FishingTracker();
+        using (var shifted = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(shifted))
+        {
+            g.Clear(Color.FromArgb(18, 18, 18));
+            // Shifted +16 RGB away from BoxColor1 (#EBADF6 -> 235,173,246) so default tol=10 misses, boost=+10 locks!
+            using (var br = new SolidBrush(Color.FromArgb(219, 189, 230)))
+                g.FillRectangle(br, 260, 3, 220, 30);
+            using (var tbr = new SolidBrush(Color.FromArgb(14, 14, 14)))
+                g.FillRectangle(tbr, 360, 0, 6, 36);
+
+            var fNoBoost = new FishingTracker().AnalyzeFishFrame(shifted, chrysalis, true, 1.0, true, 0, true);
+            Assert(fNoBoost.BoxPixelCount < 3000, "Shifted Chrysalis should fall back without boost, got BoxPx=" + fNoBoost.BoxPixelCount);
+            var fBoost = trBoost.AnalyzeFishFrame(shifted, chrysalis, true, 1.0, true, 10, true);
+            Assert(fBoost.BoxFound && fBoost.BoxPixelCount >= 5000 && Math.Abs(fBoost.BoxCenterX - 370.0) <= 5.0,
+                "GlobalToleranceBoost=+10 failed to lock shifted Chrysalis bar! Mode=" + fBoost.TrackingMode + " Px=" + fBoost.BoxPixelCount);
+        }
+    }
+
+    private static void TestGlobalTrackingConfigAndFpsOverride()
+    {
+        var cfg = new MacroConfig();
+        Assert(cfg.GlobalEnhancedTracking, "GlobalEnhancedTracking must default to true");
+        Assert(cfg.GlobalOverrideFps, "GlobalOverrideFps must default to true");
+        Assert(cfg.GlobalToleranceBoost == 0, "GlobalToleranceBoost must default to 0");
+
+        cfg.GlobalToleranceBoost = 99;
+        cfg.TargetFps = 120;
+        cfg.Sanitize();
+        Assert(cfg.GlobalToleranceBoost == 18, "GlobalToleranceBoost must clamp to 18");
+        Assert(cfg.TargetFps == 120, "TargetFps should keep 120");
+
+        string tmp = Path.Combine(Path.GetTempPath(), "fischmacro_global_" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            cfg.Save(tmp);
+            var loaded = MacroConfig.Load(tmp);
+            Assert(loaded.GlobalEnhancedTracking && loaded.GlobalOverrideFps && loaded.GlobalToleranceBoost == 18 && loaded.TargetFps == 120,
+                "Global tracking settings failed JSON round-trip");
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
         }
     }
 }
