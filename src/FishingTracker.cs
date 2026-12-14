@@ -80,6 +80,8 @@ namespace FischMacro
         private bool _hasLastTargetXForVel;
         private double _filteredTargetVel;
 
+        // Reuse column samples across frames in the 90 Hz capture loop.
+        private int[] _astraRed, _astraGreen, _astraBlue;
         private double _estimatedBoxLength;
         private double _lastKnownBoxCenterX;
         private bool _hasKnownBoxCenter;
@@ -138,6 +140,54 @@ namespace FischMacro
             _filteredTargetVel = 0;
         }
 
+        // Never let a stale estimate or a single unconfirmed arrow drive the mouse.
+        public static bool IsUsable(TrackingFrameResult frame, MacroConfig cfg)
+        {
+            return frame != null && frame.TargetFound && !frame.TargetIsCached &&
+                frame.BoxFound && !frame.BoxIsCached && frame.TrackingMode != "ArrowFallback" &&
+                frame.BoxPixelCount >= cfg.MinBoxPixelsToStart &&
+                (frame.TargetPixelCount >= cfg.MinTargetLinePixelsToStart ||
+                 frame.TrackingMode == "BoxAnchoredContrast" || frame.TrackingMode == "TrackAnchoredContrast");
+        }
+
+        // True only when live (non-cached) bar geometry is actually visible on screen.
+        // Immune to dark ocean/night water matching TrackColor alone after the minigame closes!
+        public static bool IsBarPresent(TrackingFrameResult frame)
+        {
+            if (frame == null) return false;
+            if (frame.BoxFound && !frame.BoxIsCached && frame.TrackingMode != "ArrowFallback") return true;
+            if (frame.TargetFound && !frame.TargetIsCached && frame.TrackCoverage >= 0.12) return true;
+            return false;
+        }
+
+        public static bool UsesOnirifalxPalette(RodProfile rod)
+        {
+            // A saved copy may have any name. Editing the line or gradient opts back into RGB tracking.
+            return rod != null && rod.BoxColor1 == 0xB4DEF6 && rod.BoxColor2 == 0x6689B5 &&
+                rod.BoxColor3 == 0 && rod.TargetLineColor == 0;
+        }
+
+        private bool AcceptTarget(double x, double now, int width, bool active)
+        {
+            double age = now - _lastTargetTimestampSec;
+            if (active && _hasKnownTarget && age >= 0 && age < 0.07 &&
+                Math.Abs(x - _lastKnownTargetX) > Math.Max(64, width * (0.13 + age * 1.4)))
+            {
+                if (_targetJumpConfirmCount == 0 || Math.Abs(x - _pendingTargetJumpX) > Math.Max(30, width * 0.06))
+                {
+                    _pendingTargetJumpX = x;
+                    _targetJumpConfirmCount = 1;
+                    return false;
+                }
+                // A real displacement should not be extrapolated as sustained velocity.
+                _filteredTargetVel = 0;
+                _hasLastTargetXForVel = _hasLastError = false;
+                _filteredErrorRate = 0;
+            }
+            _targetJumpConfirmCount = 0;
+            return true;
+        }
+
         public TrackingFrameResult AnalyzeFishFrame(Bitmap bmp, RodProfile rod, bool isHoldingNow, double nowSec,
             bool allowContrastFallback = true, int globalTolBoost = 0, bool enhancedTracking = true)
         {
@@ -171,12 +221,15 @@ namespace FischMacro
             if (buf == null || rod == null || w < 20 || h < 4 || bpp < 3 || stride < w * bpp) return res;
             if (buf.Length < (h - 1) * stride + w * bpp) return res;
 
+            if (UsesAstraeusPalette(rod) && h >= 12 && w >= 100 &&
+                AnalyzeAstraeus(buf, stride, bpp, nowSec, allowContrastFallback, res)) return res;
+
             // This palette forms one continuous gradient. Its dark half can match
             // the scenery under the translucent track in the generic color scan.
-            if (string.Equals(rod.Name, "Onirifalx", StringComparison.OrdinalIgnoreCase) &&
-                rod.BoxColor1 == 0xB4DEF6 && rod.BoxColor2 == 0x6689B5)
+            if (UsesOnirifalxPalette(rod))
             {
-                AnalyzeOnirifalxGradient(buf, stride, bpp, nowSec, allowContrastFallback, res);
+                AnalyzeOnirifalxGradient(buf, stride, bpp, nowSec, allowContrastFallback, res,
+                    Math.Max(12, Math.Min(42, 22 + rod.TargetLineTolerance + (allowContrastFallback ? globalTolBoost : 0))));
                 return res;
             }
 
@@ -453,14 +506,19 @@ namespace FischMacro
                         res.TrackingMode = "DualEdgeSpan";
                     }
                 }
-                else if (runLen < 75 && res.TrackCoverage >= 0.25 && _estimatedBoxLength >= 80.0 && (b1Min >= 0 || b2Min >= 0) && runLen < _estimatedBoxLength * 0.45)
+                else if (runLen < 75 && res.TrackCoverage >= (allowContrastFallback ? 0.16 : 0.25) &&
+                    _estimatedBoxLength >= 60.0 && (b1Min >= 0 || b2Min >= 0) && runLen < _estimatedBoxLength * 0.45)
                 {
-                    // Single visible border near a wall (other border momentarily off-edge): infer full box span from learned width!
+                    // Single visible border (other border clipped off-edge or occluded by slash/target line):
+                    // infer full box span from learned width, guarded by continuity against stray specks!
                     int snappedLeft = b1Min >= 0 ? SnapToOuterVerticalBorder(buf, w, h, stride, bpp, b1Min, -1, 34) : -1;
                     int snappedRight = b2Max >= 0 ? SnapToOuterVerticalBorder(buf, w, h, stride, bpp, b2Max, +1, 34) : -1;
                     int left = snappedLeft >= 0 ? snappedLeft : Math.Max(0, (int)Math.Round(snappedRight - _estimatedBoxLength));
                     int right = snappedLeft >= 0 ? Math.Min(w - 1, (int)Math.Round(snappedLeft + _estimatedBoxLength)) : snappedRight;
-                    if (right - left >= 60)
+                    double candCenter = (left + right) * 0.5;
+                    bool continuous = !allowContrastFallback || !_hasKnownBoxCenter || (nowSec - _lastBoxTimestampSec) >= 0.35 ||
+                        Math.Abs(candCenter - _lastKnownBoxCenterX) <= Math.Max(110.0, w * 0.18);
+                    if (right - left >= 60 && continuous)
                     {
                         res.BoxFound = true;
                         boxFromColor = true;
@@ -468,7 +526,7 @@ namespace FischMacro
                         res.BoxLeftX = left;
                         res.BoxRightX = right;
                         res.BoxLengthPx = right - left + 1;
-                        res.BoxCenterX = (left + right) * 0.5;
+                        res.BoxCenterX = candCenter;
                         res.BoxPixelCount = Math.Max(boxTotal, b1Px + b2Px);
                         res.TrackingMode = "DualEdgeInferred";
                     }
@@ -587,9 +645,13 @@ namespace FischMacro
             //      - Semi-transparent dimmed bars that absorb background tint (Fabulous #4F4D47, Ruinous brown, Trident green)
             //      - Glowing buff tracks (Fabulous 3-slash lilac aura where track glows #4F4B5A!)
             //      - Thick red/blue/green Rage/Peppermint/Piercing slashes cutting straight across the bar or track!
+            // Cold-start only with the neutral track and a real line. Do not enable loose
+            // contrast searching over the ocean while waiting for a bite.
+            bool dimDefaultStart = !allowContrastFallback && !rod.HasCustomUi && hasTrackColor &&
+                res.TrackCoverage >= 0.20 && targetTotal >= h / 2 && rod.AdaptiveDimming;
             bool canRunContrastBox = !res.BoxFound && (
                 (allowContrastFallback && (rod.UseContrastFallback || (hasTrackColor && res.TrackCoverage >= 0.20)))
-                || (!allowContrastFallback && rod.UseContrastFallback && res.TrackCoverage >= 0.35));
+                || dimDefaultStart || (!allowContrastFallback && rod.UseContrastFallback && res.TrackCoverage >= 0.35));
             if (canRunContrastBox)
             {
                 bool requireTrackLikeBg = res.TrackCoverage < 0.15;
@@ -597,6 +659,24 @@ namespace FischMacro
                 if (FindAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rod.TrackColor,
                     rodHasRed, rodHasGreen, rodHasBlue, requireTrackLikeBg, out cl, out cr))
                 {
+                    // A narrow fish just outside a dim bar can be bridged into its end.
+                    // Trim only if separated by a real gap of background columns.
+                    if (!rod.HasCustomUi && cr - cl > 50)
+                    {
+                        int l = cl, r = cr;
+                        while (l < cl + 16 && targetColHits[l] >= minColHeight) l++;
+                        while (r > cr - 16 && targetColHits[r] >= minColHeight) r--;
+                        if (l > cl && trackColHits[l] >= minColHeight)
+                        {
+                            while (l < cl + 32 && trackColHits[l] >= minColHeight) l++;
+                            if (l < cl + 32) cl = l;
+                        }
+                        if (r < cr && trackColHits[r] >= minColHeight)
+                        {
+                            while (r > cr - 32 && trackColHits[r] >= minColHeight) r--;
+                            if (r > cr - 32) cr = r;
+                        }
+                    }
                     int len = cr - cl + 1;
                     int minContrastLen = allowContrastFallback ? 24 : 40;
                     if (len >= minContrastLen && len <= (int)(w * 0.90))
@@ -646,13 +726,13 @@ namespace FischMacro
             }
 
             // 1d. DIMMED HOLLOW DUAL-EDGE CONTRAST FALLBACK:
-            //     Tracks dimmed (35-63% brightness) hollow bordered bars whose thin left & right borders match in color
-            //     and frame a dark track-colored interior (when ColorCluster & solid ContrastBox both miss!).
-            if (!res.BoxFound && allowContrastFallback && res.TrackCoverage >= 0.35 && hasTrackColor)
+            //     Tracks dimmed (28-63% brightness) hollow bordered bars — BOTH same-color borders AND
+            //     two-tone borders (e.g. Astraeus Serenade gold left + violet right) framing a dark track interior!
+            if (!res.BoxFound && allowContrastFallback && res.TrackCoverage >= 0.25 && hasTrackColor)
             {
                 int hl, hr;
                 if (FindContrastHollowDualEdge(buf, w, h, stride, bpp, rod.TrackColor, trackColHits, minColHeight,
-                    rodHasRed, rodHasGreen, rodHasBlue, out hl, out hr))
+                    rodHasRed, rodHasGreen, rodHasBlue, hasDistinctDualEdges, rod.BoxColor1, rod.BoxColor2, out hl, out hr))
                 {
                     int hLen = hr - hl + 1;
                     res.BoxFound = true;
@@ -765,7 +845,7 @@ namespace FischMacro
                 }
             }
 
-            if (foundColorTarget)
+            if (foundColorTarget && AcceptTarget(bestTargetX, nowSec, w, allowContrastFallback))
             {
                 res.TargetFound = true;
                 res.TargetLineX = bestTargetX;
@@ -775,7 +855,7 @@ namespace FischMacro
                 _lastTargetTimestampSec = nowSec;
                 _targetJumpConfirmCount = 0;
             }
-            else if (barContextExists)
+            else if (!foundColorTarget && barContextExists)
             {
                 // Smart Anchored Contrast Target Line (slash-proof: ignores foreign-VFX pixels & requires BOTH top+bottom half verticality!):
                 bool boxAnchored = res.BoxFound && res.BoxPixelCount >= 30 && (allowContrastFallback || res.TrackCoverage >= 0.20);
@@ -791,30 +871,7 @@ namespace FischMacro
                     if (FindContrastTargetLine(buf, w, h, stride, bpp, minContrast, skipEdge1, skipEdge2,
                         isDualEdgeBar, box1ColHits, box2ColHits, rodHasRed, rodHasGreen, rodHasBlue, preferX, out contrastX))
                     {
-                        // Single-frame slash-tip teleport guard during active FISHING:
-                        // Slashed fish are STUNNED stationary, so a >22% width 1-frame jump in ContrastFallback needs 2-frame confirmation!
-                        bool acceptTarget = true;
-                        if (allowContrastFallback && _hasKnownTarget && (nowSec - _lastTargetTimestampSec) < 0.07)
-                        {
-                            double tJump = Math.Abs(contrastX - _lastKnownTargetX);
-                            if (tJump > Math.Max(140.0, w * 0.22))
-                            {
-                                if (_targetJumpConfirmCount > 0 && Math.Abs(contrastX - _pendingTargetJumpX) <= 40.0)
-                                    _targetJumpConfirmCount++;
-                                else
-                                {
-                                    _targetJumpConfirmCount = 1;
-                                    _pendingTargetJumpX = contrastX;
-                                }
-                                if (_targetJumpConfirmCount < 2)
-                                    acceptTarget = false;
-                            }
-                            else
-                            {
-                                _targetJumpConfirmCount = 0;
-                            }
-                        }
-
+                        bool acceptTarget = AcceptTarget(contrastX, nowSec, w, allowContrastFallback);
                         if (acceptTarget)
                         {
                             res.TargetFound = true;
@@ -921,7 +978,126 @@ namespace FischMacro
             return res;
         }
 
-        private void AnalyzeOnirifalxGradient(byte[] buffer, int stride, int bpp, double nowSec, bool allowDimRecovery, TrackingFrameResult frame)
+        internal static bool UsesAstraeusPalette(RodProfile rod)
+        {
+            return rod != null && rod.BoxColor1 == 0xDAC55C && rod.BoxColor2 == 0xA059FF &&
+                rod.TargetLineColor == 0x8C7A82 && rod.BoxColor3 == 0;
+        }
+
+        // Astraeus has two narrow rails and a dark fish marker outlined by two
+        // highlights. The star follows the bar, not the fish. Either arrow may vanish.
+        // Return false only for the solid/single-stripe variants handled by RGB tracking.
+        private bool AnalyzeAstraeus(byte[] pixels, int stride, int bpp, double now, bool active, TrackingFrameResult f)
+        {
+            int w = f.FrameWidth, h = f.FrameHeight;
+            if (_astraRed == null || _astraRed.Length < w)
+            {
+                _astraRed = new int[w];
+                _astraGreen = new int[w];
+                _astraBlue = new int[w];
+            }
+            int[] red = _astraRed, green = _astraGreen, blue = _astraBlue;
+            int y0 = Math.Max(1, h / 9), rows = Math.Max(2, h / 6);
+            int track = 0, solidGold = 0, solidViolet = 0, marker = 0;
+            for (int x = 0; x < w; x++)
+            {
+                int rt = 0, gt = 0, bt = 0, rb = 0, gb = 0, bb = 0;
+                for (int y = y0; y < y0 + rows; y++)
+                {
+                    int top = y * stride + x * bpp, bottom = (h - 1 - y) * stride + x * bpp;
+                    rt += pixels[top+2]; gt += pixels[top+1]; bt += pixels[top];
+                    rb += pixels[bottom+2]; gb += pixels[bottom+1]; bb += pixels[bottom];
+                }
+                int r = red[x] = Math.Min(rt, rb) / rows;
+                int g = green[x] = Math.Min(gt, gb) / rows;
+                int b = blue[x] = Math.Min(bt, bb) / rows;
+                if (r < 80 && g < 70 && b < 105 && b > g + 6 && b > r) track++;
+                if (r >= 80 && Math.Abs(g - r) < 35 && Math.Abs(b - r) < 55) marker++;
+                if (r > 70 && g > 54 && g > b + 18 && r > b + 32) solidGold++;
+                if (b > 85 && b > g + 42 && b > r + 20) solidViolet++;
+            }
+            f.TrackCoverage = (double)track / w;
+            if (f.TrackCoverage < 0.55) return true;
+            if (solidGold > w / 18) return false;
+
+            int gap = Math.Max(4, (int)Math.Round(w * 0.0116));
+            int fishL = -1, fishR = -1, best = 30;
+            for (int l = 1; l < w - gap + 1; l++)
+            {
+                if (red[l] < 75 || green[l] < 60) continue;
+                for (int r = l + gap - 1; r <= l + gap + 1 && r < w; r++)
+                {
+                    if (red[r] < 75 || green[r] < 60) continue;
+                    int mid = (l + r) / 2;
+                    int contrast = Math.Min(red[l], red[r]) - (red[mid-1] + red[mid+1]) / 2;
+                    int score = contrast - Math.Abs(r - l - gap) * 5;
+                    if (score > best) { best = score; fishL = l; fishR = r; }
+                }
+            }
+            int left = -1, right = -1;
+            int offset = Math.Max(3, gap / 2);
+            for (int x = 0; x < w; x++)
+            {
+                if (fishL >= 0 && x >= fishL - offset && x <= fishR + offset) continue;
+                int l = Math.Max(0, x - offset), r = Math.Min(w - 1, x + offset);
+                // A chevron has a dark gap at its center. A true rail continues
+                // through the middle and stands out on both sides of the column.
+                int mid = h / 2 * stride + x * bpp;
+                int warm = Math.Min(red[x], pixels[mid+2]) - Math.Max(red[l], red[r]);
+                int cool = Math.Min(blue[x], pixels[mid]) - Math.Max(blue[l], blue[r]);
+                if (left < 0 && red[x] > 80 && green[x] > 65 && red[x] >= blue[x] - 10 && warm > 24)
+                    left = x;
+                if (blue[x] > 95 && blue[x] > green[x] + 28 && blue[x] > red[x] + 15 && cool > 20 &&
+                    (red[x] < 178 || blue[x] - green[x] > 75))
+                    right = x;
+            }
+            bool recent = active && _hasKnownBoxCenter && now - _lastBoxTimestampSec < 0.18 && _estimatedBoxLength > 0;
+            bool inferred = false;
+            if (recent && (left < 0 || right < 0 || right - left < _estimatedBoxLength - Math.Max(9, w * 0.025)))
+            {
+                double half = (_estimatedBoxLength - 1) / 2;
+                double dl = left < 0 ? w : Math.Abs(left + half - _lastKnownBoxCenterX);
+                double dr = right < 0 ? w : Math.Abs(right - half - _lastKnownBoxCenterX);
+                if (Math.Min(dl, dr) <= w * 0.11)
+                {
+                    if (dl < dr) right = left + (int)Math.Round(2 * half);
+                    else left = right - (int)Math.Round(2 * half);
+                    inferred = true;
+                }
+            }
+            if (fishL < 0)
+            {
+                // Allow the flat solid-marker variant only with independent evidence
+                // of a real colored border, never a text row on open water.
+                return !(marker >= 2 && (solidGold >= 2 || solidViolet >= 2) &&
+                    ((left >= 0 && right - left >= w * 0.18) || (recent && (left >= 0 || right >= 0))));
+            }
+            if (left < -offset * 2 || right >= w + offset * 2 || right - left < w * 0.18 ||
+                right - left > w * 0.94 || (!inferred && left < 0)) return true;
+            f.BoxFound = true;
+            f.BoxLeftX = left;
+            f.BoxRightX = right;
+            f.BoxLengthPx = right - left + 1;
+            f.BoxCenterX = (right + left) * 0.5;
+            f.BoxPixelCount = 2 * h;
+            f.TrackingMode = inferred ? "AstraeusInferred" : "AstraeusRails";
+            if (!inferred) _estimatedBoxLength = f.BoxLengthPx;
+            _hasKnownBoxCenter = true;
+            _lastKnownBoxCenterX = f.BoxCenterX;
+            _lastBoxTimestampSec = now;
+            double target = (fishL + fishR) * 0.5;
+            if (AcceptTarget(target, now, w, active))
+            {
+                f.TargetFound = true;
+                f.TargetLineX = _lastKnownTargetX = target;
+                f.TargetPixelCount = 4 * rows;
+                _hasKnownTarget = true;
+                _lastTargetTimestampSec = now;
+            }
+            return true;
+        }
+
+        private void AnalyzeOnirifalxGradient(byte[] buffer, int stride, int bpp, double nowSec, bool allowDimRecovery, TrackingFrameResult frame, int blackLimit)
         {
             int width = frame.FrameWidth;
             int height = frame.FrameHeight;
@@ -939,13 +1115,15 @@ namespace FischMacro
             int targetMin = Math.Max(4, height * 42 / 100);
             bool recentTarget = _hasKnownTarget && nowSec - _lastTargetTimestampSec < 0.14;
             bool recentBox = _hasKnownBoxCenter && nowSec - _lastBoxTimestampSec < 0.35;
+            int trackCols = 0;
             for (int x = 0; x < width; x++)
             {
-                int top = 0, bottom = 0;
+                int top = 0, bottom = 0, darkTrack = 0;
                 for (int y = 0; y < height; y++)
                 {
                     int offset = y * stride + x * bpp;
                     int b = buffer[offset], g = buffer[offset + 1], r = buffer[offset + 2];
+                    if (r <= 36 && g <= 36 && b <= 40) darkTrack++;
                     // Foreign-hue slash VFX (Rage/Peppermint vivid RED, Spooky vivid GREEN) never belong to Onirifalx's blue bar
                     if ((r - Math.Max(g, b) >= 58 && r >= 115) || (g - Math.Max(r, b) >= 54 && g >= 110))
                     {
@@ -964,14 +1142,14 @@ namespace FischMacro
                         if (r > 151 && g > 187 && b > 215) light[x]++;
                         if (r < 147 && g < 191) shade[x]++;
                     }
-                    else if (allowDimRecovery && recentBox && r >= 46 && g >= 64 && b >= 92 &&
-                        greenDelta >= 12 && greenDelta <= 48 && blueDelta >= 10 && blueDelta <= 58 && (b - r) >= 28)
+                    else if (allowDimRecovery && recentBox && r >= 38 && g >= 53 && b >= 68 &&
+                        greenDelta >= 10 && greenDelta <= 48 && blueDelta >= 7 && blueDelta <= 58 && (b - r) >= 23)
                     {
                         dimBody[x]++;
-                        if (b >= 135 && g >= 108) dimLight[x]++;
-                        if (b < 145) dimShade[x]++;
+                        if (b >= 100 && g >= 88 && 4 * r >= 5 * (b - r) && blueDelta < greenDelta + 2) dimLight[x]++;
+                        if (b < 145 && blueDelta >= greenDelta && 3 * r < 5 * (b - r)) dimShade[x]++;
                     }
-                    if (Math.Max(r, Math.Max(g, b)) < 30)
+                    if (Math.Max(r, Math.Max(g, b)) < blackLimit)
                     {
                         if (y < height / 3) top++;
                         if (y >= height * 2 / 3) bottom++;
@@ -980,7 +1158,9 @@ namespace FischMacro
                 }
                 targetUpper[x] = top;
                 targetLower[x] = bottom;
+                if (darkTrack >= columnMin) trackCols++;
             }
+            frame.TrackCoverage = width > 0 ? (double)trackCols / width : 0.0;
 
             int vfxThresh = Math.Max(2, height / 4);
             int vfxBridge = Math.Max(42, width / 16);
@@ -989,7 +1169,7 @@ namespace FischMacro
             bool usedDimPass = false;
             bool foundRun = FindLargestHorizontalRun(body, columnMin, normalBridge,
                 vfxCol, vfxThresh, vfxBridge, out left, out right, out pixels);
-            if (!foundRun && allowDimRecovery && recentBox)
+            if ((!foundRun || right - left + 1 < Math.Max(20, width / 10)) && allowDimRecovery && recentBox)
             {
                 foundRun = FindLargestHorizontalRun(dimBody, columnMin, normalBridge,
                     vfxCol, vfxThresh, vfxBridge, out left, out right, out pixels);
@@ -1075,7 +1255,24 @@ namespace FischMacro
                     mass = hits;
                 }
             }
-            if (targetFound)
+            // During an effect the exposed black cap may cover only one end.
+            // Require an aligned occluder and continuity with a recently measured line.
+            if (!targetFound && recentTarget)
+            {
+                int strongest = 0;
+                for (int x = 0; x < width; x++)
+                {
+                    if (Math.Abs(x - _lastKnownTargetX) > width * 0.035 ||
+                        target[x] < Math.Max(4, height / 6) || vfxCol[x] < height / 3 ||
+                        Math.Max(targetUpper[x], targetLower[x]) < height / 7 ||
+                        target[x] + vfxCol[x] < height * 0.65 || target[x] <= strongest) continue;
+                    strongest = target[x];
+                    targetFound = true;
+                    targetX = x;
+                    mass = target[x] + vfxCol[x];
+                }
+            }
+            if (targetFound && AcceptTarget(targetX, nowSec, width, allowDimRecovery))
             {
                 frame.TargetFound = true;
                 frame.TargetLineX = targetX;
@@ -1106,6 +1303,16 @@ namespace FischMacro
             {
                 deltaTimeSec = nowSec - _lastControlObservationSec;
                 if (deltaTimeSec > 0.085 || deltaTimeSec <= 0) ResetControlMotion();
+                // A fast scan can see one rendered position several times. Retain the
+                // timestamp of the last distinct position, bounded for stationary fish.
+                else if (deltaTimeSec < 0.024 && _hasLastBoxCenterForVel && _hasLastTargetXForVel &&
+                    frame.BoxCenterX == _lastBoxCenterForVel && frame.TargetLineX == _lastTargetXForVel)
+                {
+                    outp.ErrorPx = frame.TargetLineX - frame.BoxCenterX;
+                    outp.CurrentHoldDwellMs = (int)Math.Round((nowSec - _lastSwitchTimestampSec) * 1000);
+                    outp.ModeLabel = "Steady";
+                    return outp;
+                }
             }
             _lastControlObservationSec = nowSec;
 
@@ -1170,6 +1377,10 @@ namespace FischMacro
                     rawTgtVel = (frame.TargetLineX - _lastTargetXForVel) / deltaTimeSec;
                     // Fast fish-dart tracking (0.62+ EMA) so sudden Mythic/Exotic reversals register immediately
                     double tgtAlpha = Math.Max(0.62, alpha);
+                    // Normalize smoothing to elapsed time. React immediately to a clear reversal.
+                    tgtAlpha = 1.0 - Math.Pow(1.0 - tgtAlpha, deltaTimeSec * 90.0);
+                    if (rawTgtVel * _filteredTargetVel < 0 && Math.Abs(rawTgtVel) > 110)
+                        tgtAlpha = Math.Max(0.85, tgtAlpha);
                     _filteredTargetVel = tgtAlpha * rawTgtVel + (1.0 - tgtAlpha) * _filteredTargetVel;
                 }
             }
@@ -2039,17 +2250,22 @@ namespace FischMacro
 
         private static bool FindContrastHollowDualEdge(byte[] buf, int w, int h, int stride, int bpp,
             int rodTrackRgb, int[] trackColHits, int minColHeight,
-            bool rodHasRed, bool rodHasGreen, bool rodHasBlue, out int left, out int right)
+            bool rodHasRed, bool rodHasGreen, bool rodHasBlue,
+            bool hasDistinctDualEdges, int boxColor1Rgb, int boxColor2Rgb, out int left, out int right)
         {
             left = 0; right = 0;
             if (w < 80 || h < 8) return false;
 
             byte kr, kg, kb;
             RodProfile.SplitRgb(rodTrackRgb, out kr, out kg, out kb);
+            byte b1r, b1g, b1b, b2r, b2g, b2b;
+            RodProfile.SplitRgb(boxColor1Rgb, out b1r, out b1g, out b1b);
+            RodProfile.SplitRgb(boxColor2Rgb, out b2r, out b2g, out b2b);
             int y0 = Math.Max(1, h / 8);
             int y1 = Math.Min(h - 1, h - Math.Max(1, h / 8));
             int bandH = Math.Max(4, y1 - y0);
             int minHits = Math.Max(4, (int)(bandH * 0.55));
+            int minEdgeDistSq = hasDistinctDualEdges ? (26 * 26) : (36 * 36);
 
             var isEdgeCol = new bool[w];
             var colR = new double[w];
@@ -2066,7 +2282,7 @@ namespace FischMacro
                     byte pb = buf[idx], pg = buf[idx + 1], pr = buf[idx + 2];
                     if (IsForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue)) continue;
                     int dr = pr - kr, dg = pg - kg, db = pb - kb;
-                    if (dr * dr + dg * dg + db * db >= 36 * 36)
+                    if (dr * dr + dg * dg + db * db >= minEdgeDistSq)
                     {
                         hits++;
                         sr += pr; sg += pg; sb += pb;
@@ -2113,6 +2329,9 @@ namespace FischMacro
             for (int a = 0; a < runs.Count; a++)
             {
                 int am = (runs[a].Item1 + runs[a].Item2) / 2;
+                byte ar = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(colR[am])));
+                byte ag = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(colG[am])));
+                byte ab = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(colB[am])));
                 for (int b = a + 1; b < runs.Count; b++)
                 {
                     int span = runs[b].Item2 - runs[a].Item1 + 1;
@@ -2122,7 +2341,19 @@ namespace FischMacro
                         (colR[am] - colR[bm]) * (colR[am] - colR[bm]) +
                         (colG[am] - colG[bm]) * (colG[am] - colG[bm]) +
                         (colB[am] - colB[bm]) * (colB[am] - colB[bm]));
-                    if (cd > 55.0) continue;
+                    bool pairMatches = cd <= 55.0;
+                    if (!pairMatches && hasDistinctDualEdges)
+                    {
+                        byte br = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(colR[bm])));
+                        byte bg = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(colG[bm])));
+                        byte bb = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(colB[bm])));
+                        bool match12 = ChromaticityDistance(ar, ag, ab, b1r, b1g, b1b) <= 58.0 &&
+                                       ChromaticityDistance(br, bg, bb, b2r, b2g, b2b) <= 58.0;
+                        bool match21 = ChromaticityDistance(ar, ag, ab, b2r, b2g, b2b) <= 58.0 &&
+                                       ChromaticityDistance(br, bg, bb, b1r, b1g, b1b) <= 58.0;
+                        pairMatches = match12 || match21;
+                    }
+                    if (!pairMatches) continue;
 
                     int inStart = runs[a].Item2 + 10;
                     int inEnd = runs[b].Item1 - 10;
@@ -2133,7 +2364,7 @@ namespace FischMacro
                     {
                         if (trackColHits[x] >= minColHeight) trkCols++;
                     }
-                    if ((double)trkCols / inTot >= 0.50 && span > bestSpan)
+                    if ((double)trkCols / inTot >= 0.45 && span > bestSpan)
                     {
                         bestSpan = span;
                         bestL = runs[a].Item1;

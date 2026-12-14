@@ -9,10 +9,151 @@ using FischMacro;
 public static class FischMacroTests
 {
     private static int _passed;
-    private static int _failed;
+    private static int _failed, _skipped;
 
+    private static Bitmap DefaultFrame(int left, int width, int line, int value)
+    {
+        var bmp = new Bitmap(776, 36);
+        using (var g = Graphics.FromImage(bmp))
+        using (var box = new SolidBrush(Color.FromArgb(value, value, value)))
+        using (var fish = new SolidBrush(Color.FromArgb(67, 75, 91)))
+        {
+            g.Clear(Color.FromArgb(38, 40, 46));
+            g.FillRectangle(box, left, 0, width, 36);
+            if (line >= 0) g.FillRectangle(fish, line - 2, 0, 5, 36);
+        }
+        return bmp;
+    }
+
+    [STAThread]
     public static int Main()
     {
+        Run("Wide bars cannot become the track background", () =>
+        {
+            using (var bmp = DefaultFrame(155, 466, 388, 241))
+            {
+                var a = BarImageAnalyzer.Analyze(bmp, null);
+                Assert(a.Success && a.TrackColor == 0x26282E && a.BoxColor1 == 0xF1F1F1, "Wide bar confused with background");
+                Assert(Math.Abs(a.TargetLineX - 388) <= 3, "Wrong fish position");
+            }
+        });
+        Run("Color Lab rejects a bar without a fish", () =>
+        {
+            using (var bmp = DefaultFrame(100, 232, -1, 241))
+                Assert(!BarImageAnalyzer.Analyze(bmp, null).Success, "Partial calibration accepted");
+        });
+        Run("Default UI starts when only bar is dimmed", () =>
+        {
+            using (var bmp = DefaultFrame(200, 232, 345, 67))
+            {
+                var f = new FishingTracker().AnalyzeFishFrame(bmp, RodCatalog.CreateDefaultUiProfile(), false, 1, false);
+                Assert(f.BoxFound && f.TargetFound && Math.Abs(f.BoxCenterX - 315.5) <= 3, "Missed dim start");
+            }
+        });
+        Run("Default UI geometry across 720 width, edge, line and brightness combinations", () =>
+        {
+            var rod = RodCatalog.CreateDefaultUiProfile();
+            var cfg = new MacroConfig();
+            foreach (int width in new[] { 140, 232, 388, 466 })
+            foreach (int intensity in new[] { 241, 108, 67 })
+            foreach (int left in new[] { 0, 10, 90, 388 - width / 2, 766 - width, 776 - width })
+            foreach (int x in new[] { 5, 40, 160, 388, 612, 735, 770, left + width / 2, left + 6, left + width - 6 })
+            using (var bmp = DefaultFrame(left, width, x, intensity))
+            {
+                foreach (bool active in new[] { false, true })
+                {
+                    var f = new FishingTracker().AnalyzeFishFrame(bmp, rod, false, 1, active);
+                    Assert(FishingTracker.IsUsable(f, cfg) && Math.Abs(f.TargetLineX - x) <= 5 &&
+                           Math.Abs(f.BoxCenterX - (left + (width - 1) * 0.5)) <= 5,
+                           string.Format("left={0}, w={1}, line={2}, brightness={3}, active={4}", left, width, x, intensity, active));
+                }
+            }
+        });
+        Run("One implausible fish jump cannot steer, a repeated move can", () =>
+        {
+            var tracker = new FishingTracker();
+            var rod = RodCatalog.CreateDefaultUiProfile();
+            using (var first = DefaultFrame(272, 232, 392, 241))
+            using (var next = DefaultFrame(272, 232, 695, 241))
+            {
+                tracker.AnalyzeFishFrame(first, rod, false, 1);
+                var f = tracker.AnalyzeFishFrame(next, rod, false, 1.011);
+                Assert(!f.TargetFound || f.TargetIsCached, "Accepted one-frame teleport");
+                var confirmed = tracker.AnalyzeFishFrame(next, rod, false, 1.023);
+                Assert(confirmed.TargetFound && !confirmed.TargetIsCached && Math.Abs(confirmed.TargetLineX - 695) < 3, "Never recovered");
+            }
+        });
+        Run("Profile saves preserve global FPS and failed scans cannot overwrite Default UI", () =>
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString() + ".json");
+            try
+            {
+                using (var engine = new MacroEngine(new MacroConfig { TargetFps = 120 }))
+                using (var view = new FischMacroView(engine, tmp, MacroTheme.CreateDark(), () => IntPtr.Zero, null))
+                {
+                    Action<string, object, object> call = (name, a, b) => typeof(FischMacroView).GetMethod(name,
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(view, new object[] { a, b });
+                    call("OnSaveInlineProfileClick", null, null);
+                    Assert(engine.GetConfigSnapshot().TargetFps == 120, "Saving rod changed global FPS");
+                    call("LoadBitmapIntoColorLab", DefaultFrame(200, 232, 388, 210), "probe");
+                    call("LoadBitmapIntoColorLab", new Bitmap(776, 36), "blank");
+                    call("OnLabApplyToActiveRodClick", null, null);
+                    Assert(engine.GetActiveRodSnapshot().BoxColor1 == 0xF1F1F1, "Stale draft applied");
+                }
+            }
+            finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        });
+        Run("Burst requires moving evidence and rejects a blank sequence", () =>
+        {
+            var frames = new List<Bitmap>();
+            try
+            {
+                for (int i = 0; i < 7; i++) frames.Add(DefaultFrame(178, 388, 312, 241));
+                var cfg = new MacroConfig();
+                Assert(!BarImageAnalyzer.SelectBurst(frames, null, cfg).Verified, "Repeated identical images verified");
+                for (int i = 0; i < frames.Count; i++)
+                {
+                    frames[i].Dispose();
+                    frames[i] = DefaultFrame(178 + 3*i, 388, 312 + i*7, 241);
+                }
+                var choice = BarImageAnalyzer.SelectBurst(frames, null, cfg);
+                Assert(choice.Verified && choice.Profile.TrackColor == 0x26282E, "Failed moving bar");
+                for (int i = 0; i < frames.Count; i++)
+                {
+                    frames[i].Dispose();
+                    frames[i] = new Bitmap(776, 36);
+                }
+                Assert(!BarImageAnalyzer.SelectBurst(frames, null, cfg).Verified, "Blank sequence accepted");
+            }
+            finally { foreach (var frame in frames) frame.Dispose(); }
+        });
+        Run("Only explicit outcomes enter catch metrics, repeated catches count per fight", () =>
+        {
+            var stats = new FishingStats();
+            stats.Finish(null);
+            stats.Finish("You just caught a fish");
+            stats.Finish("You just caught a fish");
+            stats.Finish("You just caught a fish. Perfect Catch!");
+            stats.Finish("The fish got away!");
+            stats.Finish("Perfect Cast!");
+            Assert(stats.Caught == 3 && stats.Failed == 1 && stats.Unknown == 2, "Outcome accounting");
+        });
+        Run("Duplicate scans do not inflate the next velocity estimate", () =>
+        {
+            var cfg = new MacroConfig();
+            var rod = RodCatalog.CreateDefaultUiProfile();
+            Func<bool, double> signal = repeat =>
+            {
+                var tracker = new FishingTracker();
+                var f = new TrackingFrameResult { BoxFound = true, TargetFound = true, FrameWidth = 776,
+                    BoxCenterX = 350, TargetLineX = 390, BoxLengthPx = 232 };
+                tracker.ComputePdControl(f, rod, cfg, 0.016, false, 1);
+                if (repeat) tracker.ComputePdControl(f, rod, cfg, 0.008, false, 1.008);
+                f.BoxCenterX += 4;
+                return tracker.ComputePdControl(f, rod, cfg, 0.016, false, 1.016).PTerm;
+            };
+            Assert(Math.Abs(signal(true) - signal(false)) < 1, "Repeated sample inflated braking distance");
+        });
         Run("Catalog exposes Default UI + 80+ Custom UIs (non-custom rods collapsed cleanly)", TestCatalog);
         Run("OCR fuzzy matcher maps Custom UI rods & auto-maps standard rods to Default UI", TestOcrFuzzyMatcher);
         Run("MacroConfig prevents IRUS PD_CLAMP <= Deadzone bug", TestConfigSafetyInvariant);
@@ -41,13 +182,17 @@ public static class FischMacroTests
         Run("Real Fischipedia Custom UI PNG batch analysis", TestRealWikiCustomUiImages);
         Run("MacroConfig Custom UI visibility filter persists & auto-unhides selected rods", TestCustomUiRodVisibilityFilter);
         Run("Color Lab detects hollow dual-edge bar & passes live 100% + 45% dimmed verification", TestColorLabLiveTrackerAndHollowBar);
-        Run("Kinetic-energy governor achieves ~100% catch & 75-100% perfect catch across realistic & recorded fights", TestPerfectCatchKineticGovernorAndRealCsv);
+        Run("Controller simulation requires full progress, with separate recorded path coverage", TestPerfectCatchKineticGovernorAndRealCsv);
         Run("Onirifalx gradient tracker bridges RED/GREEN slash VFX & dimmed bars with zero phantom frames", TestOnirifalxSlashAndDimmedTracking);
         Run("Universal global tracking locks Castbound/Masterline/Rainbow gradients, edge-clips & slash-split targets", TestUniversalGradientEdgeClipAndSlashTargetForAllRods);
         Run("Global tracking settings (FPS override, Enhanced Tracking, Tolerance Boost) sanitize & persist", TestGlobalTrackingConfigAndFpsOverride);
+        Run("Astraeus rejects bait text and tracks both rails when the gold arrow disappears", TestAstraeusRails);
+        Run("Astraeus dimmed hollow tracking, single-border slash occlusion & dark-water bar-clear detection", TestAstraeusDimmedHollowAndBarPresence);
+        Run("Color-agnostic catch progress strip reads Onirifalx, Astraeus, Fabulous, Default & empty", TestColorAgnosticCatchProgress);
+        Run("FishingStats pending resolution, duplicate handling and live catch banner OCR", TestPendingBannerStatsAndOcr);
 
         Console.WriteLine();
-        Console.WriteLine(string.Format("=== FischMacroTests: {0} passed, {1} failed ===", _passed, _failed));
+        Console.WriteLine(string.Format("=== FischMacroTests: {0} passed, {1} failed, {2} skipped ===", _passed, _failed, _skipped));
         return _failed == 0 ? 0 : 1;
     }
 
@@ -55,6 +200,14 @@ public static class FischMacroTests
     {
         try
         {
+            if ((test == TestRealWikiCustomUiImages && ResolveWikiAsset("ui_images") == null) ||
+                (test == TestRealFabulousRodAbilityGif && ResolveWikiAsset(@"effect_gallery\Fabulous Rod Ability.gif") == null) ||
+                (test == TestLiveWinRtOcr && RodOcrDetector.GetAvailableLanguageTag() == null))
+            {
+                Console.WriteLine("  [SKIP] " + name + " (missing local fixture or OCR language)");
+                _skipped++;
+                return;
+            }
             test();
             _passed++;
             Console.WriteLine("  [PASS] " + name);
@@ -1145,13 +1298,13 @@ public static class FischMacroTests
         var cfg = new MacroConfig();
         var rod = RodCatalog.CreateDefaultUiProfile();
 
-        // 1. 60 realistic multi-tier Fisch fights (Common, Rare, Mythic, Exotic/Secret) on Fabulous (232px) & Onirifalx (388px)
+        // 1. 100 synthetic multi-tier Fisch fights (Common, Rare, Mythic, Exotic/Secret) on Fabulous (232px) & Onirifalx (388px)
         var rng = new Random(101);
         int catch232 = 0, perf232 = 0, catch388 = 0, perf388 = 0;
-        for (int i = 0; i < 60; i++)
+        for (int i = 0; i < 100; i++)
         {
             int tier = i % 4;
-            var traj = new double[90 * 7];
+            var traj = new double[90 * 14];
             double x = 388.0, v = 0.0, goal = 388.0, nextT = 0.30;
             double maxSpd = tier == 0 ? 190.0 : (tier == 1 ? 280.0 : (tier == 2 ? 390.0 : 520.0));
             double fAcc = tier == 0 ? 900.0 : (tier == 1 ? 1400.0 : (tier == 2 ? 2000.0 : 2800.0));
@@ -1183,12 +1336,13 @@ public static class FischMacroTests
             if (p3) perf388++;
         }
 
-        Assert(catch232 >= 59, string.Format("Fabulous(232px) realistic catch rate regressed: {0}/60", catch232));
-        Assert(perf232 >= 45, string.Format("Fabulous(232px) realistic perfect catch regressed: {0}/60 (<75%)", perf232));
-        Assert(catch388 == 60, string.Format("Onirifalx(388px) realistic catch rate regressed: {0}/60", catch388));
-        Assert(perf388 >= 56, string.Format("Onirifalx(388px) realistic perfect catch regressed: {0}/60", perf388));
+        Console.WriteLine("    Simulation only, full progress / no exits: 232px {0}/100, {1}/100; 388px {2}/100, {3}/100", catch232, perf232, catch388, perf388);
+        Assert(catch232 >= 99, string.Format("Fabulous(232px) realistic catch rate regressed: {0}/100", catch232));
+        Assert(perf232 >= 75, string.Format("Fabulous(232px) realistic perfect catch regressed: {0}/100 (<75%)", perf232));
+        Assert(catch388 == 100, string.Format("Onirifalx(388px) realistic catch rate regressed: {0}/100", catch388));
+        Assert(perf388 >= 94, string.Format("Onirifalx(388px) realistic perfect catch regressed: {0}/100", perf388));
 
-        // 2. Real recorded fish trajectories from tests\Onirifalx-2026-12-14.csv (if present) -> 100% Catch & 100% Perfect on 388px!
+        // 2. Measured trajectories test containment independently of the progress model.
         string csvPath = ResolveTestDataFile("Onirifalx-2026-12-14.csv");
         if (!string.IsNullOrEmpty(csvPath) && File.Exists(csvPath))
         {
@@ -1227,7 +1381,8 @@ public static class FischMacroTests
                             bool ic, ip; double mx;
                             SimulateClosedLoopCatch(arr, 388.0, 1450.0, 1350.0, 1.1, 40.0, cfg, rod, out ic, out ip, out mx);
                             realCount++;
-                            Assert(ic, "Real CSV catch failed on 388px");
+                            // Recorded segments may end before full progress. Only assess containment here.
+                            if (arr.Length < 500) Assert(!ic, "Truncated fight incorrectly scored as caught");
                             if (ip) realPerfect++;
                             Assert(mx <= 165.0, string.Format("Real CSV maxErr too high: {0:0.1}px", mx));
                         }
@@ -1237,7 +1392,7 @@ public static class FischMacroTests
                 }
             }
             Assert(realCount >= 4 && realPerfect == realCount,
-                string.Format("Real CSV 388px perfect catches: {0}/{1}", realPerfect, realCount));
+                string.Format("Recorded segments with no exits: {0}/{1}", realPerfect, realCount));
         }
     }
 
@@ -1278,15 +1433,18 @@ public static class FischMacroTests
             if (boxX < minC) { boxX = minC; boxV = Math.Abs(boxV) * 0.25; }
             if (boxX > maxC) { boxX = maxC; boxV = -Math.Abs(boxV) * 0.25; }
 
-            if (s >= 22)
+            double e = Math.Abs(tx - boxX);
+            if (e > maxErr) maxErr = e;
+            if (e <= boxLen * 0.5) progress = Math.Min(1.0, progress + 0.14 * dt);
+            else
             {
-                double e = Math.Abs(tx - boxX);
-                if (e > maxErr) maxErr = e;
-                if (e <= boxLen * 0.5) progress = Math.Min(1.0, progress + 0.14 * dt);
-                else { outSteps++; progress = Math.Max(0.0, progress - 0.16 * dt); if (progress <= 0) failed = true; }
+                outSteps++;
+                progress = Math.Max(0.0, progress - 0.16 * dt);
+                if (progress <= 0) failed = true;
             }
+            if (progress >= 1.0 || failed) break;
         }
-        caught = !failed && progress >= 0.40;
+        caught = !failed && progress >= 1.0;
         perfect = !failed && outSteps == 0;
     }
 
@@ -1486,6 +1644,188 @@ public static class FischMacroTests
         finally
         {
             if (File.Exists(tmp)) File.Delete(tmp);
+        }
+    }
+
+    private static void TestAstraeusRails()
+    {
+        var rod = RodCatalog.GetBuiltInDefaultByName("Astraeus Serenade");
+        var tracker = new FishingTracker();
+        using (var bmp = new Bitmap(776, 36))
+        using (var g = Graphics.FromImage(bmp))
+        {
+            Action<int, int, int, int, int> stripe = (x, width, r, green, b) =>
+            {
+                using (var brush = new SolidBrush(Color.FromArgb(r, green, b)))
+                    g.FillRectangle(brush, x, 0, width, 36);
+            };
+            g.Clear(Color.FromArgb(37, 30, 46));
+            stripe(67, 1, 200, 189, 181);
+            stripe(68, 1, 74, 58, 22);
+            stripe(566, 1, 128, 101, 180);
+            stripe(567, 2, 70, 40, 121);
+            stripe(315, 3, 224, 199, 248); // star at center, distinct from the target
+            stripe(337, 1, 145, 128, 135);
+            stripe(346, 1, 145, 128, 140);
+            var live = tracker.AnalyzeFishFrame(bmp, rod, false, 1.0, false);
+            Assert(FishingTracker.IsUsable(live, new MacroConfig()) && Math.Abs(live.BoxCenterX - 316.5) < 3 &&
+                Math.Abs(live.BoxLengthPx - 500) < 4 && Math.Abs(live.TargetLineX - 341.5) < 3, "Lost rail or locked star");
+            // Occluding one rail must not shorten the control bar to the star.
+            stripe(67, 2, 37, 30, 46);
+            var clipped = tracker.AnalyzeFishFrame(bmp, rod, false, 1.02, true);
+            Assert(FishingTracker.IsUsable(clipped, new MacroConfig()) && Math.Abs(clipped.BoxCenterX - 316.5) < 3 &&
+                clipped.TrackingMode == "AstraeusInferred", "Hidden rail moved the center");
+            g.Clear(Color.FromArgb(70, 98, 147));
+            stripe(260, 180, 160, 89, 255);
+            stripe(459, 5, 140, 122, 130);
+            var idle = tracker.AnalyzeFishFrame(bmp, rod, false, 1.04, true);
+            Assert(!FishingTracker.IsBarPresent(idle), "Post-catch scene still active");
+        }
+    }
+
+    private static void TestAstraeusDimmedHollowAndBarPresence()
+    {
+        var rod = RodCatalog.GetBuiltInDefaultByName("Astraeus Serenade");
+        Assert(rod != null, "Astraeus Serenade missing from catalog");
+        var tracker = new FishingTracker();
+
+        // 1. Prime normal Astraeus hollow dual-edge bar: gold left border (#DAC55C) at x=190..194,
+        //    violet right border (#A059FF) at x=570..574 (width=385, center=382), fish line (#8C7A82) at x=360
+        using (var normal = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(normal))
+        {
+            g.Clear(Color.FromArgb(38, 30, 48)); // Track #261E30
+            using (var gold = new SolidBrush(Color.FromArgb(218, 197, 92))) g.FillRectangle(gold, 190, 0, 5, 36);
+            using (var vio = new SolidBrush(Color.FromArgb(160, 89, 255))) g.FillRectangle(vio, 570, 0, 5, 36);
+            using (var tgt = new SolidBrush(Color.FromArgb(140, 122, 130))) g.FillRectangle(tgt, 358, 0, 5, 36);
+            var f0 = tracker.AnalyzeFishFrame(normal, rod, true, 1.00, true);
+            Assert(f0.BoxFound && f0.TargetFound && FishingTracker.IsBarPresent(f0), "Normal Astraeus prime failed");
+            Assert(Math.Abs(f0.BoxCenterX - 382.0) <= 6.0, "Normal Astraeus center off: " + f0.BoxCenterX);
+        }
+
+        // 2. Dimmed Astraeus hollow bar (45% brightness -> below 0.64x!) MUST still lock via two-tone HollowContrast!
+        using (var dimmed = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(dimmed))
+        {
+            g.Clear(Color.FromArgb(38, 30, 48));
+            using (var goldDim = new SolidBrush(Color.FromArgb(98, 89, 41))) g.FillRectangle(goldDim, 190, 0, 5, 36);
+            using (var vioDim = new SolidBrush(Color.FromArgb(72, 40, 115))) g.FillRectangle(vioDim, 570, 0, 5, 36);
+            using (var tgt = new SolidBrush(Color.FromArgb(140, 122, 130))) g.FillRectangle(tgt, 362, 0, 5, 36);
+            var fDim = tracker.AnalyzeFishFrame(dimmed, rod, true, 1.03, true);
+            Assert(fDim.BoxFound && !fDim.BoxIsCached && FishingTracker.IsBarPresent(fDim),
+                "Dimmed 45% Astraeus hollow bar lost! Mode=" + fDim.TrackingMode);
+            Assert(Math.Abs(fDim.BoxCenterX - 382.0) <= 8.0, "Dimmed Astraeus center off: " + fDim.BoxCenterX);
+        }
+
+        // 3. Single-border slash occlusion: RED Rage slash wipes out left gold border while right violet border stays visible
+        using (var slashed = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(slashed))
+        {
+            g.Clear(Color.FromArgb(38, 30, 48));
+            using (var red = new SolidBrush(Color.FromArgb(240, 20, 20))) g.FillRectangle(red, 180, 0, 26, 36);
+            using (var vio = new SolidBrush(Color.FromArgb(160, 89, 255))) g.FillRectangle(vio, 570, 0, 5, 36);
+            using (var tgt = new SolidBrush(Color.FromArgb(140, 122, 130))) g.FillRectangle(tgt, 365, 0, 5, 36);
+            var fSl = tracker.AnalyzeFishFrame(slashed, rod, true, 1.05, true);
+            Assert(fSl.BoxFound && !fSl.BoxIsCached && FishingTracker.IsBarPresent(fSl),
+                "Single-border occluded Astraeus bar lost! Mode=" + fSl.TrackingMode);
+            Assert(Math.Abs(fSl.BoxCenterX - 382.0) <= 10.0, "Single-border occluded center off: " + fSl.BoxCenterX);
+        }
+
+        // 4. Post-catch DARK NIGHT WATER matching TrackColor (#261E30) with NO bar and NO target line:
+        //    IsBarPresent MUST return false immediately so fast bar-clear recast never hangs on dark water!
+        using (var darkWater = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(darkWater))
+        {
+            g.Clear(Color.FromArgb(38, 30, 48));
+            var fGone = tracker.AnalyzeFishFrame(darkWater, rod, false, 1.08, true);
+            Assert(!FishingTracker.IsBarPresent(fGone),
+                "Dark night water falsely reported IsBarPresent=true! Mode=" + fGone.TrackingMode);
+        }
+    }
+
+    private static void TestColorAgnosticCatchProgress()
+    {
+        // Build a synthetic 776x36 progress-strip capture with bright top edge at y=10 and colored fill at y=13
+        Color[] fillColors =
+        {
+            Color.FromArgb(75, 225, 215),   // Onirifalx cyan-green
+            Color.FromArgb(238, 215, 118),  // Astraeus Serenade gold
+            Color.FromArgb(255, 210, 240),  // Fabulous pink
+            Color.FromArgb(240, 240, 240)   // Default white
+        };
+        foreach (var fc in fillColors)
+        {
+            var buf = new byte[776 * 36 * 4];
+            int stride = 776 * 4;
+            int left = 776 * 23 / 100, right = 776 * 77 / 100;
+            // Bright top border at row 10, dark above at row 8, 96% filled at row 13
+            for (int x = left; x < right; x++)
+            {
+                int edgeOff = 10 * stride + x * 4;
+                buf[edgeOff] = 220; buf[edgeOff + 1] = 220; buf[edgeOff + 2] = 220;
+                int fillOff = 13 * stride + x * 4;
+                bool filled = x < left + (int)((right - left) * 0.96);
+                buf[fillOff] = filled ? fc.B : (byte)28;
+                buf[fillOff + 1] = filled ? fc.G : (byte)28;
+                buf[fillOff + 2] = filled ? fc.R : (byte)28;
+            }
+            double p = MacroEngine.ReadCatchProgressFromBuffer(buf, 776, 36, stride, 4);
+            Assert(p >= 0.93 && p <= 1.0, string.Format("Progress bar ({0}) read {1:0.00} instead of >=0.93", fc, p));
+        }
+
+        // Empty strip (0% filled) must read < 0.05
+        var emptyBuf = new byte[776 * 36 * 4];
+        int eStride = 776 * 4;
+        for (int x = 776 * 23 / 100; x < 776 * 77 / 100; x++)
+        {
+            int edgeOff = 10 * eStride + x * 4;
+            emptyBuf[edgeOff] = 210; emptyBuf[edgeOff + 1] = 210; emptyBuf[edgeOff + 2] = 210;
+            int fillOff = 13 * eStride + x * 4;
+            emptyBuf[fillOff] = 25; emptyBuf[fillOff + 1] = 25; emptyBuf[fillOff + 2] = 25;
+        }
+        double pe = MacroEngine.ReadCatchProgressFromBuffer(emptyBuf, 776, 36, eStride, 4);
+        Assert(pe >= 0.0 && pe < 0.05, "Empty progress strip read " + pe);
+    }
+
+    private static void TestPendingBannerStatsAndOcr()
+    {
+        var stats = new FishingStats();
+        // Fight 1 exits fast on bar-clear -> starts honestly in Unknown -> background OCR resolves Catch.
+        stats.Finish(null);
+        Assert(stats.Unknown == 1 && stats.Caught == 0, "Fast exit should start in Unknown");
+        Assert(!stats.ResolvePendingUnknown("Perfect Cast!"), "Perfect Cast must NOT resolve as a catch");
+        Assert(stats.Unknown == 1 && stats.Caught == 0, "Perfect Cast mutated stats");
+        Assert(stats.ResolvePendingUnknown("You just caught a 42.5kg Mythical Fish!"), "Catch banner should resolve pending Unknown");
+        Assert(stats.Unknown == 0 && stats.Caught == 1, "Resolved catch count mismatch");
+        Assert(!stats.ResolvePendingUnknown("PERFECT CATCH!"), "Repeated toast must never double-count");
+        Assert(stats.Caught == 1, "A second banner changed the catch count");
+
+        // Fight 2: loss resolved in background
+        stats.Finish(null);
+        Assert(stats.ResolvePendingUnknown("The fish got away!"), "Loss banner should resolve pending Unknown");
+        Assert(stats.Failed == 1 && stats.Unknown == 0, "Resolved loss count mismatch");
+
+        // Fight 3: live WinRT OCR on bright gold PERFECT CATCH + white You just caught over cosmic background!
+        if (RodOcrDetector.GetAvailableLanguageTag() != null)
+        {
+            var bmp = new Bitmap(760, 150, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.FromArgb(44, 30, 68));
+                using (var fGold = new Font("Segoe UI", 22, FontStyle.Bold))
+                using (var fWhite = new Font("Segoe UI", 18, FontStyle.Bold))
+                using (var brGold = new SolidBrush(Color.FromArgb(255, 224, 92)))
+                using (var brWhite = new SolidBrush(Color.White))
+                {
+                    g.DrawString("PERFECT CATCH!", fGold, brGold, 220, 22);
+                    g.DrawString("You just caught a 18.4kg Cosmic Fish!", fWhite, brWhite, 120, 78);
+                }
+            }
+            string ocrText = RodOcrDetector.ReadCatchBannerAsync(bmp).GetAwaiter().GetResult();
+            Assert(!string.IsNullOrEmpty(ocrText), "ReadCatchBannerAsync missed rendered Perfect Catch banner");
+            stats.Finish(ocrText);
+            Assert(stats.Caught == 2,
+                "Rendered catch banner was not counted once. Got " + ocrText);
         }
     }
 }

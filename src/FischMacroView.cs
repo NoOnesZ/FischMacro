@@ -48,7 +48,7 @@ namespace FischMacro
         private Border _statusBadge;
         private TextBlock _statusBadgeText;
         private TextBlock _headerDetailText;
-        private TextBlock _fishCountText;
+        private TextBlock _fishCountText, _sessionStats;
         private TextBlock _fpsText;
         private Button _startStopBtn;
         private Button _overlayBtn;
@@ -107,7 +107,11 @@ namespace FischMacro
         private CheckBox _labContrastCheck;
         private TextBox _labTrackHexBox, _labTargetHexBox, _labBox1HexBox, _labBox2HexBox, _labBox3HexBox, _labArrowHexBox;
         private Border _labTrackSw, _labTargetSw, _labBox1Sw, _labBox2Sw, _labBox3Sw, _labArrowSw;
-        private Button _labUseMatchedBtn;
+        private Button _labUseMatchedBtn, _labSave, _labApply;
+        private int _labGeneration;
+        private bool _burstBusy;
+        private BurstCalibration _burst;
+        private string _verifiedSettings;
         private RodProfile _labMatchedCatalogRod;
 
         // Tab 3: Advanced (Collapsible Power-User Settings)
@@ -347,6 +351,14 @@ namespace FischMacro
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
             leftHdr.Children.Add(_headerDetailText);
+            _sessionStats = new TextBlock
+            {
+                Text = "Session · No completed fights",
+                Foreground = _theme.TextSecondary, FontSize = 11.5, Margin = new Thickness(0, 3, 8, 0),
+                TextWrapping = TextWrapping.Wrap,
+                ToolTip = "Session since Start. Rates use all completed fights, including unknown results. Gaps count tracking losses over 85 ms."
+            };
+            leftHdr.Children.Add(_sessionStats);
 
             Grid.SetColumn(leftHdr, 0);
             hdrGrid.Children.Add(leftHdr);
@@ -739,7 +751,7 @@ namespace FischMacro
             // 4. Reeling Feel
             var feelPills = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             AddSegmentedPill(feelPills, _reelFeelPills, "Calm", () => ApplyQuickReelFeel(0));
-            AddSegmentedPill(feelPills, _reelFeelPills, "Perfect-Catch", () => ApplyQuickReelFeel(1));
+            AddSegmentedPill(feelPills, _reelFeelPills, "Balanced", () => ApplyQuickReelFeel(1));
             AddSegmentedPill(feelPills, _reelFeelPills, "Fast Fish", () => ApplyQuickReelFeel(2));
             easyCardInner.Children.Add(MakeQuickControlRow("Reeling Feel", "Kinetic-energy center-lock (all rods)", feelPills, true));
 
@@ -969,7 +981,7 @@ namespace FischMacro
             labTitles.Children.Add(UiFactory.MakeSectionEyebrow(_theme, "STEP 1 · CAPTURE & LIVE TRACKER TEST", new Thickness(0, 0, 0, 2)));
             labTitles.Children.Add(new TextBlock
             {
-                Text = "Auto-detects solid & hollow bars, then tests the real FishingTracker at 100% and 45% dimmed brightness.",
+                Text = "Align the red box with F8. Use Burst while the fish moves to compare colors across nine frames.",
                 Foreground = _theme.TextSecondary,
                 FontSize = 11
             });
@@ -992,6 +1004,11 @@ namespace FischMacro
             bSnapBox.ToolTip = "Instantly captures your calibrated Red Fish Box area straight into Color Lab";
             bSnapBox.Margin = new Thickness(0, 0, 6, 0);
             btnRow.Children.Add(bSnapBox);
+            var burst = UiFactory.MakeButton(_theme, "Burst · Auto", _theme.AccentBg, _theme.Accent, CaptureLabBurst, 0, 7);
+            burst.ToolTip = "Compare palettes on 9 frames from your visible Red Fish Box while the fish moves.";
+            burst.Margin = new Thickness(0, 0, 6, 0);
+            burst.Padding = new Thickness(10, 5, 10, 5);
+            btnRow.Children.Add(burst);
 
             var bPaste = UiFactory.MakeButton(_theme, "Paste (Ctrl+V)", _theme.AccentBg, _theme.Accent, (s, e) => PasteFromClipboardToLab(), 0, 7);
             bPaste.BorderBrush = _theme.Accent;
@@ -1074,7 +1091,7 @@ namespace FischMacro
                 Padding = new Thickness(10, 5, 10, 5),
                 Margin = new Thickness(0, 0, 0, 7)
             };
-            var liveRow = new DockPanel();
+            var liveRow = new StackPanel();
             _labStatusText = new TextBlock
             {
                 Text = "Green box = Control Bar lock · Red line = Fish Line lock",
@@ -1083,7 +1100,6 @@ namespace FischMacro
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
-            DockPanel.SetDock(_labStatusText, Dock.Right);
             liveRow.Children.Add(_labStatusText);
 
             _labLiveBadgeText = new TextBlock
@@ -1211,6 +1227,9 @@ namespace FischMacro
             applyActiveBtn.ToolTip = "Saves these extracted colors & tolerances onto your currently selected rod";
             applyActiveBtn.Margin = new Thickness(0, 0, 6, 0);
             saveRow.Children.Add(applyActiveBtn);
+            _labApply = applyActiveBtn;
+            _labSave = saveBtn;
+            _labApply.IsEnabled = _labSave.IsEnabled = false;
 
             var delBtn = UiFactory.MakeButton(_theme, "Delete", _theme.RedBg, _theme.Red, OnDeleteSelectedCustomRodClick, 0, 7);
             delBtn.BorderBrush = _theme.Red;
@@ -1905,7 +1924,7 @@ namespace FischMacro
                     : _selectedRod.Description;
                 _rodDescriptionText.ToolTip = _rodDescriptionText.Text;
 
-                _profTargetHexBox.Text = RodProfile.ToHex(_selectedRod.TargetLineColor);
+                _profTargetHexBox.Text = _selectedRod.TargetLineColor == 0 ? "#000000" : RodProfile.ToHex(_selectedRod.TargetLineColor);
                 _profBox1HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor1);
                 _profBox2HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor2);
                 _profBox3HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor3);
@@ -1967,7 +1986,6 @@ namespace FischMacro
 
             UpsertUserRodOverride(_selectedRod);
             _cfg.SelectedRodName = _selectedRod.Name;
-            _cfg.TargetFps = _selectedRod.DetectionFps;
             PersistAndApplyConfig();
             LoadSelectedRodIntoEditor();
             _profSaveFeedbackText.Text = "Saved (" + _selectedRod.DetectionFps + " FPS)";
@@ -2199,6 +2217,8 @@ namespace FischMacro
             PersistAndApplyConfig();
             SyncControlsFromConfig();
             UpdateHeaderHotkeyLabels();
+            RunLiveLabTrackerTest();
+            RenderBarPreviewCanvas();
             if (!string.IsNullOrEmpty(logMsg)) AppendLog(logMsg);
         }
 
@@ -2498,8 +2518,88 @@ namespace FischMacro
             }
         }
 
+        private void InvalidateLabSample()
+        {
+            _labGeneration++;
+            _labMatchedCatalogRod = null;
+            _labUseMatchedBtn.Visibility = Visibility.Collapsed;
+            _labLiveTest = null;
+            _labAnalysis = null;
+            _burst = null;
+            _verifiedSettings = null;
+            _labSave.IsEnabled = _labApply.IsEnabled = false;
+            _labLiveBadgeText.Text = "Waiting for a new sample";
+            _labLiveBadgeBorder.Background = _theme.BgElevated;
+            _labLiveBadgeBorder.BorderBrush = _theme.BorderSubtle;
+            _labLiveBadgeText.Foreground = _theme.TextSecondary;
+            if (_labSourceBitmap != null) _labSourceBitmap.Dispose();
+            _labSourceBitmap = null;
+            _labPreviewImage.Source = null;
+            _labEmptyStatePanel.Visibility = Visibility.Visible;
+            _suppressUiEvents = true;
+            try
+            {
+                foreach (var box in new[] { _labNameBox, _labTargetHexBox, _labTrackHexBox, _labBox1HexBox,
+                    _labBox2HexBox, _labBox3HexBox, _labArrowHexBox }) box.Text = "";
+            }
+            finally { _suppressUiEvents = false; }
+        }
+
+        private async void CaptureLabBurst(object sender, RoutedEventArgs e)
+        {
+            if (_burstBusy) return;
+            InvalidateLabSample();
+            var r = _cfg.FishArea;
+            if (r == null || !r.IsValid || (long)r.Width * r.Height > 1000000)
+            {
+                _labStatusText.Text = "Align the red box closely around the fishing track first.";
+                return;
+            }
+            int generation = _labGeneration;
+            var frames = new List<Bitmap>();
+            _burstBusy = true;
+            _labStatusText.Text = "Sampling the moving track…";
+            try
+            {
+                for (int i = 0; i < 9; i++)
+                {
+                    if (_disposed || generation != _labGeneration) return;
+                    var bmp = NativeMethods.CaptureScreenRegion(r.X, r.Y, r.Width, r.Height);
+                    if (bmp == null) throw new InvalidOperationException("Capture failed.");
+                    frames.Add(bmp);
+                    if (i < 8) await Task.Delay(40);
+                }
+                var cfg = _cfg.Clone();
+                var catalog = _engine.GetCatalog();
+                var result = await Task.Run(() => BarImageAnalyzer.SelectBurst(frames, catalog, cfg));
+                if (_disposed || generation != _labGeneration) return;
+                var source = frames[result.SourceIndex];
+                frames[result.SourceIndex] = null;
+                if (cfg.GlobalEnhancedTracking != _cfg.GlobalEnhancedTracking || cfg.GlobalToleranceBoost != _cfg.GlobalToleranceBoost ||
+                    cfg.MinTargetLinePixelsToStart != _cfg.MinTargetLinePixelsToStart || cfg.MinBoxPixelsToStart != _cfg.MinBoxPixelsToStart)
+                    result.Verified = false;
+                LoadLabSample(source, "Burst profile", result);
+            }
+            catch (Exception ex)
+            {
+                if (!_disposed && generation == _labGeneration)
+                {
+                    _labStatusText.Text = "Burst failed. " + ex.Message;
+                    _labLiveTest = null;
+                    _labUseMatchedBtn.Visibility = Visibility.Collapsed;
+                    _labMatchedCatalogRod = null;
+                }
+            }
+            finally
+            {
+                foreach (var frame in frames) if (frame != null) frame.Dispose();
+                _burstBusy = false;
+            }
+        }
+
         private void OnLabSnapFishAreaClick(object sender, RoutedEventArgs e)
         {
+            InvalidateLabSample();
             var r = _cfg.FishArea;
             if (r == null || !r.IsValid)
             {
@@ -2565,20 +2665,50 @@ namespace FischMacro
             };
         }
 
+        private string LabSettingsKey(RodProfile r)
+        {
+            return string.Join("/", r.TrackColor, r.TargetLineColor, r.BoxColor1, r.BoxColor2, r.BoxColor3,
+                r.ArrowColor, r.TargetLineTolerance, r.BoxColorTolerance, r.UseContrastFallback,
+                _cfg.GlobalToleranceBoost, _cfg.GlobalEnhancedTracking, _cfg.MinTargetLinePixelsToStart, _cfg.MinBoxPixelsToStart);
+        }
+
+        private bool LabCanSave()
+        {
+            if (_labSourceBitmap == null || _labAnalysis == null || !_labAnalysis.Success ||
+                _labLiveTest == null || !_labLiveTest.PassedNormal) return false;
+            foreach (var box in new[] { _labTargetHexBox, _labTrackHexBox, _labBox1HexBox, _labBox2HexBox, _labBox3HexBox, _labArrowHexBox })
+            {
+                string value = box.Text.Trim();
+                if (value.Equals("None", StringComparison.OrdinalIgnoreCase) &&
+                    (box == _labBox2HexBox || box == _labBox3HexBox || box == _labArrowHexBox)) continue;
+                if (value.StartsWith("#")) value = value.Substring(1);
+                if (value.Length != 6 || RodProfile.ParseHex(value, -1) < 0) return false;
+            }
+            return _burst == null || (_burst.Verified && _verifiedSettings == LabSettingsKey(BuildLabDraftRodProfile()));
+        }
+
         private void RunLiveLabTrackerTest()
         {
             if (_labSourceBitmap == null || _labLiveBadgeText == null) return;
             var draft = BuildLabDraftRodProfile();
-            _labLiveTest = BarImageAnalyzer.TestWithLiveTracker(_labSourceBitmap, _labAnalysis, draft);
+            _labLiveTest = BarImageAnalyzer.TestWithLiveTracker(_labSourceBitmap, _labAnalysis, draft, _cfg);
             _labLiveBadgeText.Text = _labLiveTest.Summary;
 
-            if (_labLiveTest.PassedNormal && _labLiveTest.PassedDimmed)
+            bool valid = LabCanSave();
+            _labSave.IsEnabled = _labApply.IsEnabled = valid;
+            if (_burst != null)
+            {
+                _labLiveBadgeText.Text = valid
+                    ? string.Format("Motion checked · {0}/{1} frames agree · Dim 45% {2}", _burst.Matches, _burst.Samples, _labLiveTest.PassedDimmed ? "OK" : "uncertain")
+                    : "Unverified. Run Burst again while the bar moves, or Re-Auto for single-frame editing.";
+            }
+            if (valid && _burst != null && _labLiveTest.PassedDimmed)
             {
                 _labLiveBadgeBorder.Background = _theme.GreenBg;
                 _labLiveBadgeBorder.BorderBrush = _theme.Green;
                 _labLiveBadgeText.Foreground = _theme.Green;
             }
-            else if (_labLiveTest.PassedNormal)
+            else if (valid)
             {
                 _labLiveBadgeBorder.Background = _theme.AccentBg;
                 _labLiveBadgeBorder.BorderBrush = _theme.Accent;
@@ -2596,15 +2726,36 @@ namespace FischMacro
 
         private void LoadBitmapIntoColorLab(Bitmap bmp, string suggestedName)
         {
-            if (_labSourceBitmap != null) { _labSourceBitmap.Dispose(); _labSourceBitmap = null; }
+            LoadLabSample(bmp, suggestedName, null);
+        }
+
+        private void LoadLabSample(Bitmap bmp, string suggestedName, BurstCalibration burst)
+        {
+            InvalidateLabSample();
+            _burst = burst;
+            _verifiedSettings = burst != null && burst.Profile != null ? LabSettingsKey(burst.Profile) : null;
             _labSourceBitmap = bmp;
             _labAnalysis = BarImageAnalyzer.Analyze(bmp, _catalog);
 
             _suppressUiEvents = true;
             try
             {
+                _labDescBox.Text = "Color Lab profile";
                 if (_labAnalysis.Success)
                 {
+                    if (burst != null && burst.Profile != null)
+                    {
+                        var r = burst.Profile;
+                        _labAnalysis.TrackColor = r.TrackColor;
+                        _labAnalysis.TargetLineColor = r.TargetLineColor;
+                        _labAnalysis.BoxColor1 = r.BoxColor1;
+                        _labAnalysis.BoxColor2 = r.BoxColor2;
+                        _labAnalysis.BoxColor3 = r.BoxColor3;
+                        _labAnalysis.SuggestedTargetTolerance = r.TargetLineTolerance;
+                        _labAnalysis.SuggestedBoxTolerance = r.BoxColorTolerance;
+                        _labAnalysis.RecommendContrastFallback = r.UseContrastFallback;
+                        _labAnalysis.DiagnosticNote = "Auto-selected palette · Line ±" + r.TargetLineTolerance + " · Bar ±" + r.BoxColorTolerance;
+                    }
                     _labTrackHexBox.Text = _labAnalysis.TrackColor > 0 ? RodProfile.ToHex(_labAnalysis.TrackColor) : "#000000";
                     _labTargetHexBox.Text = _labAnalysis.TargetLineColor > 0 ? RodProfile.ToHex(_labAnalysis.TargetLineColor) : "#000000";
                     _labBox1HexBox.Text = RodProfile.ToHex(_labAnalysis.BoxColor1);
@@ -2617,7 +2768,7 @@ namespace FischMacro
                     if (_labFpsBox != null) _labFpsBox.Text = _cfg.TargetFps.ToString(CultureInfo.InvariantCulture);
                     if (_labContrastCheck != null) _labContrastCheck.IsChecked = _labAnalysis.RecommendContrastFallback;
 
-                    if (_labAnalysis.ClosestCatalogMatch != null && _labAnalysis.ClosestCatalogMatch.Rod != null
+                    if ((burst == null || burst.Verified) && _labAnalysis.ClosestCatalogMatch != null && _labAnalysis.ClosestCatalogMatch.Rod != null
                         && _labAnalysis.ClosestCatalogMatch.Score >= 0.65)
                     {
                         _labMatchedCatalogRod = _labAnalysis.ClosestCatalogMatch.Rod;
@@ -2702,6 +2853,7 @@ namespace FischMacro
                 _labStatusText.Text = "Load or paste an image first.";
                 return;
             }
+            int generation = _labGeneration;
             _labStatusText.Text = "Running Windows OCR on image...";
             Bitmap copy = null;
             try
@@ -2709,7 +2861,7 @@ namespace FischMacro
                 copy = new Bitmap(_labSourceBitmap);
                 var catSnapshot = _catalog.ToList();
                 var res = await Task.Run(() => RodOcrDetector.DetectRodFromBitmapAsync(copy, catSnapshot));
-                if (_disposed) return;
+                if (_disposed || generation != _labGeneration) return;
 
                 _labStatusText.Text = res.StatusMessage;
                 if (res.BestMatch != null && res.BestMatch.Rod != null)
@@ -2720,7 +2872,7 @@ namespace FischMacro
             }
             catch (Exception ex)
             {
-                if (!_disposed) _labStatusText.Text = "OCR error: " + ex.Message;
+                if (!_disposed && generation == _labGeneration) _labStatusText.Text = "OCR error: " + ex.Message;
             }
             finally
             {
@@ -2739,7 +2891,7 @@ namespace FischMacro
 
         private void OnLabApplyToActiveRodClick(object sender, RoutedEventArgs e)
         {
-            if (_selectedRod == null) return;
+            if (_selectedRod == null || !LabCanSave()) return;
             var draft = BuildLabDraftRodProfile();
             _selectedRod.TrackColor = draft.TrackColor;
             _selectedRod.TargetLineColor = draft.TargetLineColor;
@@ -2774,6 +2926,12 @@ namespace FischMacro
                 return;
             }
 
+            if (!LabCanSave()) return;
+            if (_catalog.Any(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                _labStatusText.Text = "Name already exists. Rename it or use Apply to Active.";
+                return;
+            }
             var prof = BuildLabDraftRodProfile();
             prof.Name = name;
 
@@ -2969,7 +3127,17 @@ namespace FischMacro
                 }
 
                 _fishCountText.Text = "Catches: " + t.FishCaughtCount;
-                _fpsText.Text = t.ActualFps > 1 ? string.Format("Speed: {0:0} FPS", t.ActualFps) : "Speed: -- FPS";
+                _fpsText.Text = t.ActualFps > 1 ? string.Format("{0:0} FPS", t.ActualFps) : "-- FPS";
+                if (t.ScanMs > 0) _fpsText.Text += string.Format(" · Scan {0:0.0} ms", t.ScanMs);
+                var stats = t.Stats;
+                if (stats != null)
+                {
+                    int total = stats.Caught + stats.Failed + stats.Unknown;
+                    _sessionStats.Text = (total == 0 ? "No completed fights" :
+                        string.Format("{0} fights · Caught {1} ({2:0.#}%) · Failed {3} · Unknown {4}",
+                            total, stats.Caught, stats.Caught * 100.0 / total, stats.Failed, stats.Unknown))
+                        + " · Gaps " + stats.TrackingLosses;
+                }
                 _headerDetailText.Text = t.StatusDetail ?? "";
 
                 if (_cfg.ShowLivePreview)

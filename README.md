@@ -2,7 +2,7 @@
 
 Purely external Roblox **Fisch** fishing macro for Windows x64 (WPF, `.NET Framework 4.8`). Works both as a **standalone app (`FischMacro.exe`)** and as a native **RoMulti Extension (`FischMacro-Extension-<version>.zip`)**.
 
-> **100% External & Anti-Cheat Safe:** Zero DLL injection, zero Roblox memory reading/writing, and zero D3D11 hooking. All detection uses fast screen pixel capture / Windows WinRT OCR and all input uses standard Win32 `SendInput`.
+> **External screen capture:** The app uses no DLL injection, Roblox memory access or D3D11 hooks. All detection uses fast screen pixel capture / Windows WinRT OCR and all input uses standard Win32 `SendInput`.
 
 ## Key Features
 
@@ -22,7 +22,9 @@ Purely external Roblox **Fisch** fishing macro for Windows x64 (WPF, `.NET Frame
 - **Supercharged Color Lab (`F9`):**
   - Capture via **`Freeze & Crop (F9)`**, **`Snap Red Box`** (1-click capture of your `F8` Red Fish Box), **`Paste (Ctrl+V)`**, or **`Open PNG...`**.
   - Unquantized median RGB extraction, solid & hollow dual-edge detection, full-height + vertical-protrusion Fish Line detection, and an 11×11 magnifier screen eyedropper.
-  - **Live `FishingTracker` Verification:** Tests every image and color tweak in real time at both **100% normal** and **simulated 45% dimmed** brightness (`Simulate 45% Dimmed Bar` toggle), with 1-click **`Apply to Active`** or **`Save New`**.
+  - **Burst · Auto** samples the visible red box nine times. Five frames nominate colors and tolerances. Four separate frames check line position, bar geometry and movement. Keep the bar visible and moving. Use **Save New** for a separate copy or **Apply to Active** to replace active colors. An unverified burst cannot overwrite a profile.
+  - Single images support manual editing and a dimmed preview. Only a moving burst can earn a green verification badge. Agreement measures visual consistency, not the probability of catching a fish.
+- **Session statistics** reset at Start. English OCR confirms catches and supported loss messages. Each fight counts once. Timeouts, interruptions and unreadable results stay in Unknown. Rates include unknown fights in the denominator and can undercount successes. A gap is a tracking interruption of at least 85 ms while the bar appears present. Scan time measures work through the control decision, excluding display and game latency.
 - **Clean Dark / Light WPF UI:** 3 focused tabs (**Quick Fish**, **Color Lab**, **Advanced**), toggleable **Live Monitor** and **Activity Log**, and full theme sync inside RoMulti.
 
 ## Usage
@@ -31,7 +33,8 @@ Purely external Roblox **Fisch** fishing macro for Windows x64 (WPF, `.NET Frame
 1. Download `FischMacro.exe` (or build from source with `build.ps1`).
 2. Select your rod in **Quick Fish** (or use **Auto-Detect Rod (OCR)** / **Choose UIs...**).
 3. Press **`F8`** to align the Red Fish Box over the Fisch fishing bar.
-4. Focus Roblox and press **`F6`** to start/stop (`F12` emergency stop).
+4. For custom colors, select **Color Lab → Burst · Auto** while the fish moves and the red box area remains unobstructed. Check the preview and save.
+5. Focus Roblox and press **`F6`** to start/stop (`F12` emergency stop).
 
 ### As a RoMulti Extension
 1. Open **RoMulti v1.5.0+** → **Extensions** tab → **+ Add**.
@@ -49,6 +52,6 @@ Outputs generated in `build/`:
 - `build\FischMacro.exe` — Standalone Windows x64 executable
 - `build\FischMacro.dll` — RoMulti Extension assembly
 - `build\FischMacro-Extension-<version>.zip` — Ready-to-install RoMulti Extension package
-- Runs all **30 automated unit tests** (`FischMacroTests.exe`) with `/warn:4 /warnaserror`.
+- Runs the automated tests and reports unavailable optional fixtures as skips (`FischMacroTests.exe`) with `/warn:4 /warnaserror`.
 
 See [tests/VIDEO-REPLAY.md](tests/VIDEO-REPLAY.md) for optional 30fps video regression testing.
