@@ -1826,5 +1826,27 @@ public static class FischMacroTests
                     string.Format("Default UI (active={0}) falsely matched 55.2% Power bar! mode={1}", active, f.TrackingMode));
             }
         }
+
+        // 3. White snow terrain on right + dark held fish (38,57,64) on left + horizontal Luminous Larva text bands
+        using (var snowText = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(snowText))
+        {
+            g.Clear(Color.FromArgb(240, 240, 244)); // Bright white snow matching #F1F1F1
+            using (var darkFish = new SolidBrush(Color.FromArgb(38, 57, 64)))
+                g.FillRectangle(darkFish, 0, 0, 260, 36); // Dark teal-gray Cragged Santa Walrus
+            using (var textRow = new SolidBrush(Color.FromArgb(52, 42, 62)))
+            {
+                g.FillRectangle(textRow, 240, 10, 480, 6); // Horizontal bait text band cutting across snow
+                g.FillRectangle(textRow, 240, 21, 480, 6);
+            }
+
+            foreach (bool active in new[] { false, true })
+            {
+                var tr = new FishingTracker();
+                var f = tr.AnalyzeFishFrame(snowText, defRod, false, 1.0, active, cfg.GlobalToleranceBoost, cfg.GlobalEnhancedTracking);
+                Assert(!FishingTracker.IsUsable(f, cfg) && !FishingTracker.IsBarPresent(f),
+                    string.Format("Default UI (active={0}) falsely matched white snow + dark fish + bait text! mode={1}", active, f.TrackingMode));
+            }
+        }
     }
 }

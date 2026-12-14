@@ -237,6 +237,9 @@ namespace FischMacro
             bool useB2 = rod.BoxColor2 > 0;
             bool useB3 = rod.BoxColor3 > 0;
             bool allowDim = rod.AdaptiveDimming;
+            // On Default UI, only the slider bar dims off-target; the #434B5B fish line stays constant.
+            // Disabling downward dim-scaling on Default UI's dark slate target stops dark fish/rock (38,57,64) from matching!
+            bool allowTargetDim = allowDim && rod.HasCustomUi;
             bool hasTrackColor = rod.TrackColor > 0;
             int trackSum = hasTrackColor ? (kr + kg + kb) : 0;
             // Track exclusion guards: prevent dark track background from ever polluting Slider Box OR dark-slate Target Line!
@@ -327,7 +330,7 @@ namespace FischMacro
                         && Math.Abs(pr - kr) <= 10 && Math.Abs(pg - kg) <= 10 && Math.Abs(pb - kb) <= 10;
                     bool isPurpleGlowArtifact = hasDistinctDualEdges && targetNotPurple && (pb > pr + 14);
                     bool hitTarget = !isTrackExactForTarget && !isPurpleGlowArtifact
-                        && MatchColorAdaptive(pr, pg, pb, tr, tg, tb, tTol, allowDim, false, false, 0);
+                        && MatchColorAdaptive(pr, pg, pb, tr, tg, tb, tTol, allowTargetDim, false, false, 0);
 
                     // Exclusive Target-vs-Box competition when rod colors are close (e.g. pastel pink bar + rose line):
                     // assign ambiguous pixels strictly to whichever swatch is closer in dimmed chromaticity!
@@ -379,11 +382,15 @@ namespace FischMacro
             int minColHeight = Math.Max(2, Math.Min(5, h / 8));
 
             int trackCols = 0;
+            int fullTrackCols = 0;
+            int fullTrackMinH = Math.Max(minColHeight, h / 2);
             for (int x = 0; x < w; x++)
             {
                 if (trackColHits[x] >= minColHeight) trackCols++;
+                if (trackColHits[x] >= fullTrackMinH) fullTrackCols++;
             }
             res.TrackCoverage = w > 0 ? (double)trackCols / w : 0.0;
+            double fullTrackCoverage = w > 0 ? (double)fullTrackCols / w : 0.0;
 
             // 1. SLIDER BOX:
             //    (a) Standard solid-fill ColorCluster (bridges both Target Line AND foreign-VFX slash crossings!)
@@ -408,7 +415,8 @@ namespace FischMacro
                 int minRunLen = (hasTrackColor && res.TrackCoverage < 0.12) ? 40 : 14;
                 double avgColFill = candidateLen > 0 ? (double)runPixels / candidateLen : 0.0;
                 double minSolidFill = hasDistinctDualEdges ? (double)minColHeight : Math.Max(4.0, h * 0.34);
-                if (candidateLen >= minRunLen && candidateLen <= (int)(w * 0.94) && runPixels >= minRunPx && avgColFill >= minSolidFill)
+                if (candidateLen >= minRunLen && candidateLen <= (int)(w * 0.94) && runPixels >= minRunPx && avgColFill >= minSolidFill
+                    && (rod.HasCustomUi || HasSmoothUiBoxInterior(buf, w, h, stride, bpp, runLeft, runRight, 18.0)))
                 {
                     runLen = candidateLen;
                     res.BoxFound = true;
@@ -624,10 +632,10 @@ namespace FischMacro
             //      - Semi-transparent dimmed bars that absorb background tint (Fabulous #4F4D47, Ruinous brown, Trident green)
             //      - Glowing buff tracks (Fabulous 3-slash lilac aura where track glows #4F4B5A!)
             //      - Thick red/blue/green Rage/Peppermint/Piercing slashes cutting straight across the bar or track!
-            // Cold-start only with a real track (>=32% coverage) and a real line. Do not enable loose
-            // contrast searching over ocean water + held-fish/bait-text shadows while waiting for a bite.
+            // Cold-start only with a real full-height track (>=28% full-height columns) and a real line.
+            // Prevents 4px bait-text outlines + held fish shadows + white snow from triggering contrast search while IDLE.
             bool dimDefaultStart = !allowContrastFallback && !rod.HasCustomUi && hasTrackColor &&
-                res.TrackCoverage >= 0.32 && targetTotal >= h / 2 && rod.AdaptiveDimming;
+                fullTrackCoverage >= 0.28 && targetTotal >= h / 2 && rod.AdaptiveDimming;
             bool canRunContrastBox = !res.BoxFound && (
                 (allowContrastFallback && (rod.UseContrastFallback || (hasTrackColor && res.TrackCoverage >= 0.20)))
                 || dimDefaultStart || (!allowContrastFallback && rod.UseContrastFallback && res.TrackCoverage >= 0.35));
@@ -659,7 +667,8 @@ namespace FischMacro
                     }
                     int len = cr - cl + 1;
                     int minContrastLen = allowContrastFallback ? 24 : 40;
-                    if (len >= minContrastLen && len <= (int)(w * 0.90))
+                    if (len >= minContrastLen && len <= (int)(w * 0.90)
+                        && (rod.HasCustomUi || HasSmoothUiBoxInterior(buf, w, h, stride, bpp, cl, cr, 18.0)))
                     {
                         double candCenter = (cl + cr) * 0.5;
                         // Anti-teleport guard during active FISHING: reject 1-2 frame slash/flash jumps > 16% width!
@@ -762,7 +771,11 @@ namespace FischMacro
             //  Pass 1: Prefer full-height vertical columns hitting BOTH top & bottom thirds (rejects middle-only arrows/stars & diagonal slashes!)
             //  Pass 2: If a slash tilted/split the Fish Line across adjacent columns, sum top+bottom hits across the cluster width
             //  Pass 3: Standard column cluster fallback for thin/cropped bars
-            int targetMinH = isDualEdgeBar ? Math.Max(minColHeight + 2, (int)(h * 0.35)) : minColHeight;
+            // Real Fisch target lines span full bar height (36/36px on 1080p); text strokes & fish shadows
+            // are only 4-8px tall. Require >=42% height when IDLE (and >=30% during active slash occlusion).
+            int targetMinH = (!allowContrastFallback && h >= 16)
+                ? Math.Max(minColHeight + 2, (int)(h * 0.42))
+                : Math.Max(minColHeight, (int)(h * (isDualEdgeBar ? 0.35 : 0.30)));
             bool recentTgt = allowContrastFallback && _hasKnownTarget && (nowSec - _lastTargetTimestampSec) < 0.18;
             double preferTgtX = recentTgt ? _lastKnownTargetX : -1.0;
             bool foundColorTarget = false;
@@ -820,7 +833,7 @@ namespace FischMacro
                     }
                 }
 
-                if (!foundColorTarget)
+                if (!foundColorTarget && (allowContrastFallback || h < 16))
                 {
                     foundColorTarget = FindBestColumnCluster(targetColHits, targetMinH, 14, out bestTargetX, out bestTargetMass, 26, preferTgtX);
                 }
@@ -839,7 +852,9 @@ namespace FischMacro
             else if (!foundColorTarget && barContextExists)
             {
                 // Smart Anchored Contrast Target Line (slash-proof: ignores foreign-VFX pixels & requires BOTH top+bottom half verticality!):
-                bool boxAnchored = res.BoxFound && res.BoxPixelCount >= 30 && (allowContrastFallback || res.TrackCoverage >= 0.20);
+                // On Default UI, require real track presence (>=12%) so pure white snow terrain never fabricates a phantom target line!
+                bool boxAnchored = res.BoxFound && res.BoxPixelCount >= 30 &&
+                    ((allowContrastFallback && (rod.HasCustomUi || res.TrackCoverage >= 0.12)) || res.TrackCoverage >= 0.20);
                 bool trackAnchored = res.TrackCoverage >= 0.32 && rod.UseContrastFallback;
                 if (boxAnchored || trackAnchored || (allowContrastFallback && rod.UseContrastFallback))
                 {
@@ -2284,6 +2299,38 @@ namespace FischMacro
         ///     tracks BOTH semi-transparent dimmed bars (gray/brown/green-tinted!) AND glowing buff tracks (Fabulous 3-slash aura!)
         ///  4. Bridges foreign-VFX slash occlusions up to 42px so thick slashes NEVER split the control bar!
         /// </summary>
+        private static bool HasSmoothUiBoxInterior(byte[] buf, int w, int h, int stride, int bpp, int left, int right, double maxMedianVStd)
+        {
+            if (h < 10 || right - left < 16) return true;
+            int y0 = Math.Max(2, h / 4);
+            int y1 = Math.Min(h - 2, Math.Max(y0 + 4, (h * 3) / 4));
+            int rows = y1 - y0;
+            if (rows < 4) return true;
+            int x0 = Math.Max(0, left + 4);
+            int x1 = Math.Min(w - 1, right - 4);
+            if (x1 <= x0) return true;
+            int step = Math.Max(1, (x1 - x0) / 36);
+            int cap = ((x1 - x0) / step) + 2;
+            var stds = new double[cap];
+            int count = 0;
+            for (int x = x0; x <= x1; x += step)
+            {
+                double sum = 0.0, sumSq = 0.0;
+                for (int y = y0; y < y1; y++)
+                {
+                    int idx = y * stride + x * bpp;
+                    double lum = 0.299 * buf[idx + 2] + 0.587 * buf[idx + 1] + 0.114 * buf[idx];
+                    sum += lum;
+                    sumSq += lum * lum;
+                }
+                double mean = sum / rows;
+                stds[count++] = Math.Sqrt(Math.Max(0.0, (sumSq / rows) - mean * mean));
+            }
+            if (count == 0) return true;
+            Array.Sort(stds, 0, count);
+            return stds[count / 2] <= maxMedianVStd;
+        }
+
         private static int ComputeMaxBoxSaturation(RodProfile rod)
         {
             int maxSat = 0;
