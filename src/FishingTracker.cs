@@ -917,6 +917,8 @@ namespace FischMacro
             if (solidGold > w / 18) return false;
 
             int gap = Math.Max(4, (int)Math.Round(w * 0.0116));
+            bool recentTarget = active && _hasKnownTarget && now - _lastTargetTimestampSec < 0.16;
+            double nearBand = Math.Max(38.0, w * 0.06);
             int fishL = -1, fishR = -1, best = 30;
             for (int l = 1; l < w - gap + 1; l++)
             {
@@ -927,6 +929,8 @@ namespace FischMacro
                     int mid = (l + r) / 2;
                     int contrast = Math.Min(red[l], red[r]) - (red[mid-1] + red[mid+1]) / 2;
                     int score = contrast - Math.Abs(r - l - gap) * 5;
+                    if (recentTarget && Math.Abs((l + r) * 0.5 - _lastKnownTargetX) <= nearBand)
+                        score += 18;
                     if (score > best) { best = score; fishL = l; fishR = r; }
                 }
             }
@@ -947,7 +951,7 @@ namespace FischMacro
                     (red[x] < 178 || blue[x] - green[x] > 75))
                     right = x;
             }
-            bool recent = active && _hasKnownBoxCenter && now - _lastBoxTimestampSec < 0.18 && _estimatedBoxLength > 0;
+            bool recent = active && _hasKnownBoxCenter && now - _lastBoxTimestampSec < 0.30 && _estimatedBoxLength > 0;
             bool inferred = false;
             if (recent && (left < 0 || right < 0 || right - left < _estimatedBoxLength - Math.Max(9, w * 0.025)))
             {
@@ -977,7 +981,13 @@ namespace FischMacro
             f.BoxCenterX = (right + left) * 0.5;
             f.BoxPixelCount = 2 * h;
             f.TrackingMode = inferred ? "AstraeusInferred" : "AstraeusRails";
-            if (!inferred) _estimatedBoxLength = f.BoxLengthPx;
+            if (!inferred)
+            {
+                if (_estimatedBoxLength <= 1.0 || Math.Abs(f.BoxLengthPx - _estimatedBoxLength) > _estimatedBoxLength * 0.25)
+                    _estimatedBoxLength = f.BoxLengthPx;
+                else
+                    _estimatedBoxLength = _estimatedBoxLength * 0.85 + f.BoxLengthPx * 0.15;
+            }
             _hasKnownBoxCenter = true;
             _lastKnownBoxCenterX = f.BoxCenterX;
             _lastBoxTimestampSec = now;

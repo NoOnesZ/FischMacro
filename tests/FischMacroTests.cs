@@ -1660,9 +1660,13 @@ public static class FischMacroTests
                 Math.Abs(live.BoxLengthPx - 500) < 4 && Math.Abs(live.TargetLineX - 341.5) < 3, "Lost rail or locked star");
             // Occluding one rail must not shorten the control bar to the star.
             stripe(67, 2, 37, 30, 46);
+            // A slightly brighter cosmic sparkle elsewhere on the track must not steal the fish lock during active fishing.
+            stripe(180, 1, 155, 136, 145);
+            stripe(189, 1, 155, 136, 145);
             var clipped = tracker.AnalyzeFishFrame(bmp, rod, false, 1.02, true);
             Assert(FishingTracker.IsUsable(clipped, new MacroConfig()) && Math.Abs(clipped.BoxCenterX - 316.5) < 3 &&
-                clipped.TrackingMode == "AstraeusInferred", "Hidden rail moved the center");
+                Math.Abs(clipped.TargetLineX - 341.5) < 3 &&
+                clipped.TrackingMode == "AstraeusInferred", "Hidden rail or distant cosmic sparkle broke lock");
             g.Clear(Color.FromArgb(70, 98, 147));
             stripe(260, 180, 160, 89, 255);
             stripe(459, 5, 140, 122, 130);
