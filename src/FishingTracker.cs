@@ -519,7 +519,7 @@ namespace FischMacro
                     }
                 }
             }
-            else if (!res.BoxFound && runLen < 45 && res.TrackCoverage >= 0.30)
+            else if (!res.BoxFound && rod.UseContrastFallback && runLen < 45 && res.TrackCoverage >= 0.30)
             {
                 // Same-Color Hollow Dual-Edge fallback: tracks hollow bordered bars whose left & right borders
                 // share one color (BoxColor1) with a dark track-colored interior!
