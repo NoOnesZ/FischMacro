@@ -28,6 +28,86 @@ namespace FischMacro
         public PdControlOutput LastControl { get; set; }
     }
 
+    /// <summary>
+    /// Physics-based causal liveness watchdog: a real Fisch slider bar MUST move when HOLD/REL commands
+    /// push into an open rail direction. Static scenery/snow/bait-text never responds to mouse input,
+    /// allowing automatic exit to recast even on unseen future biomes or overlays!
+    /// </summary>
+    public sealed class FishingLivenessGuard
+    {
+        private bool _anchored;
+        private double _anchorSec;
+        private double _anchorBoxX;
+        private double _anchorTargetX;
+        private int _staticFrames;
+        private double _lastProgress = -1.0;
+
+        public void Reset()
+        {
+            _anchored = false;
+            _anchorSec = 0.0;
+            _anchorBoxX = 0.0;
+            _anchorTargetX = 0.0;
+            _staticFrames = 0;
+            _lastProgress = -1.0;
+        }
+
+        public void NotifyProgress(double progress)
+        {
+            if (progress < 0.0) return;
+            if (_lastProgress >= 0.0 && Math.Abs(progress - _lastProgress) >= 0.04)
+            {
+                _anchored = false;
+                _staticFrames = 0;
+            }
+            _lastProgress = progress;
+        }
+
+        public bool Update(TrackingFrameResult frame, bool commandingHold, double nowSec, double stallSeconds = 2.8)
+        {
+            if (frame == null || !frame.BoxFound || !frame.TargetFound || frame.FrameWidth < 40)
+            {
+                _anchored = false;
+                _staticFrames = 0;
+                return false;
+            }
+
+            double boxLeft = frame.BoxRightX > frame.BoxLeftX
+                ? frame.BoxLeftX
+                : (frame.BoxCenterX - frame.BoxLengthPx * 0.5);
+            double boxRight = frame.BoxRightX > frame.BoxLeftX
+                ? frame.BoxRightX
+                : (frame.BoxCenterX + frame.BoxLengthPx * 0.5);
+
+            double wallMargin = Math.Max(18.0, frame.FrameWidth * 0.035);
+            bool hasOpenRunway = commandingHold
+                ? (boxRight < frame.FrameWidth - wallMargin)
+                : (boxLeft > wallMargin);
+
+            if (!hasOpenRunway)
+            {
+                _anchored = false;
+                _staticFrames = 0;
+                return false;
+            }
+
+            if (!_anchored ||
+                Math.Abs(frame.BoxCenterX - _anchorBoxX) > 4.0 ||
+                Math.Abs(frame.TargetLineX - _anchorTargetX) > 4.0)
+            {
+                _anchored = true;
+                _anchorSec = nowSec;
+                _anchorBoxX = frame.BoxCenterX;
+                _anchorTargetX = frame.TargetLineX;
+                _staticFrames = 1;
+                return false;
+            }
+
+            _staticFrames++;
+            return _staticFrames >= 20 && (nowSec - _anchorSec) >= stallSeconds;
+        }
+    }
+
     public sealed class MacroEngine : IDisposable
     {
         private readonly object _lock = new object();
@@ -196,13 +276,19 @@ namespace FischMacro
             double lastLumaSampleSec = 0.0;
             double lastDimDropPct = 0.0;
             bool screenDimmedDetected = false;
+            int consecutiveDimSamples = 0;
             double dimBoostExtraUntilSec = 0.0;
             int consecutiveFailedCasts = 0;
 
-            // Active Roblox HWND & Static-Scene Fishing Exit Watchdog
+            // Active Roblox HWND & Causal Static-Scene Fishing Exit Watchdog
             IntPtr activeRobloxHwnd = IntPtr.Zero;
             string lastNavKey = "\\";
             var meterCapture = new NativeMethods.FastScreenCapture();
+            var livenessGuard = new FishingLivenessGuard();
+            double suppressStaticUntilSec = 0.0;
+            double suppressedStaticBoxX = 0.0;
+            double suppressedStaticTargetX = 0.0;
+            int suppressedClearFrames = 0;
             int consecutiveDetectFrames = 0;
             bool unexpectedCrash = false;
 
@@ -252,7 +338,8 @@ namespace FischMacro
                         {
                             barGoneStartSec = 0.0;
                             barGoneFrames = 0;
-                            _tracker.ResetSession();
+                            _tracker.ResetCatchState();
+                            livenessGuard.Reset();
                             navModeEntered = false;
                             consecutiveDetectFrames = 0;
                             _state = MacroState.Idle;
@@ -270,7 +357,10 @@ namespace FischMacro
                     }
 
                     // 1. Zero-allocation FastScreenCapture of Fish Area (~0.5-1.5ms vs ~12ms CopyFromScreen!)
-                    bool allowFallback = (_state == MacroState.Fishing) || (_state == MacroState.Shaking && screenDimmedDetected);
+                    // Keep full active-fishing fallback strictly reserved for MacroState.Fishing; during Shaking,
+                    // confirmed screen dimming only grants gentle dim-boost while preserving strict cold-start guards!
+                    bool allowFallback = (_state == MacroState.Fishing);
+                    bool shakingDimmed = (_state == MacroState.Shaking && screenDimmedDetected);
                     TrackingFrameResult frame = null;
                     byte[] fishBuf;
                     int fishStride, fishBpp;
@@ -279,10 +369,37 @@ namespace FischMacro
                     {
                         frame = _tracker.AnalyzeFishBuffer(fishBuf, cfg.FishArea.Width, cfg.FishArea.Height,
                             fishStride, fishBpp, rod, _isHoldingClick, nowSec, allowFallback,
-                            cfg.GlobalToleranceBoost, cfg.GlobalEnhancedTracking);
+                            cfg.GlobalToleranceBoost, cfg.GlobalEnhancedTracking, shakingDimmed);
                     }
 
                     bool minigameDetected = FishingTracker.IsUsable(frame, cfg);
+                    if (suppressStaticUntilSec > 0.0)
+                    {
+                        if (nowSec >= suppressStaticUntilSec)
+                        {
+                            suppressStaticUntilSec = 0.0;
+                            suppressedClearFrames = 0;
+                        }
+                        else if (!minigameDetected)
+                        {
+                            suppressedClearFrames++;
+                            if (suppressedClearFrames >= 3)
+                            {
+                                suppressStaticUntilSec = 0.0;
+                                suppressedClearFrames = 0;
+                            }
+                        }
+                        else
+                        {
+                            suppressedClearFrames = 0;
+                            bool sameStaticSpot = Math.Abs(frame.BoxCenterX - suppressedStaticBoxX) <= 10.0 &&
+                                Math.Abs(frame.TargetLineX - suppressedStaticTargetX) <= 10.0;
+                            if (sameStaticSpot)
+                                minigameDetected = false;
+                            else
+                                suppressStaticUntilSec = 0.0;
+                        }
+                    }
                     if (waitForClearBar)
                     {
                         clearBarFrames = minigameDetected ? 0 : clearBarFrames + 1;
@@ -314,7 +431,8 @@ namespace FischMacro
                                 Thread.Sleep(30);
                             }
                             _state = MacroState.Fishing;
-                            _tracker.ResetSession();
+                            _tracker.ResetCatchState();
+                            livenessGuard.Reset();
                             targetLostStartSec = 0.0;
                             barGoneStartSec = 0.0;
                             barGoneFrames = 0;
@@ -323,6 +441,7 @@ namespace FischMacro
                             progressWasFull = false;
                             consecutiveFailedCasts = 0;
                             screenDimmedDetected = false;
+                            consecutiveDimSamples = 0;
                             EmitLog("Minigame detected -> starting Natural Center-Lock (" + frame.TrackingMode + ").");
                         }
                     }
@@ -341,18 +460,43 @@ namespace FischMacro
                             {
                                 lastProgressScanSec = nowSec;
                                 double progress = ReadCatchProgress(meterCapture, cfg.FishArea, activeRobloxHwnd);
+                                livenessGuard.NotifyProgress(progress);
                                 if (progress >= 0 && progress < 0.80) sampledProgress = true;
                                 if (sampledProgress && progress >= 0.93) progressWasFull = true;
                             }
                             pdOut = _tracker.ComputePdControl(frame, rod, cfg, dt, _isHoldingClick, nowSec);
                             _scanMs = (sw.Elapsed.TotalSeconds - nowSec) * 1000;
-                            if (NativeMethods.IsWindowFocusedAndAlive(activeRobloxHwnd))
+                            bool robloxLive = NativeMethods.IsWindowFocusedAndAlive(activeRobloxHwnd);
+                            if (robloxLive)
                                 SetMouseHold(pdOut.ShouldHold);
                             else
                                 ReleaseMouseIfHeld();
-                            detail = string.Format("{0} | {1} ({2}ms) | Err={3:+0;-0}px | {4:0.0}s",
-                                pdOut.ModeLabel, pdOut.ShouldHold ? "HOLD" : "REL",
-                                pdOut.CurrentHoldDwellMs, pdOut.ErrorPx, catchElapsedNow);
+                            if (robloxLive && livenessGuard.Update(frame, _isHoldingClick, nowSec))
+                            {
+                                ReleaseMouseIfHeld();
+                                _state = MacroState.Idle;
+                                _tracker.ResetCatchState();
+                                livenessGuard.Reset();
+                                consecutiveDetectFrames = 0;
+                                targetLostStartSec = 0.0;
+                                barGoneStartSec = 0.0;
+                                barGoneFrames = 0;
+                                suppressedStaticBoxX = frame.BoxCenterX;
+                                suppressedStaticTargetX = frame.TargetLineX;
+                                suppressStaticUntilSec = nowSec + 4.5;
+                                suppressedClearFrames = 0;
+                                nextCastActionSec = nowSec + 0.35;
+                                detail = "Static non-responsive scene -> recasting";
+                                EmitLog("Static non-responsive scene detected (bar did not move with input) -> exiting Fishing to recast.");
+                                lastUiEmitSec = nowSec;
+                                PublishTelemetry(detail, frame, pdOut, emaFps, 0);
+                            }
+                            else
+                            {
+                                detail = string.Format("{0} | {1} ({2}ms) | Err={3:+0;-0}px | {4:0.0}s",
+                                    pdOut.ModeLabel, pdOut.ShouldHold ? "HOLD" : "REL",
+                                    pdOut.CurrentHoldDwellMs, pdOut.ErrorPx, catchElapsedNow);
+                            }
                         }
                         else
                         {
@@ -384,7 +528,8 @@ namespace FischMacro
                             if (timedOut || clearAfterProgress || barCleared || missingFor >= cfg.TargetLostCooldownSeconds)
                             {
                                 _state = MacroState.Idle;
-                                _tracker.ResetSession();
+                                _tracker.ResetCatchState();
+                                livenessGuard.Reset();
                                 consecutiveDetectFrames = 0;
                                 if (timedOut)
                                 {
@@ -455,6 +600,7 @@ namespace FischMacro
 
                                     castBaselineLuma = -1.0;
                                     screenDimmedDetected = false;
+                                    consecutiveDimSamples = 0;
                                     lastDimDropPct = 0.0;
                                     dimBoostExtraUntilSec = 0.0;
 
@@ -494,6 +640,8 @@ namespace FischMacro
                             NativeMethods.SendLeftMouse(false);
                             _isHoldingClick = false;
                             _state = MacroState.Shaking;
+                            suppressStaticUntilSec = 0.0;
+                            suppressedClearFrames = 0;
                             shakeStartSec = nowSec;
                             lastLumaSampleSec = nowSec;
                             // Sample baseline brightness RIGHT after cast release (catch banner is already gone!)
@@ -523,7 +671,8 @@ namespace FischMacro
                     {
                         double waitElapsed = nowSec - shakeStartSec;
 
-                        // Screen-Dimming Watchdog: sample viewport brightness every ~0.22s (works even in dim night scenes >= 14 luma!)
+                        // Screen-Dimming Watchdog: require 2 consecutive >=12% drops (~0.44s) so passing clouds/snow
+                        // don't false-arm dimming, and disarm cleanly if brightness recovers back above -6%.
                         if (cfg.EnableScreenDimWatchdog && castBaselineLuma > 14.0 && (nowSec - lastLumaSampleSec) >= 0.22)
                         {
                             lastLumaSampleSec = nowSec;
@@ -532,12 +681,21 @@ namespace FischMacro
                             {
                                 double dropRatio = (castBaselineLuma - curLuma) / castBaselineLuma;
                                 lastDimDropPct = dropRatio * 100.0;
-                                if (!screenDimmedDetected && dropRatio >= 0.10)
+                                if (dropRatio >= 0.12)
                                 {
-                                    screenDimmedDetected = true;
-                                    // Grant one brief 2.5s grace window so the dimmed bar finishes fading in & locks!
-                                    dimBoostExtraUntilSec = Math.Max(shakeStartSec + cfg.NoBiteRecastTimeoutSeconds, nowSec + 2.5);
-                                    EmitLog(string.Format("Screen dimmed (-{0:0}%) -> boosting fish bar detection!", lastDimDropPct));
+                                    consecutiveDimSamples++;
+                                    if (!screenDimmedDetected && consecutiveDimSamples >= 2)
+                                    {
+                                        screenDimmedDetected = true;
+                                        // Grant one brief 2.5s grace window so the dimmed bar finishes fading in & locks!
+                                        dimBoostExtraUntilSec = Math.Max(shakeStartSec + cfg.NoBiteRecastTimeoutSeconds, nowSec + 2.5);
+                                        EmitLog(string.Format("Screen dimmed (-{0:0}%) -> boosting fish bar detection!", lastDimDropPct));
+                                    }
+                                }
+                                else if (dropRatio < 0.06)
+                                {
+                                    consecutiveDimSamples = 0;
+                                    screenDimmedDetected = false;
                                 }
                             }
                         }

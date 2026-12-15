@@ -22,7 +22,7 @@ namespace FischMacro
 
         public string Id { get { return "fisch-macro"; } }
         public string DisplayName { get { return "Fisch Macro"; } }
-        public string Version { get { return "1.0.8"; } }
+        public string Version { get { return "1.0.9"; } }
         public bool HasActiveBackgroundWork { get { return _engine != null && _engine.IsRunning; } }
 
         public void Initialize(IRoMultiHost host)

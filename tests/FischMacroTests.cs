@@ -179,6 +179,10 @@ public static class FischMacroTests
         Run("Astraeus dimmed hollow tracking, single-border slash occlusion & dark-water bar-clear detection", TestAstraeusDimmedHollowAndBarPresence);
         Run("Color-agnostic catch progress strip reads Onirifalx, Astraeus, Fabulous, Default & empty", TestColorAgnosticCatchProgress);
         Run("Default UI & Fabulous Rod reject cyan ocean water, held-fish shadow, bait text & purple Power bar", TestRejectCyanWaterFishAndPowerBar);
+        Run("Causal FishingLivenessGuard exits static scenery, spares wall-pinned & hovering bars", TestCausalFishingLivenessGuard);
+        Run("Outer-track verification rejects flat snow/fish while keeping translucent gray Default UI locked", TestPlainSnowAndOuterTrackRejection);
+        Run("Slash-occluded outer edges & dimmed edge-clips preserve true box center", TestSlashOccludedOuterEdgeAndDimmedEdgeClip);
+        Run("Persisted physics accel, pending duplicate-frame dwell flip, WallBrake & snow-immune Shake", TestPersistedAccelPendingDupAndWallBrake);
 
         Console.WriteLine();
         Console.WriteLine(string.Format("=== FischMacroTests: {0} passed, {1} failed, {2} skipped ===", _passed, _failed, _skipped));
@@ -1847,6 +1851,248 @@ public static class FischMacroTests
                 Assert(!FishingTracker.IsUsable(f, cfg) && !FishingTracker.IsBarPresent(f),
                     string.Format("Default UI (active={0}) falsely matched white snow + dark fish + bait text! mode={1}", active, f.TrackingMode));
             }
+        }
+    }
+
+    private static void TestCausalFishingLivenessGuard()
+    {
+        var guard = new FishingLivenessGuard();
+        var staticFrame = new TrackingFrameResult
+        {
+            FrameWidth = 776, FrameHeight = 36,
+            BoxFound = true, TargetFound = true,
+            BoxLeftX = 320, BoxRightX = 552, BoxCenterX = 436, BoxLengthPx = 232,
+            TargetLineX = 164
+        };
+
+        // 1. Commanding REL while BoxLeftX=320 (wide open left runway) and bar never moves -> trips at ~2.8s!
+        bool tripped = false;
+        double tripTime = -1;
+        for (int i = 0; i < 300; i++)
+        {
+            double t = 1.0 + i * (1.0 / 90.0);
+            if (guard.Update(staticFrame, false, t, 2.8))
+            {
+                tripped = true;
+                tripTime = t - 1.0;
+                break;
+            }
+        }
+        Assert(tripped && tripTime >= 2.79 && tripTime <= 2.90,
+            string.Format("Static scene should trip liveness guard at ~2.8s, got tripped={0} t={1:0.2}s", tripped, tripTime));
+
+        // 2. Wall-pinned fish on left (BoxLeftX=4 while commanding REL) MUST NEVER trip even after 5s!
+        guard.Reset();
+        var wallPinned = new TrackingFrameResult
+        {
+            FrameWidth = 776, FrameHeight = 36,
+            BoxFound = true, TargetFound = true,
+            BoxLeftX = 4, BoxRightX = 236, BoxCenterX = 120, BoxLengthPx = 232,
+            TargetLineX = 22
+        };
+        for (int i = 0; i < 450; i++)
+        {
+            double t = 1.0 + i * (1.0 / 90.0);
+            Assert(!guard.Update(wallPinned, false, t, 2.8), "Wall-pinned bar falsely tripped liveness guard!");
+        }
+
+        // 3. Normal live bar hovering/oscillating +/- 8px around stationary fish MUST NEVER trip!
+        guard.Reset();
+        for (int i = 0; i < 450; i++)
+        {
+            double t = 1.0 + i * (1.0 / 90.0);
+            double osc = 8.0 * Math.Sin(t * 9.0);
+            var liveHover = new TrackingFrameResult
+            {
+                FrameWidth = 776, FrameHeight = 36,
+                BoxFound = true, TargetFound = true,
+                BoxLeftX = 272 + osc, BoxRightX = 504 + osc, BoxCenterX = 388 + osc, BoxLengthPx = 232,
+                TargetLineX = 388
+            };
+            Assert(!guard.Update(liveHover, osc > 0, t, 2.8), "Oscillating live hover falsely tripped liveness guard!");
+        }
+
+        // 4. Rising progress resets guard cleanly
+        guard.Reset();
+        for (int i = 0; i < 360; i++)
+        {
+            double t = 1.0 + i * (1.0 / 90.0);
+            if (i % 90 == 0) guard.NotifyProgress(0.20 + (i / 90) * 0.15);
+            Assert(!guard.Update(staticFrame, false, t, 2.8), "Rising catch progress should reset liveness guard!");
+        }
+    }
+
+    private static void TestPlainSnowAndOuterTrackRejection()
+    {
+        var cfg = new MacroConfig();
+        var defRod = RodCatalog.CreateDefaultUiProfile();
+        var fabRod = RodCatalog.GetBuiltInDefaultByName("Fabulous Rod");
+
+        // 1. Flat white snow (0% dark track!) + single dark slate pier/rock matching #434B5B -> MUST reject!
+        using (var flatSnow = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(flatSnow))
+        {
+            g.Clear(Color.FromArgb(240, 240, 244));
+            using (var rock = new SolidBrush(Color.FromArgb(67, 75, 91)))
+                g.FillRectangle(rock, 520, 0, 6, 36);
+            foreach (bool active in new[] { false, true })
+            {
+                var f = new FishingTracker().AnalyzeFishFrame(flatSnow, defRod, false, 1.0, active);
+                Assert(!f.BoxFound && !FishingTracker.IsBarPresent(f),
+                    string.Format("Default UI (active={0}) matched flat white snow with 0% track! mode={1}", active, f.TrackingMode));
+            }
+        }
+
+        // 2. Dark held fish on left + smooth white snow in middle + bright cyan ocean on right -> MUST reject!
+        using (var mixed = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(mixed))
+        {
+            g.Clear(Color.FromArgb(80, 232, 248)); // Cyan ocean right
+            using (var fish = new SolidBrush(Color.FromArgb(38, 57, 64)))
+                g.FillRectangle(fish, 0, 0, 220, 36); // Dark fish left
+            using (var snow = new SolidBrush(Color.FromArgb(241, 241, 241)))
+                g.FillRectangle(snow, 220, 0, 260, 36); // Smooth white snow middle
+            using (var line = new SolidBrush(Color.FromArgb(67, 75, 91)))
+                g.FillRectangle(line, 340, 0, 5, 36);
+            foreach (bool active in new[] { false, true })
+            {
+                var f = new FishingTracker().AnalyzeFishFrame(mixed, defRod, false, 1.0, active);
+                Assert(!FishingTracker.IsUsable(f, cfg) && !FishingTracker.IsBarPresent(f),
+                    string.Format("Default UI (active={0}) matched dark-fish + snow + cyan water! mode={1}", active, f.TrackingMode));
+            }
+        }
+
+        // 3. Real translucent gray Default UI track (62,62,62 over bright snow, 0% direct #26282E match!) -> MUST LOCK!
+        using (var transTrack = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(transTrack))
+        {
+            g.Clear(Color.FromArgb(62, 62, 62)); // Translucent gray Fisch track over snow
+            using (var box = new SolidBrush(Color.FromArgb(241, 241, 241)))
+                g.FillRectangle(box, 250, 2, 260, 32); // Center = 379.5
+            using (var line = new SolidBrush(Color.FromArgb(69, 76, 92)))
+                g.FillRectangle(line, 386, 0, 6, 36); // Target = 388.5
+            foreach (bool active in new[] { false, true })
+            {
+                var f = new FishingTracker().AnalyzeFishFrame(transTrack, defRod, false, 1.0, active);
+                Assert(FishingTracker.IsUsable(f, cfg) && Math.Abs(f.BoxCenterX - 379.5) <= 5.0 && Math.Abs(f.TargetLineX - 388.5) <= 5.0,
+                    string.Format("Translucent gray Default UI track (active={0}) failed! box={1} tgt={2}", active, f.BoxFound, f.TargetFound));
+            }
+        }
+
+        // 4. Custom UI (Fabulous) over bright cyan ocean + stray pink fish belly + sharp rock edge (0% track) -> NO phantom BoxAnchoredContrast target!
+        using (var customNoise = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(customNoise))
+        {
+            g.Clear(Color.FromArgb(80, 232, 248)); // Bright cyan ocean
+            using (var pinkBelly = new SolidBrush(Color.FromArgb(255, 227, 245)))
+                g.FillRectangle(pinkBelly, 260, 4, 180, 28);
+            using (var rockEdge = new SolidBrush(Color.FromArgb(30, 40, 45)))
+                g.FillRectangle(rockEdge, 580, 0, 6, 36);
+            var f = new FishingTracker().AnalyzeFishFrame(customNoise, fabRod, false, 1.0, true);
+            Assert(!f.TargetFound, "Custom UI fabricated BoxAnchoredContrast target over bright cyan ocean without dark track!");
+        }
+    }
+
+    private static void TestSlashOccludedOuterEdgeAndDimmedEdgeClip()
+    {
+        // 1. Rage RED slash slicing off the LEFT outer 36px of Fabulous Rod bar (x=240..480, true center=360)
+        var fab = RodCatalog.GetBuiltInDefaultByName("Fabulous Rod");
+        var tr1 = new FishingTracker();
+        using (var clean = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(clean))
+        {
+            g.Clear(Color.FromArgb(31, 28, 31));
+            using (var bx = new SolidBrush(Color.FromArgb(255, 227, 245))) g.FillRectangle(bx, 240, 3, 240, 30);
+            using (var tl = new SolidBrush(Color.FromArgb(232, 193, 209))) g.FillRectangle(tl, 356, 0, 6, 36);
+            var f0 = tr1.AnalyzeFishFrame(clean, fab, true, 1.00, true);
+            Assert(f0.BoxFound && Math.Abs(f0.BoxCenterX - 359.5) <= 4.0, "Clean prime failed");
+        }
+        using (var edgeSlashed = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(edgeSlashed))
+        {
+            g.Clear(Color.FromArgb(31, 28, 31));
+            using (var bx = new SolidBrush(Color.FromArgb(255, 227, 245))) g.FillRectangle(bx, 240, 3, 240, 30);
+            using (var red = new SolidBrush(Color.FromArgb(245, 20, 24))) g.FillRectangle(red, 232, 0, 44, 36); // Wipes x=240..275!
+            using (var tl = new SolidBrush(Color.FromArgb(232, 193, 209))) g.FillRectangle(tl, 356, 0, 6, 36);
+            var f1 = tr1.AnalyzeFishFrame(edgeSlashed, fab, true, 1.02, true);
+            Assert(f1.BoxFound && Math.Abs(f1.BoxCenterX - 359.5) <= 8.0,
+                string.Format("Outer-edge RED slash skewed BoxCenterX to {0:0.1} (expected ~359.5, len={1:0.1})", f1.BoxCenterX, f1.BoxLengthPx));
+        }
+
+        // 2. Dimmed Default UI bar (40% brightness -> ContrastFallback) sliding smoothly into left edge (visible 0..199, true center=79.5)
+        var defRod = RodCatalog.CreateDefaultUiProfile();
+        var tr2 = new FishingTracker();
+        using (var fullDim = DefaultFrame(40, 240, 200, 96))
+        {
+            var f0 = tr2.AnalyzeFishFrame(fullDim, defRod, true, 1.00, true);
+            Assert(f0.BoxFound && Math.Abs(f0.BoxLengthPx - 240.0) <= 6.0, "Dimmed prime failed");
+        }
+        using (var clippedDim = DefaultFrame(0, 200, 120, 96))
+        {
+            var f1 = tr2.AnalyzeFishFrame(clippedDim, defRod, false, 1.04, true);
+            Assert(f1.BoxFound && Math.Abs(f1.BoxCenterX - 79.5) <= 8.0,
+                string.Format("Dimmed ContrastFallback edge-clip center not compensated! got {0:0.1} vs 79.5", f1.BoxCenterX));
+        }
+    }
+
+    private static void TestPersistedAccelPendingDupAndWallBrake()
+    {
+        var cfg = new MacroConfig();
+        var defRod = RodCatalog.CreateDefaultUiProfile();
+
+        // 1. ResetCatchState preserves learned accel across catches while ResetSession & rod change reset it
+        var tr = new FishingTracker();
+        var fR = typeof(FishingTracker).GetField("_estAccelRight", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        double bx = 200.0, bv = 0.0, dt = 1.0 / 90.0;
+        for (int s = 0; s < 25; s++)
+        {
+            var fr = new TrackingFrameResult { FrameWidth = 776, FrameHeight = 36, BoxFound = true, TargetFound = true, BoxCenterX = bx, TargetLineX = 650, BoxLengthPx = 200 };
+            tr.ComputePdControl(fr, defRod, cfg, dt, true, 1.0 + s * dt);
+            bv += 1600.0 * dt;
+            bx += bv * dt;
+        }
+        double learned = (double)fR.GetValue(tr);
+        Assert(learned > 1050.0, "Expected online accel estimator to learn high 1600 px/s^2 thrust, got " + learned);
+        tr.ResetCatchState();
+        double afterCatchReset = (double)fR.GetValue(tr);
+        Assert(Math.Abs(afterCatchReset - learned) < 0.01, "ResetCatchState must preserve learned accel!");
+        tr.ResetSession();
+        Assert((double)fR.GetValue(tr) == 0.0, "ResetSession must clear learned accel");
+
+        // 2. Pending non-hover dwell flip executes immediately on a duplicate 90Hz/60Hz scan once dwell expires
+        var trDup = new FishingTracker();
+        var cfgDup = new MacroConfig { MinSwitchIntervalMs = 60, DeadzonePx = 1.5 };
+        // Establish initial HOLD at t=1.000 (stationary target slightly right)
+        var fr0 = new TrackingFrameResult { FrameWidth = 776, FrameHeight = 36, BoxFound = true, TargetFound = true, BoxCenterX = 340, TargetLineX = 360, BoxLengthPx = 220 };
+        var d0 = trDup.ComputePdControl(fr0, defRod, cfgDup, 0.011, false, 1.000);
+        Assert(d0.ShouldHold, "Initial step should HOLD");
+        // At t=1.006 (6ms elapsed < 10ms braking dwell), box moves right fast enough to trigger predictive brake -> blocked by dwell!
+        var fr1 = new TrackingFrameResult { FrameWidth = 776, FrameHeight = 36, BoxFound = true, TargetFound = true, BoxCenterX = 344, TargetLineX = 360, BoxLengthPx = 220 };
+        var d1 = trDup.ComputePdControl(fr1, defRod, cfgDup, 0.006, true, 1.006);
+        Assert(d1.ShouldHold && d1.ModeLabel.EndsWith("(Hold)"), "Expected dwell hold at 6ms, got " + d1.ModeLabel);
+        // At t=1.016 (10ms later, duplicate unchanged frame -> total 16ms >= 10ms dwell) -> MUST release immediately!
+        var d2 = trDup.ComputePdControl(fr1, defRod, cfgDup, 0.010, true, 1.016);
+        Assert(!d2.ShouldHold, "Duplicate frame stalled a pending dwell-expired release!");
+
+        // 3. WallBrake cushions high-speed left-wall slam when fish is safely inside & not fleeing left
+        var trWall = new FishingTracker();
+        var fW1 = new TrackingFrameResult { FrameWidth = 776, FrameHeight = 36, BoxFound = true, TargetFound = true, BoxCenterX = 170, TargetLineX = 55, BoxLengthPx = 220 };
+        var fW2 = new TrackingFrameResult { FrameWidth = 776, FrameHeight = 36, BoxFound = true, TargetFound = true, BoxCenterX = 150, TargetLineX = 55, BoxLengthPx = 220 };
+        var fW3 = new TrackingFrameResult { FrameWidth = 776, FrameHeight = 36, BoxFound = true, TargetFound = true, BoxCenterX = 130, TargetLineX = 55, BoxLengthPx = 220 };
+        trWall.ComputePdControl(fW1, defRod, cfg, 0.030, false, 1.000);
+        trWall.ComputePdControl(fW2, defRod, cfg, 0.030, false, 1.030);
+        var wOut = trWall.ComputePdControl(fW3, defRod, cfg, 0.030, false, 1.060); // boxLeftEdge=20, target=55 (35px inside >= 28.6px), vel=-667px/s
+        Assert(wOut.ShouldHold && wOut.ModeLabel == "WallBrake",
+            string.Format("Expected WallBrake cushion on -667px/s slam, got hold={0} mode={1}", wOut.ShouldHold, wOut.ModeLabel));
+
+        // 4. Click-mode DetectShakeButton (AutoScaledCircle) rejects solid white snow blob (fill > 0.78)
+        using (var snowBlob = new Bitmap(900, 500, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(snowBlob))
+        {
+            g.Clear(Color.FromArgb(40, 90, 140));
+            g.FillRectangle(Brushes.White, 380, 210, 90, 90); // Solid white 90x90 snow patch
+            var sh = FishingTracker.DetectShakeButton(snowBlob, ShakeClickType.AutoScaledCircle, 1080);
+            Assert(!sh.Found, "AutoScaledCircle Shake detector falsely clicked solid white snow patch!");
         }
     }
 }
