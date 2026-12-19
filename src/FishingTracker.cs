@@ -1,32 +1,12 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 
 namespace FischMacro
 {
-    public enum TrackingConfidence { Missing, Predicted, Partial, Confirmed }
-
     public sealed class TrackingFrameResult
     {
-        public bool InferredEdge { get; internal set; }
-        public bool Predicted { get; internal set; }
-        internal bool UncertainMotion { get; set; }
-        public TrackingConfidence Confidence
-        {
-            get
-            {
-                if (!BoxFound || !TargetFound) return TrackingConfidence.Missing;
-                if (Predicted) return TrackingConfidence.Predicted;
-                if (InferredEdge || UncertainMotion || TrackingMode == "DualEdgeInferred" || TrackingMode == "ContrastFallback" ||
-                    TrackingMode == "HollowContrast" || TrackingMode == "BoxAnchoredContrast" ||
-                    TrackingMode == "TrackAnchoredContrast" || TrackingMode == "OnirifalxDimmed")
-                    return TrackingConfidence.Partial;
-                return TrackingConfidence.Confirmed;
-            }
-        }
-
         public int FrameWidth { get; set; }
         public int FrameHeight { get; set; }
 
@@ -72,6 +52,66 @@ namespace FischMacro
     /// </summary>
     public sealed class FishingTracker
     {
+        // One small state per tracker. This never changes the baseline's PD history.
+        private readonly NarrowRecovery _recovery = new NarrowRecovery();
+
+        private sealed class NarrowRecovery
+        {
+            private double drive, barSpeed, targetSpeed;
+            private double lastEscape, calmSince;
+
+            public void Clear()
+            {
+                drive = barSpeed = targetSpeed = lastEscape = calmSince = 0;
+            }
+
+            // Track recent input pressure and measured velocities. The short filters
+            // suppress render quantization, without estimating latency across catches.
+            public void Observe(double dt, bool holding, double bar, double fish)
+            {
+                if (dt <= 0 || dt > 0.085) { Clear(); return; }
+                drive += ((holding ? 1.0 : -1.0) - drive) * (1 - Math.Exp(-dt / 0.065));
+                barSpeed += (bar - barSpeed) * (1 - Math.Exp(-dt / 0.014));
+                targetSpeed += (fish - targetSpeed) * (1 - Math.Exp(-dt / 0.010));
+            }
+
+            public void Recover(double now, double error, double half, double scale,
+                double relativeSpeed, double dwellMs, bool holding, ref bool next, ref string label)
+            {
+                // Ignore a grazing pixel at either edge. Exit on a settled center
+                // or at most 750 ms after the last genuine excursion.
+                if (Math.Abs(error) > half + 2 * scale) lastEscape = now;
+                if (lastEscape <= 0 || now - lastEscape >= 0.75) return;
+                if (Math.Abs(error) > half * 0.32 || Math.Abs(relativeSpeed) > 125 * scale)
+                    calmSince = 0;
+                else if (calmSince == 0)
+                    calmSince = now;
+                if (calmSince > 0 && now - calmSince > 0.08)
+                {
+                    lastEscape = calmSince = 0;
+                    return;
+                }
+
+                // Close a widening gap immediately. Once the bar is gaining on
+                // the fish, budget for its momentum so it can brake before crossing.
+                if (Math.Abs(error) > half && error * (barSpeed - targetSpeed) <= 0)
+                {
+                    next = error > 0;
+                    label = "Recover";
+                    return;
+                }
+                double speed = barSpeed + drive * 120 * scale;
+                double stop = speed * Math.Abs(speed) / (2 * 1250 * scale);
+                double lead = Math.Max(-half * 0.60, Math.Min(half * 0.60, 0.125 * targetSpeed));
+                double gap = error + lead - 0.11 * barSpeed - 0.055 * (speed - barSpeed) - stop;
+                // Resist alternating inputs near the stopping point. A clear
+                // reversal can still brake immediately even inside the first 40 ms.
+                double band = (dwellMs < 40 ? 12 : 2) * scale;
+                next = Math.Abs(gap) < band ? holding : gap > 0;
+                label = "Recenter";
+            }
+        }
+
         private double _lastControlObservationSec;
         private double _lastError;
         private bool _hasLastError;
@@ -105,12 +145,6 @@ namespace FischMacro
         private int[] _astraRed, _astraGreen, _astraBlue;
         private int[] _colTarget, _colTargetTop, _colTargetBot, _colBox, _colBox1, _colBox2, _colTrack, _colVfx, _colStraight;
         private int[] _oniBody, _oniDimBody, _oniLight, _oniDimLight, _oniShade, _oniDimShade;
-        private readonly double[] _railWidths = new double[5];
-        private readonly double[] _sortedWidths = new double[5];
-        private int _widthCount, _widthIndex, _newWidthCount;
-        private double _lastPairedSec, _newWidth;
-        private double _lastVisibleRailSec;
-        private double _confidenceTime, _confidenceBox, _confidenceTarget, _confidenceWidth;
         private double _estimatedBoxLength;
         private double _lastKnownBoxCenterX;
         private bool _hasKnownBoxCenter;
@@ -129,29 +163,6 @@ namespace FischMacro
         private int _targetJumpConfirmCount;
         private double _pendingTargetJumpX;
 
-        // Per-tracker working storage. Contrast passes run sequentially, so they
-        // can share the column means, channel samples and sorting buffers.
-        private double[] _contrastColR, _contrastColG, _contrastColB;
-        private double[] _contrastTopR, _contrastTopG, _contrastTopB;
-        private double[] _contrastBotR, _contrastBotG, _contrastBotB;
-        private double[] _contrastColLumaSum, _contrastColLumaSq, _contrastStds;
-        private double[] _contrastLumas, _contrastSats, _contrastRVals;
-        private double[] _contrastGVals, _contrastBVals, _contrastValues;
-        private double[] _contrastDistBg;
-        private int[] _contrastColCnt, _contrastTopCnt, _contrastBotCnt;
-        private int[] _contrastValidIdx;
-        private bool[] _contrastIsEdgeCol, _contrastVfxCol;
-        private byte[] _contrastSliderR, _contrastSliderG, _contrastSliderB;
-        private byte[] _contrastTmpR, _contrastTmpG, _contrastTmpB;
-        private byte[] _contrastSampleR, _contrastSampleG, _contrastSampleB;
-
-        private static T[] Scratch<T>(ref T[] buffer, int count)
-        {
-            if (buffer == null || buffer.Length < count) buffer = new T[count];
-            else Array.Clear(buffer, 0, count);
-            return buffer;
-        }
-
         private static int[] RentZeroedIntArray(ref int[] buf, int length)
         {
             if (buf == null || buf.Length != length) buf = new int[length];
@@ -166,9 +177,6 @@ namespace FischMacro
             _estAccelLeft = 0.0;
             _learnedAccelWidth = 0;
             _learnedAccelRodName = null;
-            _dynamics.Clear();
-            _activeDynamics = null;
-            ResetDelay();
         }
 
         /// <summary>
@@ -178,8 +186,6 @@ namespace FischMacro
         public void ResetCatchState()
         {
             ResetControlMotion();
-            _widthIndex = _widthCount = _newWidthCount = 0;
-            _lastPairedSec = _lastVisibleRailSec = _confidenceTime = 0;
             _estimatedBoxLength = 0.0;
             _lastKnownBoxCenterX = 0.0;
             _hasKnownBoxCenter = false;
@@ -195,34 +201,10 @@ namespace FischMacro
             _pendingTargetJumpX = 0.0;
         }
 
-        internal void BeginCatch(TrackingFrameResult frame, double now)
-        {
-            ResetCatchState();
-            if (frame.TrackingMode != "AstraeusRails") return;
-            RecordRailWidth(frame.BoxLengthPx, now);
-            _lastBoxTimestampSec = _lastTargetTimestampSec = now;
-            _lastKnownBoxCenterX = frame.BoxCenterX;
-            _lastKnownTargetX = frame.TargetLineX;
-            _hasKnownBoxCenter = _hasKnownTarget = true;
-        }
-
-        private void RecordRailWidth(double width, double now)
-        {
-            _railWidths[_widthIndex] = width;
-            _widthIndex = (_widthIndex + 1) % _railWidths.Length;
-            _widthCount = Math.Min(_widthCount + 1, _railWidths.Length);
-            Array.Copy(_railWidths, _sortedWidths, _widthCount);
-            Array.Sort(_sortedWidths, 0, _widthCount);
-            _estimatedBoxLength = _sortedWidths[_widthCount / 2];
-            _lastPairedSec = _lastVisibleRailSec = now;
-            _newWidthCount = 0;
-        }
-
         internal void ResetControlMotion()
         {
-            _motionCount = 0;
+            _recovery.Clear();
             _lastControlObservationSec = 0;
-            _lastThrustSample = 0;
             _hasLastError = false;
             _hasLastBoxCenterForVel = false;
             _sameHoldStartSec = 0.0;
@@ -247,7 +229,7 @@ namespace FischMacro
         public static bool IsBarPresent(TrackingFrameResult frame)
         {
             if (frame == null) return false;
-            if (frame.BoxFound && !frame.Predicted) return true;
+            if (frame.BoxFound) return true;
             if (frame.TargetFound && frame.TrackCoverage >= 0.35) return true;
             return false;
         }
@@ -313,33 +295,6 @@ namespace FischMacro
             if (buf == null || rod == null || w < 20 || h < 4 || bpp < 3 || stride < w * bpp) return res;
             if (buf.Length < (h - 1) * stride + w * bpp) return res;
 
-            var observation = AnalyzePixels(buf, w, h, stride, bpp, rod, nowSec, allowContrastFallback,
-                globalTolBoost, enhancedTracking, screenDimmed, res);
-            if (!observation.BoxFound || !observation.TargetFound) return observation;
-
-            // Sudden changes can still steer a recovery but must not teach the
-            // motion model a new acceleration or latency from a single frame.
-            double age = nowSec - _confidenceTime;
-            if (allowContrastFallback && _confidenceTime > 0 && age > 0 && age < 0.085)
-            {
-                observation.UncertainMotion |= Math.Abs(observation.BoxLengthPx - _confidenceWidth) > Math.Max(8, _confidenceWidth * 0.10)
-                    || Math.Abs(observation.BoxCenterX - _confidenceBox) > w * (0.025 + 1.6 * age)
-                    || Math.Abs(observation.TargetLineX - _confidenceTarget) > w * (0.045 + 1.8 * age);
-            }
-            if (!observation.Predicted)
-            {
-                _confidenceTime = nowSec;
-                _confidenceWidth = observation.BoxLengthPx;
-                _confidenceBox = observation.BoxCenterX;
-                _confidenceTarget = observation.TargetLineX;
-            }
-            return observation;
-        }
-
-        private TrackingFrameResult AnalyzePixels(byte[] buf, int w, int h, int stride, int bpp, RodProfile rod,
-            double nowSec, bool allowContrastFallback, int globalTolBoost, bool enhancedTracking,
-            bool screenDimmed, TrackingFrameResult res)
-        {
             if (UsesAstraeusPalette(rod) && h >= 12 && w >= 100 &&
                 AnalyzeAstraeus(buf, stride, bpp, nowSec, allowContrastFallback, res)) return res;
 
@@ -712,7 +667,6 @@ namespace FischMacro
                 double compLeft = res.BoxLeftX;
                 double compRight = res.BoxRightX;
                 bool clipped = TryCompensateBoxEdges(w, nowSec, enhancedTracking, vfxColHits, vfxColThreshold, ref compLeft, ref compRight);
-                res.InferredEdge = clipped;
                 if (clipped)
                 {
                     res.BoxLeftX = compLeft;
@@ -842,7 +796,6 @@ namespace FischMacro
                             double cRight = cr;
                             bool cClipped = TryCompensateBoxEdges(w, nowSec, enhancedTracking, vfxColHits, vfxColThreshold, ref cLeft, ref cRight);
                             res.BoxFound = true;
-                            res.InferredEdge = cClipped;
                             res.BoxLeftX = cLeft;
                             res.BoxRightX = cRight;
                             res.BoxLengthPx = cRight - cLeft + 1.0;
@@ -1110,14 +1063,6 @@ namespace FischMacro
             }
             int left = -1, right = -1;
             int offset = Math.Max(3, gap / 2);
-            // Retain the validated width until catch reset, including after a long
-            // occlusion. Only a visible pair can replace it.
-            bool recent = active && _hasKnownBoxCenter && now >= _lastBoxTimestampSec && _widthCount > 0;
-            double half = (_estimatedBoxLength - 1) / 2;
-            double advance = Math.Min(0.035, Math.Max(0, now - _lastBoxTimestampSec));
-            double expectedCenter = _lastKnownBoxCenterX + Math.Max(-w, Math.Min(w, _filteredBoxVel)) * advance;
-            double expectedLeft = expectedCenter - half;
-            double expectedRight = expectedCenter + half;
             for (int x = 0; x < w; x++)
             {
                 if (fishL >= 0 && x >= fishL - offset && x <= fishR + offset) continue;
@@ -1127,58 +1072,26 @@ namespace FischMacro
                 int mid = h / 2 * stride + x * bpp;
                 int warm = Math.Min(red[x], pixels[mid+2]) - Math.Max(red[l], red[r]);
                 int cool = Math.Min(blue[x], pixels[mid]) - Math.Max(blue[l], blue[r]);
-                if ((left < 0 || (recent && Math.Abs(x - expectedLeft) < Math.Abs(left - expectedLeft))) &&
-                    red[x] > 80 && green[x] > 65 && red[x] >= blue[x] - 10 && warm > 24)
+                if (left < 0 && red[x] > 80 && green[x] > 65 && red[x] >= blue[x] - 10 && warm > 24)
                     left = x;
-                if ((!recent || right < 0 || Math.Abs(x - expectedRight) < Math.Abs(right - expectedRight)) &&
-                    blue[x] > 95 && blue[x] > green[x] + 28 && blue[x] > red[x] + 15 && cool > 20 &&
+                if (blue[x] > 95 && blue[x] > green[x] + 28 && blue[x] > red[x] + 15 && cool > 20 &&
                     (red[x] < 178 || blue[x] - green[x] > 75))
                     right = x;
             }
+            bool recent = active && _hasKnownBoxCenter && now - _lastBoxTimestampSec < 0.30 && _estimatedBoxLength > 0;
             bool inferred = false;
-            bool predicted = false;
-            double widthError = Math.Abs(right - left + 1 - _estimatedBoxLength);
-            if (recent && fishL >= 0 && (left < 0 || right < 0 || widthError > Math.Max(9, w * 0.025)))
+            if (recent && (left < 0 || right < 0 || right - left < _estimatedBoxLength - Math.Max(9, w * 0.025)))
             {
-                // A genuine resize must persist across observations. A center star
-                // is often mistaken for the hidden rail, so check the midpoint too.
-                bool consistentPair = left >= 0 && right - left >= w * 0.18 && right - left <= w * 0.94 &&
-                    Math.Abs((left + right) * 0.5 - _lastKnownBoxCenterX) < w * 0.06;
-                int span = right - left + 1;
-                if (!consistentPair || Math.Abs(span - _newWidth) > 6) _newWidthCount = 0;
-                if (consistentPair) _newWidthCount++;
-                _newWidth = span;
-                if (_newWidthCount >= 3)
+                double half = (_estimatedBoxLength - 1) / 2;
+                double dl = left < 0 ? w : Math.Abs(left + half - _lastKnownBoxCenterX);
+                double dr = right < 0 ? w : Math.Abs(right - half - _lastKnownBoxCenterX);
+                if (Math.Min(dl, dr) <= w * 0.11)
                 {
-                    _widthCount = _widthIndex = 0;
-                }
-                else
-                {
-                    double dl = left < 0 ? w : Math.Abs(left - expectedLeft);
-                    double dr = right < 0 ? w : Math.Abs(right - expectedRight);
-                    if (Math.Min(dl, dr) > w * 0.11)
-                    {
-                        // A visible nearby fish and intact track can bridge a brief
-                        // flash. Never synthesize both a fish and a bar.
-                        if (now - _lastVisibleRailSec > 0.035 || now - _lastPairedSec > 0.30 ||
-                            !recentTarget || Math.Abs((fishL + fishR) * 0.5 - _lastKnownTargetX) > nearBand)
-                            return true;
-                        left = (int)Math.Round(expectedLeft);
-                        right = (int)Math.Round(expectedRight);
-                        predicted = true;
-                    }
-                    else if (dl < dr) right = left + (int)Math.Round(2 * half);
+                    if (dl < dr) right = left + (int)Math.Round(2 * half);
                     else left = right - (int)Math.Round(2 * half);
-                    // The screen edge independently constrains a clipped rail. In
-                    // open water an inferred edge cannot renew its own timestamp.
-                    bool atWall = dl < dr ? right >= w - offset : left <= offset;
-                    double age = now - _lastPairedSec;
-                    if (!atWall && age >= 0.30) return true;
                     inferred = true;
-                    if (!predicted) _lastVisibleRailSec = now;
                 }
             }
-            else _newWidthCount = 0;
             if (fishL < 0)
             {
                 // Allow the flat solid-marker variant only with independent evidence
@@ -1195,16 +1108,12 @@ namespace FischMacro
             f.BoxCenterX = (right + left) * 0.5;
             f.BoxPixelCount = 2 * h;
             f.TrackingMode = inferred ? "AstraeusInferred" : "AstraeusRails";
-            f.InferredEdge = inferred;
-            f.Predicted = predicted;
-            // A weak marker rescued solely by the continuity bonus may guide an
-            // existing lock but must not train the motion estimator.
-            f.UncertainMotion = recentTarget && Math.Abs((fishL + fishR) * 0.5 - _lastKnownTargetX) <= nearBand &&
-                best - 18 <= 30;
             if (!inferred)
             {
-                if (!active) _widthCount = _widthIndex = 0;
-                RecordRailWidth(f.BoxLengthPx, now);
+                if (_estimatedBoxLength <= 1.0 || Math.Abs(f.BoxLengthPx - _estimatedBoxLength) > _estimatedBoxLength * 0.25)
+                    _estimatedBoxLength = f.BoxLengthPx;
+                else
+                    _estimatedBoxLength = _estimatedBoxLength * 0.85 + f.BoxLengthPx * 0.15;
             }
             _hasKnownBoxCenter = true;
             _lastKnownBoxCenterX = f.BoxCenterX;
@@ -1325,7 +1234,6 @@ namespace FischMacro
                 return;
 
             frame.BoxFound = true;
-            frame.InferredEdge = clipped;
             frame.BoxLeftX = clipped && leftClipped ? right - _estimatedBoxLength + 1 : left;
             frame.BoxRightX = clipped && rightClipped ? left + _estimatedBoxLength - 1 : right;
             frame.BoxCenterX = (frame.BoxLeftX + frame.BoxRightX) * 0.5;
@@ -1408,303 +1316,13 @@ namespace FischMacro
             }
         }
 
-        // Positions are rounded to pixels. Two ~100 ms spans give usable curvature
-        // even on repeated renders. Keep a rolling median per direction so a bad
-        // frame or an input that arrived late cannot dominate future catches.
-        private sealed class Thrust
-        {
-            private readonly double[] _samples = new double[21];
-            private readonly double[] _sorted = new double[21];
-            private int _next, _count;
-            public double Estimate { get; private set; }
-            public void Add(double value)
-            {
-                if (value < 450 || value > 2700) return;
-                _samples[_next] = value;
-                _next = (_next + 1) % _samples.Length;
-                _count = Math.Min(_count + 1, _samples.Length);
-                if (_count < 5) return;
-                Array.Copy(_samples, _sorted, _count);
-                Array.Sort(_sorted, 0, _count);
-                double median = _sorted[_count / 2];
-                if (_sorted[3 * _count / 4] - _sorted[_count / 4] > median * 0.42) return;
-                Estimate = Estimate == 0 ? median : 0.8 * Estimate + 0.2 * median;
-            }
-        }
-
-        private sealed class RodDynamics
-        {
-            public readonly Thrust Right = new Thrust();
-            public readonly Thrust Left = new Thrust();
-        }
-
-        private readonly Dictionary<string, RodDynamics> _dynamics =
-            new Dictionary<string, RodDynamics>(StringComparer.OrdinalIgnoreCase);
-        private RodDynamics _activeDynamics;
-        private double _lastThrustSample;
-        // In reference pixels/s² at track width 776. Zero means still calibrating.
-        public double LearnedRightAccel { get { return _activeDynamics == null ? 0 : _activeDynamics.Right.Estimate; } }
-        public double LearnedLeftAccel { get { return _activeDynamics == null ? 0 : _activeDynamics.Left.Estimate; } }
-
-        private void LearnThrust(TrackingFrameResult frame, double now)
-        {
-            if (_activeDynamics == null || _delayObservations < 12 || _motionCount < 6 ||
-                now - _lastThrustSample < 0.030) return;
-            _lastThrustSample = now;
-            var mid = SampleAt(now - 0.098);
-            var start = SampleAt(mid.Time - 0.098);
-            double dt1 = mid.Time - start.Time, dt2 = now - mid.Time;
-            if (dt1 < 0.096 || dt1 > 0.133 || dt2 < 0.096 || dt2 > 0.133) return;
-
-            // Match the middle of the observed turn to the command that caused
-            // it, ignoring mixed commands, wall rebounds and missing history.
-            double center = mid.Time - _responseDelay;
-            bool hold = SampleAt(center).Hold;
-            double margin = frame.BoxLengthPx * 0.5 + 10;
-            int index = _motionHead;
-            for (int i = 0; i < _motionCount; i++)
-            {
-                index = (index + _motion.Length - 1) % _motion.Length;
-                var sample = _motion[index];
-                if (sample.Time >= start.Time && (sample.Position <= margin ||
-                    sample.Position >= frame.FrameWidth - margin)) return;
-                if (sample.Time <= center + 0.065 && sample.Hold != hold) return;
-                if (sample.Time > center - 0.065) continue;
-                double v1 = (mid.Position - start.Position) / dt1;
-                double v2 = (frame.BoxCenterX - mid.Position) / dt2;
-                double thrust = 2 * (v2 - v1) / (dt1 + dt2) + 0.9 * (v1 + v2) * 0.5;
-                thrust *= 776.0 / frame.FrameWidth;
-                if (hold) _activeDynamics.Right.Add(thrust);
-                else _activeDynamics.Left.Add(-thrust);
-                return;
-            }
-        }
-
-        private struct MotionSample
-        {
-            public double Time, Position, Target;
-            public bool Hold;
-        }
-
-        // ~325 ms of motion and queued inputs, including at 240 scans/s.
-        private readonly MotionSample[] _motion = new MotionSample[80];
-        private readonly double[] _delayScores = new double[15];
-        private int _motionHead, _motionCount, _delayObservations;
-        private double _responseDelay = 0.044;
-        public double EstimatedDelayMs { get { return _responseDelay * 1000; } }
-
-        private void ResetDelay()
-        {
-            _motionCount = _delayObservations = 0;
-            _responseDelay = 0.044;
-            Array.Clear(_delayScores, 0, _delayScores.Length);
-        }
-
-        private MotionSample SampleAt(double time)
-        {
-            int index = _motionHead;
-            for (int i = 0; i < _motionCount; i++)
-            {
-                index = (index + _motion.Length - 1) % _motion.Length;
-                if (_motion[index].Time <= time + 0.000001) break;
-            }
-            return _motion[index];
-        }
-
-        private void ObserveResponse(double now, double position, bool small)
-        {
-            var middle = SampleAt(now - 0.050);
-            var start = SampleAt(middle.Time - 0.050);
-            double maxDelay = small ? 0.16 : 0.10;
-            if (SampleAt(middle.Time - maxDelay - 0.01).Time > middle.Time - maxDelay ||
-                start.Time >= middle.Time || now - start.Time > 0.20) return;
-            double recentSpeed = (position - middle.Position) / (now - middle.Time);
-            double earlierSpeed = (middle.Position - start.Position) / (middle.Time - start.Time);
-            double acceleration = 2 * (recentSpeed - earlierSpeed) / (now - start.Time);
-            if (Math.Abs(acceleration) < 280 || Math.Abs(acceleration) > 4000) return;
-
-            int best = 0;
-            bool changed = false;
-            bool first = SampleAt(middle.Time - 0.020).Hold;
-            int bins = small ? _delayScores.Length : 9; // 20-160 ms for narrow bars, 20-100 ms otherwise.
-            for (int i = 0; i < bins; i++)
-            {
-                bool hold = SampleAt(middle.Time - (0.020 + 0.010 * i)).Hold;
-                if (hold != first) changed = true;
-                double agreement = hold == (acceleration > 0) ? 1 : -1;
-                _delayScores[i] = _delayScores[i] * 0.976 + agreement;
-                if (_delayScores[i] > _delayScores[best]) best = i;
-            }
-            if (!changed) return;
-            _delayObservations++;
-            if (_delayObservations < 12 || _delayScores[best] < 3) return;
-            double estimate = 0.020 + best * 0.010;
-            _responseDelay += 0.10 * (estimate - _responseDelay);
-        }
-
-        // Project the box up to the time a new input can first affect it. Integrate
-        // the holds already in flight starting at the midpoint of the velocity sample.
-        private void ProjectBox(double now, double center, ref double velocity, out double projected)
-        {
-            projected = center + velocity * _responseDelay;
-            if (_motionCount < 2) return;
-            var prior = SampleAt(now - 0.041);
-            double span = now - prior.Time;
-            if (span < 0.018 || span > 0.090) return;
-            velocity = (center - prior.Position) / span;
-            projected = center;
-            IntegrateCommands(now, span * 0.5, _responseDelay, _estAccelRight, _estAccelLeft,
-                double.NegativeInfinity, double.PositiveInfinity, ref velocity, ref projected);
-        }
-
-        private void IntegrateCommands(double now, double halfSpan, double delay,
-            double rightAccel, double leftAccel, double leftLimit, double rightLimit,
-            ref double velocity, ref double position)
-        {
-            double time = -halfSpan;
-            const double step = 0.012;
-            while (time < delay)
-            {
-                double end = Math.Min(time + step, time < 0 ? 0 : delay);
-                double dt = end - time;
-                bool hold = SampleAt(now + (time + end) * 0.5 - delay).Hold;
-                double accel = (hold ? rightAccel : -leftAccel) - 0.9 * velocity;
-                if (time >= 0) position += (velocity + 0.5 * accel * dt) * dt;
-                velocity += accel * dt;
-                if (position < leftLimit)
-                {
-                    position = leftLimit;
-                    velocity = Math.Abs(velocity) * 0.25;
-                }
-                else if (position > rightLimit)
-                {
-                    position = rightLimit;
-                    velocity = -Math.Abs(velocity) * 0.25;
-                }
-                time = end;
-            }
-        }
-
-        private static bool IsSmallBar(TrackingFrameResult frame)
-        {
-            return frame.BoxLengthPx > 10 && frame.BoxLengthPx <= frame.FrameWidth * 0.25;
-        }
-
-        // Learn the local jitter range from earlier frames. Leave the latest
-        // 35 ms out so the first movement outside the range can steer immediately.
-        private bool IsStationaryTarget(double target, double now, double tolerance)
-        {
-            double low = double.MaxValue, high = double.MinValue;
-            int index = _motionHead;
-            for (int i = 0; i < _motionCount; i++)
-            {
-                index = (index + _motion.Length - 1) % _motion.Length;
-                var sample = _motion[index];
-                if (now - sample.Time > 0.24) break;
-                if (now - sample.Time < 0.035) continue;
-                low = Math.Min(low, sample.Target);
-                high = Math.Max(high, sample.Target);
-                if (high - low > tolerance) return false;
-            }
-            return target >= low - 0.5 && target <= high + 0.5;
-        }
-
-        // Compare a recent ~33 ms velocity with a longer preceding sample. This
-        // averages repeated renders without waiting for the entire bar to move.
-        private bool TryPursuit(TrackingFrameResult frame, double now, MacroConfig cfg,
-            bool holding, double dwellMs, PdControlOutput output)
-        {
-            if (_motionCount < 4 || now <= 0) return false;
-            var middle = SampleAt(now - 0.032);
-            var first = SampleAt(middle.Time - 0.032);
-            double recentDt = now - middle.Time;
-            double priorDt = middle.Time - first.Time;
-            if (priorDt < 0.030 || recentDt > 0.068 || priorDt > 0.068) return false;
-
-            var earlier = SampleAt(first.Time - 0.032);
-            double scale = frame.FrameWidth / 776.0;
-            double fishVelocity = (frame.TargetLineX - middle.Target) / recentDt;
-            double previousVelocity = (middle.Target - earlier.Target) / (middle.Time - earlier.Time);
-            double acceleration = 2 * (fishVelocity - previousVelocity) / (now - earlier.Time);
-
-            // Subtract expected drag. Limit a sudden change of direction to
-            // less than one bar width, even when the marker jumps.
-            double turn = acceleration + 4 * fishVelocity;
-            double excess = Math.Max(0, Math.Abs(turn) - 200 * scale);
-            double maxTurn = frame.BoxLengthPx * 0.8;
-            double turnLead = Math.Sign(turn) * Math.Min(maxTurn, 0.056 * excess);
-            double target = frame.TargetLineX;
-            if (!IsStationaryTarget(target, now, 6 * scale))
-                target += 0.14 * fishVelocity + turnLead;
-
-            // Use a conservative delay until the estimator has enough changes of
-            // direction. Include one scan for the next visible response.
-            double delay = _delayObservations < 12 ? 0.068 : Math.Min(0.160, _responseDelay + 0.010);
-            double speed = (frame.BoxCenterX - first.Position) / (now - first.Time);
-            double box = frame.BoxCenterX;
-            double rightAccel = 0.75 * 1250 * scale + 0.25 * _estAccelRight;
-            double leftAccel = 0.75 * 1150 * scale + 0.25 * _estAccelLeft;
-            if (LearnedRightAccel > 0) rightAccel = LearnedRightAccel * scale;
-            if (LearnedLeftAccel > 0) leftAccel = LearnedLeftAccel * scale;
-            // Sustained thrust overstates the displacement of short queued pulses
-            // on fast rods. Limit their common gain while retaining the learned
-            // right/left ratio. An asymmetric rod keeps its full stronger side.
-            double gain = Math.Min(LearnedRightAccel, LearnedLeftAccel) / 1250;
-            if (gain > 1)
-            {
-                rightAccel /= gain;
-                leftAccel /= gain;
-            }
-            double half = frame.BoxLengthPx * 0.5;
-            IntegrateCommands(now, (now - first.Time) * 0.5, delay, rightAccel, leftAccel,
-                half, frame.FrameWidth - half, ref speed, ref box);
-
-            // Reserve a braking margin for a delayed reversal.
-            double braking = Math.Min(1150 * scale, speed >= 0 ? leftAccel : rightAccel);
-            double stop = box + speed * Math.Abs(speed) / (2 * braking);
-            double signal = cfg.Kp * (target - stop) - cfg.Kd * 0.45 * speed;
-            bool next = signal > 0;
-            bool settling = dwellMs < Math.Min(50, cfg.MinSwitchIntervalMs) && Math.Abs(signal) < cfg.Kp * half * 0.52;
-            if (Math.Abs(signal) < cfg.DeadzonePx || settling) next = holding;
-
-            output.PTerm = cfg.Kp * (target - stop);
-            output.ModeLabel = "Pursuit";
-            output.ShouldHold = next;
-            if (next != holding)
-            {
-                _lastSwitchTimestampSec = now;
-                output.CurrentHoldDwellMs = 0;
-            }
-            _lastError = output.ErrorPx;
-            _hasLastError = true;
-            _filteredErrorRate = 0;
-            return true;
-        }
-
+        /// <summary>
+        /// Natural-Feel Center-Lock Predictive PD Controller:
+        ///  - Keeps the fish line safely centered inside the control bar
+        ///  - Uses smooth sustained hold/release when chasing, predictive braking before overshoot,
+        ///    and human-like rhythmic cadence (MinSwitchIntervalMs) when hovering at center — NO robotic 90Hz click spam!
+        /// </summary>
         public PdControlOutput ComputePdControl(TrackingFrameResult frame, RodProfile rod, MacroConfig cfg,
-            double deltaTimeSec, bool currentHolding, double nowSec = 0.0)
-        {
-            var result = ComputeControl(frame, rod, cfg, deltaTimeSec, currentHolding, nowSec);
-            bool measured = nowSec > 0 && frame != null && frame.Confidence == TrackingConfidence.Confirmed;
-            bool clearOfWall = measured && frame.BoxCenterX - frame.BoxLengthPx * 0.5 > 10 &&
-                frame.BoxCenterX + frame.BoxLengthPx * 0.5 < frame.FrameWidth - 10;
-            if (clearOfWall || (measured && IsSmallBar(frame)))
-            {
-                if (_motionCount >= 4 && clearOfWall) ObserveResponse(nowSec, frame.BoxCenterX, IsSmallBar(frame));
-                if (clearOfWall && IsSmallBar(frame)) LearnThrust(frame, nowSec);
-                _motion[_motionHead] = new MotionSample
-                {
-                    Time = nowSec, Position = frame.BoxCenterX,
-                    Target = frame.TargetLineX, Hold = result.ShouldHold
-                };
-                _motionHead = (_motionHead + 1) % _motion.Length;
-                _motionCount = Math.Min(_motionCount + 1, _motion.Length);
-            }
-            else _motionCount = 0;
-            return result;
-        }
-
-        private PdControlOutput ComputeControl(TrackingFrameResult frame, RodProfile rod, MacroConfig cfg,
             double deltaTimeSec, bool currentHolding, double nowSec = 0.0)
         {
             var outp = new PdControlOutput { ShouldHold = currentHolding, ModeLabel = "Idle" };
@@ -1714,13 +1332,14 @@ namespace FischMacro
                 outp.ShouldHold = false;
                 return outp;
             }
-            string rodKey = rod != null ? (rod.Name ?? "") : "";
-            // A repeated render may be the first frame of a different profile.
-            // Invalidate motion before the duplicate-frame fast path can return.
-            if (_learnedAccelWidth != frame.FrameWidth ||
-                !string.Equals(_learnedAccelRodName, rodKey, StringComparison.OrdinalIgnoreCase))
-                ResetControlMotion();
-
+            bool narrowBar = frame.BoxLengthPx > 10 && frame.BoxLengthPx <= frame.FrameWidth * 0.25
+                && frame.TrackingMode != "DualEdgeInferred" && frame.TrackingMode != "AstraeusInferred";
+            if (!narrowBar || _learnedAccelWidth != frame.FrameWidth ||
+                !string.Equals(_learnedAccelRodName, rod == null ? "" : rod.Name ?? "", StringComparison.OrdinalIgnoreCase))
+            {
+                _recovery.Clear();
+                if (_pendingModeLabel == "Recover" || _pendingModeLabel == "Recenter") _pendingDwellFlip = false;
+            }
             if (_lastControlObservationSec > 0 && nowSec > 0)
             {
                 double elapsedObs = nowSec - _lastControlObservationSec;
@@ -1792,29 +1411,15 @@ namespace FischMacro
             double boxLeftEdge = frame.BoxCenterX - halfBox;
             double boxRightEdge = frame.BoxCenterX + halfBox;
 
+            string rodKey = rod != null ? (rod.Name ?? "") : "";
             if (_estAccelRight <= 1.0 || _estAccelLeft <= 1.0 ||
                 _learnedAccelWidth != frame.FrameWidth ||
                 !string.Equals(_learnedAccelRodName, rodKey, StringComparison.OrdinalIgnoreCase))
             {
                 _estAccelRight = Math.Max(550.0, frame.FrameWidth * 1.22);
                 _estAccelLeft = Math.Max(550.0, frame.FrameWidth * 1.04);
-                ResetDelay();
                 _learnedAccelWidth = frame.FrameWidth;
                 _learnedAccelRodName = rodKey;
-                _activeDynamics = null;
-                _lastThrustSample = 0;
-            }
-            else if (frame.BoxLengthPx > frame.FrameWidth * 0.25 && _responseDelay > 0.10 &&
-                     frame.Confidence == TrackingConfidence.Confirmed)
-            {
-                // Don't carry extended narrow-bar lag into a wider catch on the same profile.
-                ResetDelay();
-            }
-
-            if (IsSmallBar(frame) && _activeDynamics == null && frame.Confidence == TrackingConfidence.Confirmed)
-            {
-                if (!_dynamics.TryGetValue(rodKey, out _activeDynamics))
-                    _dynamics[rodKey] = _activeDynamics = new RodDynamics();
             }
 
             if (deltaTimeSec > 0.002 && deltaTimeSec < 0.35)
@@ -1832,14 +1437,14 @@ namespace FischMacro
                     // Learn real per-rod / per-resolution bar acceleration online away from walls:
                     // Wait >=42ms after any hold flip (clears ~40ms Roblox input lag) and use a consistent 2-step
                     // sliding velocity baseline (~22-33ms) so 90Hz/60Hz frame-beat quantization NEVER corrupts braking!
-                    bool awayFromWalls = frame.Confidence == TrackingConfidence.Confirmed && boxLeftEdge > 12.0 && boxRightEdge < frame.FrameWidth - 12.0;
+                    bool awayFromWalls = boxLeftEdge > 12.0 && boxRightEdge < frame.FrameWidth - 12.0;
                     if (!awayFromWalls || currentHolding != _prevHoldForAccel || _sameHoldStartSec <= 0.0)
                     {
                         _prevHoldForAccel = currentHolding;
                         _sameHoldStartSec = nowSec;
                         _accelVelCount = 0;
                     }
-                    else if (nowSec - _sameHoldStartSec >= Math.Max(0.042, _responseDelay))
+                    else if (nowSec - _sameHoldStartSec >= 0.042)
                     {
                         if (_accelVelCount >= 1)
                         {
@@ -1888,9 +1493,7 @@ namespace FischMacro
             double clampedBoxVel = Math.Max(-1200.0, Math.Min(1200.0, _filteredBoxVel));
             double clampedTgtVel = Math.Max(-900.0, Math.Min(900.0, _filteredTargetVel));
 
-            if (IsSmallBar(frame) && frame.Confidence == TrackingConfidence.Confirmed &&
-                TryPursuit(frame, nowSec, cfg, currentHolding, sinceSwitchMs, outp))
-                return outp;
+            if (narrowBar) _recovery.Observe(deltaTimeSec, currentHolding, clampedBoxVel, clampedTgtVel);
 
             // Boundary override ONLY when fish is genuinely pinned in the extreme wall zone (~6-8.5% edge)
             // and the bar's actual edge isn't already resting against that wall — with wall-slam bounce cushioning
@@ -1936,31 +1539,13 @@ namespace FischMacro
             double brakeAccel = (clampedBoxVel >= 0.0 ? _estAccelLeft : _estAccelRight) * 0.85;
             double brakingDist = (clampedBoxVel * Math.Abs(clampedBoxVel)) / (2.0 * brakeAccel);
 
-            // Scale by the fraction of the track covered. Full correction below
-            // 25%, tapering to the wide-bar controller at 41%.
-            double narrow = Math.Max(0, Math.Min(1, (0.41 - boxLen / frame.FrameWidth) / 0.16));
-            double leadSec = Math.Max(0.044, _responseDelay) + (fishFleeing ? 0.022 : 0);
+            double leadSec = fishFleeing ? 0.066 : 0.044;
             double maxFishLead = Math.Min(78.0, halfBox * 0.60);
             double fishLead = Math.Max(-maxFishLead, Math.Min(maxFishLead, clampedTgtVel * leadSec));
-            double predictedBoxStop = frame.BoxCenterX + brakingDist + clampedBoxVel * Math.Max(0.044, _responseDelay);
+            double predictedBoxStop = frame.BoxCenterX + brakingDist + clampedBoxVel * 0.044;
             double predictedTarget = frame.TargetLineX + fishLead;
             double stoppingError = predictedTarget - predictedBoxStop;
 
-            // Below the nominal 44 ms response the original stopping model is
-            // sufficient. Blend in queued inputs over roughly one 90 Hz scan.
-            if (narrow > 0 && _responseDelay > 0.044 && _motionCount >= 2 &&
-                SampleAt(nowSec - 0.04).Time <= nowSec - 0.04 &&
-                frame.Confidence == TrackingConfidence.Confirmed)
-            {
-                double velocity = clampedBoxVel, projected;
-                ProjectBox(nowSec, frame.BoxCenterX, ref velocity, out projected);
-                double relativeSpeed = clampedTgtVel - velocity;
-                double projectedError = frame.TargetLineX + clampedTgtVel * _responseDelay - projected;
-                double correction = projectedError + 0.080 * relativeSpeed -
-                    0.75 * velocity * Math.Abs(velocity) / (2 * brakeAccel);
-                double weight = Math.Min(1, (_responseDelay - 0.044) / 0.012);
-                stoppingError += narrow * weight * (correction - stoppingError);
-            }
             double pTerm = kp * stoppingError;
             double dTerm = 0.0;
             if (_hasLastError && deltaTimeSec > 0.002 && deltaTimeSec < 0.35)
@@ -2032,6 +1617,12 @@ namespace FischMacro
                 modeLabel = "EdgeSave";
             }
 
+            // Wall handling above and the standard dwell limits below still apply.
+            if (narrowBar)
+                _recovery.Recover(nowSec, error, halfBox, frame.FrameWidth / 776.0,
+                    clampedBoxVel - clampedTgtVel, sinceSwitchMs, currentHolding,
+                    ref desiredHold, ref modeLabel);
+
             // Smart Commitment Dwell:
             //  - Edge danger -> 0ms (instant reaction to protect Perfect Catch!)
             //  - Braking reversal or sudden fish dart -> <= 10ms crisp response
@@ -2063,20 +1654,6 @@ namespace FischMacro
                 requiredDwellMs = currentHolding
                     ? Math.Max(42.0, baseMinSwitchMs + bias)
                     : Math.Max(42.0, baseMinSwitchMs - bias);
-            }
-
-            // Suppress rapid counter-pulses during smooth pursuit. Let an escaping
-            // target override the minimum immediately, even on a narrow rod.
-            if (_motionCount >= 4 && narrow > 0 && !edgeDanger && _responseDelay > 0.044)
-                requiredDwellMs = Math.Max(requiredDwellMs, narrow * Math.Min(52, baseMinSwitchMs));
-
-            // Wide bars can coast while well centered. Do not defer braking or an edge rescue.
-            if (boxLen >= frame.FrameWidth * 0.48 && !urgentOrBraking && !edgeDanger && !outsideCalmCenter)
-                requiredDwellMs = Math.Max(requiredDwellMs, Math.Min(80, baseMinSwitchMs * 1.25));
-            if (frame.Predicted && !edgeDanger)
-            {
-                outp.ModeLabel = "Occlusion";
-                return outp;
             }
 
             if (desiredHold != currentHolding && sinceSwitchMs < requiredDwellMs)
@@ -2606,7 +2183,7 @@ namespace FischMacro
             return bestX;
         }
 
-        private bool FindContrastTargetLine(byte[] buf, int w, int h, int stride, int bpp,
+        private static bool FindContrastTargetLine(byte[] buf, int w, int h, int stride, int bpp,
             double minContrast, int skipEdgeLeft, int skipEdgeRight,
             bool isDualEdgeBar, int[] box1ColHits, int[] box2ColHits,
             bool rodHasRed, bool rodHasGreen, bool rodHasBlue, double preferTargetX, out double bestX)
@@ -2614,20 +2191,20 @@ namespace FischMacro
             bestX = 0;
             if (w < 30 || h < 6) return false;
 
-            var colR = Scratch(ref _contrastColR, w);
-            var colG = Scratch(ref _contrastColG, w);
-            var colB = Scratch(ref _contrastColB, w);
-            var colCnt = Scratch(ref _contrastColCnt, w);
-            var topR = Scratch(ref _contrastTopR, w);
-            var topG = Scratch(ref _contrastTopG, w);
-            var topB = Scratch(ref _contrastTopB, w);
-            var topCnt = Scratch(ref _contrastTopCnt, w);
-            var botR = Scratch(ref _contrastBotR, w);
-            var botG = Scratch(ref _contrastBotG, w);
-            var botB = Scratch(ref _contrastBotB, w);
-            var botCnt = Scratch(ref _contrastBotCnt, w);
-            var colLumaSum = Scratch(ref _contrastColLumaSum, w);
-            var colLumaSq = Scratch(ref _contrastColLumaSq, w);
+            var colR = new double[w];
+            var colG = new double[w];
+            var colB = new double[w];
+            var colCnt = new int[w];
+            var topR = new double[w];
+            var topG = new double[w];
+            var topB = new double[w];
+            var topCnt = new int[w];
+            var botR = new double[w];
+            var botG = new double[w];
+            var botB = new double[w];
+            var botCnt = new int[w];
+            var colLumaSum = new double[w];
+            var colLumaSq = new double[w];
             int y0 = Math.Max(1, h / 8);
             int y1 = Math.Min(h - 1, Math.Max(y0 + 2, (h * 7) / 8));
             int yMid = (y0 + y1) / 2;
@@ -2762,7 +2339,7 @@ namespace FischMacro
             return false;
         }
 
-        private bool FindContrastHollowDualEdge(byte[] buf, int w, int h, int stride, int bpp,
+        private static bool FindContrastHollowDualEdge(byte[] buf, int w, int h, int stride, int bpp,
             int rodTrackRgb, int[] trackColHits, int minColHeight,
             bool rodHasRed, bool rodHasGreen, bool rodHasBlue,
             bool hasDistinctDualEdges, int boxColor1Rgb, int boxColor2Rgb, out int left, out int right)
@@ -2781,10 +2358,10 @@ namespace FischMacro
             int minHits = Math.Max(4, (int)(bandH * 0.55));
             int minEdgeDistSq = hasDistinctDualEdges ? (26 * 26) : (36 * 36);
 
-            var isEdgeCol = Scratch(ref _contrastIsEdgeCol, w);
-            var colR = Scratch(ref _contrastColR, w);
-            var colG = Scratch(ref _contrastColG, w);
-            var colB = Scratch(ref _contrastColB, w);
+            var isEdgeCol = new bool[w];
+            var colR = new double[w];
+            var colG = new double[w];
+            var colB = new double[w];
 
             for (int x = 0; x < w; x++)
             {
@@ -2968,7 +2545,7 @@ namespace FischMacro
             return true;
         }
 
-        private bool EvaluateOuterTrackSide(byte[] buf, int h, int stride, int bpp,
+        private static bool EvaluateOuterTrackSide(byte[] buf, int h, int stride, int bpp,
             int xStart, int xEnd, out double medLuma, out double medSat, out double medVStd, out double hSpread)
         {
             medLuma = 255.0; medSat = 255.0; medVStd = 255.0; hSpread = 255.0;
@@ -2980,12 +2557,12 @@ namespace FischMacro
             if (rows < 4) return false;
 
             int step = Math.Max(1, avail / 24);
-            var stds = Scratch(ref _contrastStds, 28);
-            var lumas = Scratch(ref _contrastLumas, 28);
-            var sats = Scratch(ref _contrastSats, 28);
-            var rVals = Scratch(ref _contrastRVals, 28);
-            var gVals = Scratch(ref _contrastGVals, 28);
-            var bVals = Scratch(ref _contrastBVals, 28);
+            var stds = new double[28];
+            var lumas = new double[28];
+            var sats = new double[28];
+            var rVals = new double[28];
+            var gVals = new double[28];
+            var bVals = new double[28];
             int count = 0;
 
             for (int x = xStart; x <= xEnd && count < 28; x += step)
@@ -3034,7 +2611,7 @@ namespace FischMacro
         ///  - Handles glowing Custom UI buff tracks (e.g. Fabulous 3-slash lilac aura)
         ///  - Rejects bright white snow, cyan ocean water, blue sea foam, and mixed dark-fish + snow scenery!
         /// </summary>
-        private bool HasUniformOuterTrack(byte[] buf, int w, int h, int stride, int bpp,
+        private static bool HasUniformOuterTrack(byte[] buf, int w, int h, int stride, int bpp,
             int boxLeft, int boxRight, bool allowColoredTrack)
         {
             if (w < 60 || h < 8) return false;
@@ -3065,7 +2642,7 @@ namespace FischMacro
             return true;
         }
 
-        private bool HasSmoothUiBoxInterior(byte[] buf, int w, int h, int stride, int bpp, int left, int right, double maxMedianVStd)
+        private static bool HasSmoothUiBoxInterior(byte[] buf, int w, int h, int stride, int bpp, int left, int right, double maxMedianVStd)
         {
             if (h < 10 || right - left < 16) return true;
             int y0 = Math.Max(2, h / 4);
@@ -3077,7 +2654,7 @@ namespace FischMacro
             if (x1 <= x0) return true;
             int step = Math.Max(1, (x1 - x0) / 36);
             int cap = ((x1 - x0) / step) + 2;
-            var stds = Scratch(ref _contrastStds, cap);
+            var stds = new double[cap];
             int count = 0;
             for (int x = x0; x <= x1; x += step)
             {
@@ -3112,7 +2689,7 @@ namespace FischMacro
             return maxSat;
         }
 
-        private bool FindAdaptiveContrastSliderBox(byte[] buf, int w, int h, int stride, int bpp,
+        private static bool FindAdaptiveContrastSliderBox(byte[] buf, int w, int h, int stride, int bpp,
             int rodTrackRgb, bool rodHasRed, bool rodHasGreen, bool rodHasBlue,
             int rodMaxBoxSat, bool requireTrackLikeBg, bool strictColdStart, out int left, out int right)
         {
@@ -3124,17 +2701,17 @@ namespace FischMacro
             int bandH = y1 - y0;
             int minValidPerCol = Math.Max(2, (bandH * 2) / 5);
 
-            var colR = Scratch(ref _contrastSliderR, w);
-            var colG = Scratch(ref _contrastSliderG, w);
-            var colB = Scratch(ref _contrastSliderB, w);
-            var vfxCol = Scratch(ref _contrastVfxCol, w);
-            var validLumas = Scratch(ref _contrastValues, w);
-            var validIdx = Scratch(ref _contrastValidIdx, w);
+            var colR = new byte[w];
+            var colG = new byte[w];
+            var colB = new byte[w];
+            var vfxCol = new bool[w];
+            var validLumas = new double[w];
+            var validIdx = new int[w];
             int validCount = 0;
 
-            var tmpR = Scratch(ref _contrastTmpR, bandH);
-            var tmpG = Scratch(ref _contrastTmpG, bandH);
-            var tmpB = Scratch(ref _contrastTmpB, bandH);
+            var tmpR = new byte[bandH];
+            var tmpG = new byte[bandH];
+            var tmpB = new byte[bandH];
 
             for (int x = 0; x < w; x++)
             {
@@ -3177,9 +2754,9 @@ namespace FischMacro
             Array.Sort(validLumas, validIdx, 0, validCount);
             int bgCount = Math.Max(10, (validCount * 35) / 100);
 
-            var bgRs = Scratch(ref _contrastSampleR, bgCount);
-            var bgGs = Scratch(ref _contrastSampleG, bgCount);
-            var bgBs = Scratch(ref _contrastSampleB, bgCount);
+            var bgRs = new byte[bgCount];
+            var bgGs = new byte[bgCount];
+            var bgBs = new byte[bgCount];
             for (int i = 0; i < bgCount; i++)
             {
                 int cx = validIdx[i];
@@ -3187,9 +2764,9 @@ namespace FischMacro
                 bgGs[i] = colG[cx];
                 bgBs[i] = colB[cx];
             }
-            Array.Sort(bgRs, 0, bgCount);
-            Array.Sort(bgGs, 0, bgCount);
-            Array.Sort(bgBs, 0, bgCount);
+            Array.Sort(bgRs);
+            Array.Sort(bgGs);
+            Array.Sort(bgBs);
             byte bgR = bgRs[bgCount / 2];
             byte bgG = bgGs[bgCount / 2];
             byte bgB = bgBs[bgCount / 2];
@@ -3217,8 +2794,8 @@ namespace FischMacro
                 if ((spreadSum / (bgCount * 3.0)) > 24.0) return false;
             }
 
-            var distBg = Scratch(ref _contrastDistBg, w);
-            var validDists = Scratch(ref _contrastValues, validCount);
+            var distBg = new double[w];
+            var validDists = new double[validCount];
             for (int i = 0; i < validCount; i++)
             {
                 int cx = validIdx[i];
@@ -3230,7 +2807,7 @@ namespace FischMacro
                 validDists[i] = d;
             }
 
-            Array.Sort(validDists, 0, validCount);
+            Array.Sort(validDists);
             double p92 = validDists[(validCount * 92) / 100];
             if (p92 < 26.0) return false;
 
@@ -3282,9 +2859,9 @@ namespace FischMacro
                 // Reject non-UI 3D ocean water / neon ability power bars masquerading as a dimmed control bar:
                 // measure the candidate bar's median RGB & interior horizontal flatness.
                 int boxValid = 0;
-                var bRs = Scratch(ref _contrastSampleR, bestSpan);
-                var bGs = Scratch(ref _contrastSampleG, bestSpan);
-                var bBs = Scratch(ref _contrastSampleB, bestSpan);
+                var bRs = new byte[bestSpan];
+                var bGs = new byte[bestSpan];
+                var bBs = new byte[bestSpan];
                 for (int x = bestL; x <= bestR; x++)
                 {
                     if (vfxCol[x] || distBg[x] <= thresh) continue;

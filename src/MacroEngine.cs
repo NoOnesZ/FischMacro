@@ -40,7 +40,7 @@ namespace FischMacro
         private double _anchorBoxX;
         private double _anchorTargetX;
         private int _staticFrames;
-        private double _progressAnchor = -1.0;
+        private double _lastProgress = -1.0;
 
         public void Reset()
         {
@@ -49,21 +49,18 @@ namespace FischMacro
             _anchorBoxX = 0.0;
             _anchorTargetX = 0.0;
             _staticFrames = 0;
-            _progressAnchor = -1.0;
+            _lastProgress = -1.0;
         }
 
         public void NotifyProgress(double progress)
         {
-            if (progress < 0.0 || progress > 1.0 || double.IsNaN(progress)) return;
-            // Compare against the last meaningful change. Summing absolute deltas
-            // would turn small back-and-forth noise into apparent progress.
-            if (_progressAnchor >= 0.0)
+            if (progress < 0.0) return;
+            if (_lastProgress >= 0.0 && Math.Abs(progress - _lastProgress) >= 0.04)
             {
-                if (Math.Abs(progress - _progressAnchor) < 0.04) return;
                 _anchored = false;
                 _staticFrames = 0;
             }
-            _progressAnchor = progress;
+            _lastProgress = progress;
         }
 
         public bool Update(TrackingFrameResult frame, bool commandingHold, double nowSec, double stallSeconds = 2.8)
@@ -434,7 +431,7 @@ namespace FischMacro
                                 Thread.Sleep(30);
                             }
                             _state = MacroState.Fishing;
-                            _tracker.BeginCatch(frame, nowSec);
+                            _tracker.ResetCatchState();
                             livenessGuard.Reset();
                             targetLostStartSec = 0.0;
                             barGoneStartSec = 0.0;
