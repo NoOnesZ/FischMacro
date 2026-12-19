@@ -156,6 +156,10 @@ public static class FischMacroTests
         Run("Dual-Edge tracker locks hollow 500px Astraeus bar (no chevron teleport)", TestDualEdgeHollowBarTracking);
         Run("Empty post-catch screen clears ghost TargetLine immediately (fixes recast hang)", TestNoGhostTargetOnEmptyPostCatchScreen);
         Run("Closed-loop Fisch inertia physics keeps tiny 140px non-OP rod locked smoothly", TestClosedLoopFischPhysicsSmallRod);
+        Run("Small bars reject marker jitter without losing the onset of a dart", TestSmallBarJitter);
+        Run("Narrow bar acceleration stays within 10% at fixed and variable delays", TestNarrowCalibrationAccuracy);
+        Run("Narrow bars learn asymmetric thrust per rod across catches at 120 ms", TestRodLearning);
+        Run("Small bars recover under delayed input and repeated renders", TestSmallBarDelay);
         Run("Fabulous Rod tracks accurately at 100%-25% dimmed bar with ZERO Target collision or Arrow teleport", TestFabulousRodDimmedTracking);
         Run("Default UI tracks heavily dimmed (55%-28%) bar cleanly without ArrowFallback teleport", TestDefaultUiDimmedBarTracking);
         Run("Rage/Peppermint RED & Piercing/Trident DARK BLUE slashes NEVER confuse bar or target tracking", TestSlashVfxImmunityRedBlueAndDiagonal);
@@ -179,6 +183,7 @@ public static class FischMacroTests
         Run("Astraeus dimmed hollow tracking, single-border slash occlusion & dark-water bar-clear detection", TestAstraeusDimmedHollowAndBarPresence);
         Run("Color-agnostic catch progress strip reads Onirifalx, Astraeus, Fabulous, Default & empty", TestColorAgnosticCatchProgress);
         Run("Default UI & Fabulous Rod reject cyan ocean water, held-fish shadow, bait text & purple Power bar", TestRejectCyanWaterFishAndPowerBar);
+        Run("Adaptive delay distinguishes short and long input queues and resets per session", TestAdaptiveResponse);
         Run("Causal FishingLivenessGuard exits static scenery, spares wall-pinned & hovering bars", TestCausalFishingLivenessGuard);
         Run("Outer-track verification rejects flat snow/fish while keeping translucent gray Default UI locked", TestPlainSnowAndOuterTrackRejection);
         Run("Slash-occluded outer edges & dimmed edge-clips preserve true box center", TestSlashOccludedOuterEdgeAndDimmedEdgeClip);
@@ -822,8 +827,139 @@ public static class FischMacroTests
         pulseDursMs.Sort();
         double medianPulse = pulseDursMs.Count > 0 ? pulseDursMs[pulseDursMs.Count / 2] : 0;
 
-        Assert(inBarPct >= 93.0, string.Format("Tiny 140px rod stayed on fish only {0:0.1}% (avgErr={1:0.1}px, medPulse={2:0}ms)", inBarPct, avgErr, medianPulse));
+        Assert(inBarPct >= 93.0, string.Format("Tiny 140px rod stayed on fish only {0:0.0}% (avgErr={1:0.0}px, medPulse={2:0}ms)", inBarPct, avgErr, medianPulse));
         Assert(medianPulse >= 55.0, string.Format("Click pulses still too rapid/twitchy! median={0:0}ms", medianPulse));
+    }
+
+    private static void TestSmallBarJitter()
+    {
+        var tracker = new FishingTracker();
+        var cfg = new MacroConfig { Kp = 1.9, Kd = 0.34, DeadzonePx = 1.4, MinSwitchIntervalMs = 48 };
+        var rod = RodCatalog.CreateDefaultUiProfile();
+        var frame = new TrackingFrameResult { TargetFound = true, BoxFound = true,
+            FrameWidth = 776, BoxLengthPx = 140 };
+        var rng = new Random(77);
+        var commands = new Queue<bool>(Enumerable.Repeat(false, 8));
+        double center = 388, velocity = 0, peak = 0;
+        int switches = 0;
+        bool hold = false;
+        for (int i = 0; i < 900; i++)
+        {
+            if (i % 3 != 1)
+            {
+                frame.TargetLineX = 388 + rng.Next(-3, 4);
+                frame.BoxCenterX = Math.Round(center);
+            }
+            var control = tracker.ComputePdControl(frame, rod, cfg, 1.0 / 90, hold, 1 + i / 90.0);
+            if (control.ShouldHold != hold) switches++;
+            hold = control.ShouldHold;
+            commands.Enqueue(hold);
+            velocity += ((commands.Dequeue() ? 1250 : -1150) - 0.9 * velocity) / 90;
+            center += velocity / 90;
+            peak = Math.Max(peak, Math.Abs(center - 388));
+        }
+        Assert(switches <= 135 && peak < 18, "Excessive jitter with a stationary fish");
+        frame.TargetLineX = 425;
+        var dart = tracker.ComputePdControl(frame, rod, cfg, 1.0 / 90, hold, 11);
+        Assert(dart.ShouldHold, "Ignored sudden movement after quiet period");
+        frame.BoxLengthPx = 232;
+        var wider = tracker.ComputePdControl(frame, rod, cfg, 1.0 / 90, true, 11.033);
+        Assert(wider.ModeLabel != "Pursuit", "Narrow controller activated on a wide bar");
+    }
+
+    private static void TestNarrowCalibrationAccuracy()
+    {
+        var cfg = new MacroConfig { Kp = 1.9, Kd = 0.34, MinSwitchIntervalMs = 48 };
+        var rod = RodCatalog.CreateDefaultUiProfile();
+        double worst = 0;
+        foreach (int fps in new[] { 30, 60, 90 })
+        foreach (int lag in new[] { 90, 120, 150, -1 })
+        foreach (var pair in new[] { new[] { 850, 790 }, new[] { 1250, 1150 }, new[] { 1800, 1650 },
+                                     new[] { 1750, 900 }, new[] { 850, 1610 } })
+        {
+            var session = new FishingTracker();
+            var rng = new Random(23794);
+            for (int i = 0; i < 24; i++)
+            {
+                bool caught, inside;
+                double peak;
+                SimulateClosedLoopCatch(GenerateTrajectory(rng, i % 4), 140, pair[0], pair[1], 0.9,
+                    lag < 0 ? 90 : lag, cfg, rod, out caught, out inside, out peak, fps, lag < 0, session);
+            }
+            double error = Math.Max(Math.Abs(session.LearnedRightAccel / pair[0] - 1),
+                                    Math.Abs(session.LearnedLeftAccel / pair[1] - 1));
+            Assert(error < 0.10, "Calibration drift at " + fps + " Hz, lag " + lag +
+                ", rod " + pair[0] + "/" + pair[1] + ", error " + error);
+            worst = Math.Max(worst, error);
+        }
+        Console.WriteLine("    Maximum directional acceleration error after 24 simulated catches: {0:P2}", worst);
+    }
+
+    private static void TestRodLearning()
+    {
+        var tracker = new FishingTracker();
+        var cfg = new MacroConfig();
+        var first = new RodProfile { Name = "Slow left" };
+        var second = new RodProfile { Name = "Slow right" };
+        var f = new TrackingFrameResult { BoxFound = true, TargetFound = true, FrameWidth = 776, BoxLengthPx = 140 };
+        double savedRight = 0, savedLeft = 0;
+        for (int pass = 0; pass < 2; pass++)
+        {
+            tracker.ResetCatchState();
+            var rod = pass == 0 ? first : second;
+            double right = pass == 0 ? 1780 : 850, left = pass == 0 ? 940 : 1610;
+            var queue = new Queue<bool>(Enumerable.Repeat(false, 11));
+            double x = 388, v = 0;
+            bool hold = false;
+            for (int i = 0; i < 1350; i++)
+            {
+                double t = i / 90.0;
+                if (i % 3 != 1)
+                {
+                    f.BoxCenterX = Math.Round(x);
+                    f.TargetLineX = Math.Round(388 + 152 * Math.Sin(t * 2.8));
+                }
+                hold = tracker.ComputePdControl(f, rod, cfg, 1.0 / 90, hold, t + 1).ShouldHold;
+                queue.Enqueue(hold);
+                v += ((queue.Dequeue() ? right : -left) - 0.9 * v) / 90;
+                x += v / 90;
+            }
+            double learnedR = tracker.LearnedRightAccel;
+            double learnedL = tracker.LearnedLeftAccel;
+            Assert(Math.Abs(learnedR / right - 1) < 0.14 && Math.Abs(learnedL / left - 1) < 0.14,
+                rod.Name + " expected " + right + "/" + left + ", learned " + learnedR + "/" + learnedL);
+            if (pass == 0) { savedRight = learnedR; savedLeft = learnedL; }
+        }
+        tracker.ResetCatchState();
+        tracker.ComputePdControl(f, first, cfg, 1.0 / 90, false, 40);
+        Assert(tracker.LearnedRightAccel == savedRight &&
+               tracker.LearnedLeftAccel == savedLeft, "Switching rods lost the first calibration");
+        // A profile change can arrive on a repeated render.
+        tracker.ComputePdControl(f, second, cfg, 1.0 / 90, false, 40.011);
+        Assert(tracker.LearnedRightAccel < 1050 && tracker.LearnedLeftAccel > 1250,
+            "Duplicate scan reused the previous rod's calibration");
+        tracker.ResetSession();
+        tracker.ComputePdControl(f, first, cfg, 1.0 / 90, false, 41);
+        Assert(tracker.LearnedRightAccel == 0 && tracker.LearnedLeftAccel == 0,
+            "ResetSession retained the previous session's calibration");
+    }
+
+    private static void TestSmallBarDelay()
+    {
+        var cfg = new MacroConfig { Kp = 1.9, Kd = 0.34, DeadzonePx = 1.4, MinSwitchIntervalMs = 48,
+            BoundaryMarginFactor = 0.55, DerivativeSmoothing = 0.58, PdClamp = 55 };
+        var rod = RodCatalog.CreateDefaultUiProfile();
+        var rng = new Random(101);
+        int completed = 0;
+        for (int i = 0; i < 100; i++)
+        {
+            bool caught, contained;
+            double peak;
+            SimulateClosedLoopCatch(GenerateTrajectory(rng, i % 4), 140, 1250, 1150, 0.9, 90,
+                cfg, rod, out caught, out contained, out peak, 60);
+            if (caught) completed++;
+        }
+        Assert(completed >= 80, "Delayed small bar regressed to " + completed + "/100");
     }
 
     private static void TestFabulousRodDimmedTracking()
@@ -991,7 +1127,7 @@ public static class FischMacroTests
         }
 
         double avgSettleErr = settleCount > 0 ? settleErrSum / settleCount : 999.0;
-        Assert(maxRightOvershoot <= 12.0, string.Format("Right-side slam overshoot too high: +{0:0.1}px", maxRightOvershoot));
+        Assert(maxRightOvershoot <= 12.0, string.Format("Right-side slam overshoot too high: +{0:0.0}px", maxRightOvershoot));
         Assert(avgSettleErr <= 5.0, string.Format("Steady-state settle oscillation too unstable: {0:0.1}px", avgSettleErr));
     }
 
@@ -1296,29 +1432,7 @@ public static class FischMacroTests
         int catch232 = 0, perf232 = 0, catch388 = 0, perf388 = 0;
         for (int i = 0; i < 100; i++)
         {
-            int tier = i % 4;
-            var traj = new double[90 * 14];
-            double x = 388.0, v = 0.0, goal = 388.0, nextT = 0.30;
-            double maxSpd = tier == 0 ? 190.0 : (tier == 1 ? 280.0 : (tier == 2 ? 390.0 : 520.0));
-            double fAcc = tier == 0 ? 900.0 : (tier == 1 ? 1400.0 : (tier == 2 ? 2000.0 : 2800.0));
-            for (int s = 0; s < traj.Length; s++)
-            {
-                double t = s / 90.0;
-                if (t >= nextT)
-                {
-                    double span = tier == 0 ? 150.0 : (tier == 1 ? 220.0 : (tier == 2 ? 300.0 : 370.0));
-                    goal = Math.Max(30.0, Math.Min(746.0, x + (rng.NextDouble() < 0.5 ? -1.0 : 1.0) * (50.0 + rng.NextDouble() * span)));
-                    nextT = t + (tier == 0 ? 0.9 + rng.NextDouble() * 0.9
-                               : tier == 1 ? 0.65 + rng.NextDouble() * 0.7
-                               : tier == 2 ? 0.45 + rng.NextDouble() * 0.55
-                               : 0.35 + rng.NextDouble() * 0.45);
-                }
-                double desV = Math.Max(-maxSpd, Math.Min(maxSpd, (goal - x) * 4.5));
-                v += Math.Max(-fAcc / 90.0, Math.Min(fAcc / 90.0, desV - v));
-                x = Math.Max(20.0, Math.Min(756.0, x + v / 90.0));
-                traj[s] = x;
-            }
-
+            var traj = GenerateTrajectory(rng, i % 4);
             bool c2, p2, c3, p3;
             double m2, m3;
             SimulateClosedLoopCatch(traj, 232.0, 1250.0, 1150.0, 0.9, 38.0, cfg, rod, out c2, out p2, out m2);
@@ -1389,10 +1503,38 @@ public static class FischMacroTests
         }
     }
 
-    private static void SimulateClosedLoopCatch(double[] traj, double boxLen, double aH, double aR, double damp, double lagMs,
-        MacroConfig cfg, RodProfile rod, out bool caught, out bool perfect, out double maxErr)
+    internal static double[] GenerateTrajectory(Random rng, int tier)
     {
-        var tracker = new FishingTracker();
+        var traj = new double[90 * 14];
+        double x = 388.0, v = 0.0, goal = 388.0, nextT = 0.30;
+        double maxSpd = tier == 0 ? 190.0 : (tier == 1 ? 280.0 : (tier == 2 ? 390.0 : 520.0));
+        double fAcc = tier == 0 ? 900.0 : (tier == 1 ? 1400.0 : (tier == 2 ? 2000.0 : 2800.0));
+        for (int s = 0; s < traj.Length; s++)
+        {
+            double t = s / 90.0;
+            if (t >= nextT)
+            {
+                double span = tier == 0 ? 150.0 : (tier == 1 ? 220.0 : (tier == 2 ? 300.0 : 370.0));
+                goal = Math.Max(30.0, Math.Min(746.0, x + (rng.NextDouble() < 0.5 ? -1.0 : 1.0) * (50.0 + rng.NextDouble() * span)));
+                nextT = t + (tier == 0 ? 0.9 + rng.NextDouble() * 0.9
+                           : tier == 1 ? 0.65 + rng.NextDouble() * 0.7
+                           : tier == 2 ? 0.45 + rng.NextDouble() * 0.55
+                           : 0.35 + rng.NextDouble() * 0.45);
+            }
+            double desV = Math.Max(-maxSpd, Math.Min(maxSpd, (goal - x) * 4.5));
+            v += Math.Max(-fAcc / 90.0, Math.Min(fAcc / 90.0, desV - v));
+            x = Math.Max(20.0, Math.Min(756.0, x + v / 90.0));
+            traj[s] = x;
+        }
+        return traj;
+    }
+
+    internal static void SimulateClosedLoopCatch(double[] traj, double boxLen, double aH, double aR, double damp, double lagMs,
+        MacroConfig cfg, RodProfile rod, out bool caught, out bool perfect, out double maxErr, int renderHz = 0, bool variableDelay = false,
+        FishingTracker session = null)
+    {
+        var tracker = session ?? new FishingTracker();
+        if (session != null) tracker.ResetCatchState();
         const double trackW = 776.0, dt = 1.0 / 90.0;
         double boxX = Math.Max(boxLen * 0.5, Math.Min(trackW - boxLen * 0.5, traj[0]));
         double boxV = 0.0;
@@ -1406,21 +1548,32 @@ public static class FischMacroTests
         bool failed = false;
         maxErr = 0.0;
 
+        int lastRender = -1;
+        bool appliedHold = false;
+        // Change delay every half second. A growing queue holds the last input,
+        // a shrinking one drains queued inputs in order without replaying stale ones.
+        int[] lagPattern = variableDelay ? new[] { 8, 14, 11, 14, 8, 11 } : null;
+        var frame = new TrackingFrameResult { FrameWidth = (int)trackW, FrameHeight = 36,
+            TargetFound = true, BoxFound = true, BoxLengthPx = boxLen };
         for (int s = 0; s < traj.Length; s++)
         {
             double t = 1.0 + s * dt;
             double tx = traj[s];
-            var frame = new TrackingFrameResult
+            // A 90 Hz controller may read the same rendered position several times.
+            int render = renderHz == 0 ? s : s * renderHz / 90;
+            if (render != lastRender)
             {
-                FrameWidth = (int)trackW, FrameHeight = 36,
-                TargetFound = true, TargetLineX = tx,
-                BoxFound = true, BoxCenterX = boxX, BoxLengthPx = boxLen,
-                BoxLeftX = boxX - boxLen * 0.5, BoxRightX = boxX + boxLen * 0.5
-            };
+                lastRender = render;
+                frame.TargetLineX = renderHz == 0 ? tx : Math.Round(tx);
+                frame.BoxCenterX = renderHz == 0 ? boxX : Math.Round(boxX);
+                frame.BoxLeftX = frame.BoxCenterX - boxLen * 0.5;
+                frame.BoxRightX = frame.BoxCenterX + boxLen * 0.5;
+            }
             holding = tracker.ComputePdControl(frame, rod, cfg, dt, holding, t).ShouldHold;
             q.Enqueue(holding);
-            bool app = q.Dequeue();
-            boxV += ((app ? aH : -aR) - damp * boxV) * dt;
+            if (variableDelay) lagFrames = lagPattern[(s / 45) % lagPattern.Length];
+            while (q.Count > lagFrames) appliedHold = q.Dequeue();
+            boxV += ((appliedHold ? aH : -aR) - damp * boxV) * dt;
             boxX += boxV * dt;
             double minC = boxLen * 0.5, maxC = trackW - boxLen * 0.5;
             if (boxX < minC) { boxX = minC; boxV = Math.Abs(boxV) * 0.25; }
@@ -1663,6 +1816,13 @@ public static class FischMacroTests
             var live = tracker.AnalyzeFishFrame(bmp, rod, false, 1.0, false);
             Assert(FishingTracker.IsUsable(live, new MacroConfig()) && Math.Abs(live.BoxCenterX - 316.5) < 3 &&
                 Math.Abs(live.BoxLengthPx - 500) < 4 && Math.Abs(live.TargetLineX - 341.5) < 3, "Lost rail or locked star");
+            Assert(live.Confidence == TrackingConfidence.Confirmed, "Full rails should be trusted");
+            stripe(735, 1, 128, 101, 180);
+            var flare = tracker.AnalyzeFishFrame(bmp, rod, false, 1.01, true);
+            stripe(735, 1, 37, 30, 46);
+            var restored = tracker.AnalyzeFishFrame(bmp, rod, false, 1.015, true);
+            Assert(Math.Abs(flare.BoxCenterX - live.BoxCenterX) < 3 &&
+                Math.Abs(restored.BoxLengthPx - live.BoxLengthPx) < 4, "A violet flare poisoned the rail width");
             // Occluding one rail must not shorten the control bar to the star.
             stripe(67, 2, 37, 30, 46);
             // A slightly brighter cosmic sparkle elsewhere on the track must not steal the fish lock during active fishing.
@@ -1672,10 +1832,25 @@ public static class FischMacroTests
             Assert(FishingTracker.IsUsable(clipped, new MacroConfig()) && Math.Abs(clipped.BoxCenterX - 316.5) < 3 &&
                 Math.Abs(clipped.TargetLineX - 341.5) < 3 &&
                 clipped.TrackingMode == "AstraeusInferred", "Hidden rail or distant cosmic sparkle broke lock");
+            Assert(clipped.Confidence == TrackingConfidence.Partial, "Hidden rail should lower confidence");
+            for (int i = 1; i <= 45; i++)
+            {
+                var stale = tracker.AnalyzeFishFrame(bmp, rod, false, 1.02 + i / 90.0, true);
+                if (i >= 30) Assert(!FishingTracker.IsUsable(stale, new MacroConfig()), "Inferred rail refreshed its own deadline");
+            }
+            stripe(67, 1, 200, 189, 181);
+            var recovered = tracker.AnalyzeFishFrame(bmp, rod, false, 1.54, true);
+            Assert(Math.Abs(recovered.BoxCenterX - live.BoxCenterX) < 3, "Lost width on reacquisition");
+            stripe(67, 2, 37, 30, 46);
+            stripe(566, 3, 37, 30, 46);
+            var flash = tracker.AnalyzeFishFrame(bmp, rod, false, 1.56, true);
+            Assert(flash.Confidence == TrackingConfidence.Predicted, "Short flash should bridge using the visible fish");
+            var obscured = tracker.AnalyzeFishFrame(bmp, rod, false, 1.58, true);
+            Assert(obscured.Confidence == TrackingConfidence.Missing, "Prediction survived its 35 ms limit");
             g.Clear(Color.FromArgb(70, 98, 147));
             stripe(260, 180, 160, 89, 255);
             stripe(459, 5, 140, 122, 130);
-            var idle = tracker.AnalyzeFishFrame(bmp, rod, false, 1.04, true);
+            var idle = tracker.AnalyzeFishFrame(bmp, rod, false, 1.60, true);
             Assert(!FishingTracker.IsBarPresent(idle), "Post-catch scene still active");
         }
     }
@@ -1854,6 +2029,48 @@ public static class FischMacroTests
         }
     }
 
+    private static void TestAdaptiveResponse()
+    {
+        var cfg = new MacroConfig();
+        var rod = RodCatalog.CreateDefaultUiProfile();
+        var tracker = new FishingTracker();
+        foreach (int lagFrames in new[] { 3, 8, 11, 14 })
+        {
+            var queue = new Queue<bool>(Enumerable.Repeat(false, lagFrames));
+            bool holding = false;
+            double x = 388, v = 0;
+            for (int i = 0; i < 900; i++)
+            {
+                double now = i / 90.0;
+                var frame = new TrackingFrameResult
+                {
+                    FrameWidth = 776, BoxFound = true, TargetFound = true, BoxLengthPx = 140,
+                    BoxCenterX = Math.Round(x), TargetLineX = Math.Round(388 + 100 * Math.Sin(now * 3))
+                };
+                holding = tracker.ComputePdControl(frame, rod, cfg, 1.0 / 90, holding, now + 1).ShouldHold;
+                queue.Enqueue(holding);
+                v += ((queue.Dequeue() ? 1250 : -1150) - v * 0.9) / 90;
+                x += v / 90;
+            }
+            double learned = tracker.EstimatedDelayMs;
+            Assert(Math.Abs(learned - lagFrames * 1000.0 / 90) < 22, "Unexpected response delay " + learned);
+            tracker.ResetCatchState();
+            Assert(tracker.EstimatedDelayMs == learned, "Catch reset lost delay calibration");
+            if (lagFrames == 14)
+            {
+                var wide = new TrackingFrameResult
+                {
+                    FrameWidth = 776, BoxFound = true, TargetFound = true, BoxLengthPx = 232,
+                    BoxCenterX = 388, TargetLineX = 388
+                };
+                tracker.ComputePdControl(wide, rod, cfg, 1.0 / 90, false, 30);
+                Assert(tracker.EstimatedDelayMs <= 100, "Wide bar inherited extended narrow delay");
+            }
+            tracker.ResetSession();
+            Assert(Math.Abs(tracker.EstimatedDelayMs - 44) < 0.01, "Session retained stale delay");
+        }
+    }
+
     private static void TestCausalFishingLivenessGuard()
     {
         var guard = new FishingLivenessGuard();
@@ -1911,6 +2128,21 @@ public static class FischMacroTests
             };
             Assert(!guard.Update(liveHover, osc > 0, t, 2.8), "Oscillating live hover falsely tripped liveness guard!");
         }
+
+        // Progress is sampled at 5 Hz. A slow rise must accumulate, while noise must not.
+        guard.Reset();
+        for (int i = 0; i < 360; i++)
+        {
+            if (i % 18 == 0) guard.NotifyProgress(0.20 + (i / 18) * 0.01);
+            Assert(!guard.Update(staticFrame, (i / 9) % 2 == 0, 1 + i / 90.0), "Slow progress triggered a recast");
+        }
+        guard.Reset();
+        for (int i = 0; i <= 270; i++)
+        {
+            if (i % 18 == 0) guard.NotifyProgress(0.20 + ((i / 18) % 2) * 0.015);
+            tripped = guard.Update(staticFrame, true, 1 + i / 90.0);
+        }
+        Assert(tripped, "Progress jitter masked a stalled bar");
 
         // 4. Rising progress resets guard cleanly
         guard.Reset();

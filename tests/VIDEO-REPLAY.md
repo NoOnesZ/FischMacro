@@ -32,3 +32,20 @@ Append both arguments to the command above to replay the second pair of recordin
 ~~~
 
 The tracker must acquire each of the five fights from a cold start and report a usable pair of rails about 500 pixels wide (±12 px) on at least 99% of stable frames. Outside the transitions, bait text and water must never keep the bar active. The Color Lab run learns from nine moving frames at 6.0 seconds in the manual clip and replays the macro clip. These checks measure visibility and width. They do not score individual fish coordinates or catch outcomes for Astraeus.
+
+## Narrow rod calibration and delayed input
+
+Run the comparison from the project root after saving the v1.1.1 executable and building v1.1.2. The harness copies the same settings for both executables. Supply `-Config` to use a different JSON file. The default render rates are 30, 60 and 90 Hz.
+
+~~~powershell
+$previous = '.\build\before-1.1.2\FischMacro.exe'
+& .\tests\compare-tracking.ps1 -Baseline $previous -Seeds 101,4321,2718,39117,777,819,9041,8553,317,29287 | Export-Csv build/tracking-v111-v112.csv
+& .\tests\compare-tracking.ps1 -Baseline $previous -VariableDelay -Seeds 16438,91337,53734,5667,88675,32107,44057,88712,22357,61103 | Export-Csv build/variable-v111-v112.csv
+& .\tests\compare-tracking.ps1 -Baseline $previous -RodSweep -Seeds 831,7384,55792,7718,438,10148,3971,24847,55638,6910 | Export-Csv build/rods-v111-v112.csv
+~~~
+
+The first two runs create a fresh tracker for every catch. The fixed run includes wide bars for comparison. The variable run uses widths of 100, 120, 140 and 180 pixels. The queue changes every half second through 8, 14, 11, 14, 8 and 11 ticks at 90 Hz. All delay labels are nominal. These delays model input to visible response, independently of network ping.
+
+The rod sweep uses a 140 px bar and five synthetic pairs of right and left accelerations. Each row covers a separate session of 100 catches, 25 per difficulty, including the first catch. Catch resets preserve calibration and clear transient motion. The same simulated paths are used across compared conditions. These runs measure a controller with rounded, sometimes repeated positions. They do not model all detection failures or guarantee live catch rates.
+
+In the app, the selected rod profile name identifies the calibration. Motion is normalized to a 776 px track. Switching profiles restores the corresponding estimates within the session. Restarting the macro clears them. Rods using the same Default UI profile share a calibration.
