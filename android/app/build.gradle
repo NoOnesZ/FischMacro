@@ -1,0 +1,48 @@
+plugins {
+    id 'com.android.application' version '8.9.2'
+}
+
+android {
+    namespace 'id.romulti.fisch'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'id.romulti.fisch'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError true
+        checkReleaseBuilds false
+        disable 'GradleDependency', 'OldTargetApi', 'IconLauncherShape', 'UnusedResources'
+    }
+}
+
+def syncRodCatalog = tasks.register('syncRodCatalog', Copy) {
+    def sharedCatalog = rootProject.file('../data/rod_catalog.json')
+    inputs.file(sharedCatalog)
+    from(sharedCatalog)
+    into(file('src/main/assets'))
+    rename { 'rod_catalog.json' }
+    doFirst {
+        if (!sharedCatalog.exists()) {
+            throw new GradleException("Missing shared rod catalog at ${sharedCatalog.absolutePath}. Run Desktop build.ps1 or ensure data/rod_catalog.json exists.")
+        }
+    }
+}
+
+tasks.named('preBuild').configure {
+    dependsOn(syncRodCatalog)
+}
+
+dependencies {
+    // Pure Android SDK Views + pure Java 17 core: zero external dependencies for tiny ~1 MB APK
+}

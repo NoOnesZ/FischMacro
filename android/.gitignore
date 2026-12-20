@@ -1,0 +1,6 @@
+.gradle/
+build/
+app/build/
+app/src/main/assets/rod_catalog.json
+local.properties
+*.iml

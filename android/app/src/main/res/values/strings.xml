@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">FischMacro Mobile</string>
+    <string name="accessibility_service_label">FischMacro Mobile (Auto-Reel Touch)</string>
+    <string name="accessibility_service_desc">Performs screen-hold casting, continuous PD reeling, rod re-equip recovery, and optional disconnect modal dismissal strictly while Roblox is active in landscape.</string>
+    <string name="notif_channel_name">FischMacro Running</string>
+    <string name="notif_channel_desc">Screen capture and floating overlay status while FischMacro Mobile is active.</string>
+</resources>
