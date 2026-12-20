@@ -96,7 +96,7 @@ namespace FischMacro
             a.SuggestedBoxTolerance = profile.BoxColorTolerance;
             a.SuggestedTargetTolerance = profile.TargetLineTolerance;
             a.RecommendContrastFallback = profile.UseContrastFallback;
-            if (a.Success) a.ClosestCatalogMatch = new RodMatchResult { Rod = profile.Clone(), Score = 1 };
+            if (a.Success) a.ClosestCatalogMatch = new RodMatchResult { Rod = profile.Clone(), DetectedRodName = profile.Name, Score = 1 };
             a.DiagnosticNote = a.Summary = a.Success ? profile.Name + " bar and fish line detected" : "Gradient found. Capture again with the fish line visible.";
             return true;
         }
@@ -593,11 +593,17 @@ namespace FischMacro
                 }
             }
 
-            // Near either screen boundary a full neighbor window may not fit.
+            // Near either screen boundary a full neighbor window may not fit (still exclude hollow/box edges!).
             if (bestLineRaw < 18 && h <= 64)
             {
                 for (int i = 3; i < bandW - 3; i++)
                 {
+                    if (res.IsHollowDualEdge && hollowLeftBorder != null && hollowRightBorder != null &&
+                        ((i >= hollowLeftBorder.Item1 - 4 && i <= hollowLeftBorder.Item2 + 4) ||
+                         (i >= hollowRightBorder.Item1 - 4 && i <= hollowRightBorder.Item2 + 4)))
+                        continue;
+                    if (bestBoxRun != null && !res.IsHollowDualEdge && (Math.Abs(i - bestBoxRun.Item1) <= 3 || Math.Abs(i - bestBoxRun.Item2) <= 3))
+                        continue;
                     int offset = Math.Min(nbrOff, Math.Min(i, bandW - 1 - i));
                     double contrast = Math.Min(
                         RgbDist(colR[i], colG[i], colB[i], colR[i-offset], colG[i-offset], colB[i-offset]),
@@ -774,8 +780,8 @@ namespace FischMacro
                     foreach (int offset in new[] { -6, 6 })
                     {
                         var copy = candidate.Clone();
-                        copy.TargetLineTolerance += offset;
-                        copy.BoxColorTolerance += offset;
+                        copy.TargetLineTolerance = Math.Max(4, copy.TargetLineTolerance + offset);
+                        copy.BoxColorTolerance = Math.Max(4, copy.BoxColorTolerance + offset);
                         variants.Add(copy);
                     }
                     if (a.ClosestCatalogMatch != null && a.ClosestCatalogMatch.Score >= 0.65)
@@ -785,7 +791,7 @@ namespace FischMacro
                 {
                     rod.ArrowColor = 0;
                     rod.AdaptiveDimming = true;
-                    rod.HasCustomUi = true;
+                    rod.HasCustomUi = !string.Equals(rod.Name, RodProfile.DefaultUiName, StringComparison.OrdinalIgnoreCase);
                     string key = string.Join("/", rod.TrackColor, rod.TargetLineColor, rod.BoxColor1, rod.BoxColor2,
                         rod.BoxColor3, rod.TargetLineTolerance, rod.BoxColorTolerance, rod.UseContrastFallback);
                     if (tried.Contains(key)) continue;
@@ -810,7 +816,8 @@ namespace FischMacro
                         agree++;
                     }
                     int count = frames.Count / 2;
-                    bool verified = agree >= 3 && agree >= count * 0.8 && movement >= 3;
+                    int minAgree = Math.Min(3, count);
+                    bool verified = count >= 2 && agree >= minAgree && agree >= count * 0.8 && movement >= 3;
                     double score = (verified ? 10000 : 0) + agree * 100 + (test.PassedDimmed ? 20 : 0)
                         - error - (rod.TargetLineTolerance + rod.BoxColorTolerance) * 0.01;
                     if (score <= bestScore) continue;
@@ -851,12 +858,32 @@ namespace FischMacro
                 var tracker = new FishingTracker();
                 var cold = tracker.AnalyzeFishFrame(strip, draftRod, false, 1, false, cfg.GlobalToleranceBoost, cfg.GlobalEnhancedTracking);
                 res.NormalFrame = tracker.AnalyzeFishFrame(strip, draftRod, false, 1.02, true, cfg.GlobalToleranceBoost, cfg.GlobalEnhancedTracking);
-                res.PassedNormal = Agrees(cold, analysis, cfg) && Agrees(res.NormalFrame, analysis, cfg);
-                using (var dimmed = CreateDimmedBarSimulation(strip, draftRod.TrackColor,
-                    analysis != null && analysis.HasTargetLine ? analysis.TargetLineX : -999, 0.45, analysis))
+                if (analysis != null && analysis.Success)
+                {
+                    res.PassedNormal = Agrees(cold, analysis, cfg) && Agrees(res.NormalFrame, analysis, cfg);
+                }
+                else
+                {
+                    // Allow manual eyedropper recovery even when automatic BarImageAnalyzer.Analyze failed
+                    double tol = Math.Max(6, source.Width * 0.015);
+                    res.PassedNormal = FishingTracker.IsUsable(cold, cfg) && FishingTracker.IsUsable(res.NormalFrame, cfg) &&
+                        Math.Abs(cold.TargetLineX - res.NormalFrame.TargetLineX) <= tol &&
+                        Math.Abs(cold.BoxCenterX - res.NormalFrame.BoxCenterX) <= tol;
+                }
+                int preserveLineX = (res.NormalFrame != null && res.NormalFrame.TargetFound)
+                    ? (int)Math.Round(res.NormalFrame.TargetLineX)
+                    : (analysis != null && analysis.HasTargetLine ? analysis.TargetLineX : -999);
+                using (var dimmed = CreateDimmedBarSimulation(strip, draftRod.TrackColor, preserveLineX, 0.45, analysis))
                 {
                     res.DimmedFrame = tracker.AnalyzeFishFrame(dimmed, draftRod, false, 1.04, true, cfg.GlobalToleranceBoost, cfg.GlobalEnhancedTracking);
-                    res.PassedDimmed = Agrees(res.DimmedFrame, analysis, cfg);
+                    if (analysis != null && analysis.Success)
+                        res.PassedDimmed = Agrees(res.DimmedFrame, analysis, cfg);
+                    else if (res.PassedNormal && FishingTracker.IsUsable(res.DimmedFrame, cfg))
+                    {
+                        double tol = Math.Max(8, source.Width * 0.02);
+                        res.PassedDimmed = Math.Abs(res.DimmedFrame.TargetLineX - res.NormalFrame.TargetLineX) <= tol &&
+                            Math.Abs(res.DimmedFrame.BoxCenterX - res.NormalFrame.BoxCenterX) <= tol;
+                    }
                 }
             }
 
@@ -959,7 +986,7 @@ namespace FischMacro
         }
 
         public static Bitmap RenderAnnotatedPreview(Bitmap source, BarAnalysisResult analysis,
-            LabTrackerTestResult liveTest, bool showDimmedSimulation)
+            LabTrackerTestResult liveTest, bool showDimmedSimulation, int overrideTrackColor = -1)
         {
             if (source == null) return null;
             var copy = new Bitmap(source.Width, source.Height, PixelFormat.Format24bppRgb);
@@ -970,7 +997,8 @@ namespace FischMacro
                     int preserveX = (liveTest != null && liveTest.NormalFrame != null && liveTest.NormalFrame.TargetFound)
                         ? (int)Math.Round(liveTest.NormalFrame.TargetLineX)
                         : (analysis.HasTargetLine ? analysis.TargetLineX : -999);
-                    using (var dimFull = CreateDimmedBarSimulation(source, analysis.TrackColor, preserveX, 0.45, analysis))
+                    int trackRgb = overrideTrackColor >= 0 ? overrideTrackColor : analysis.TrackColor;
+                    using (var dimFull = CreateDimmedBarSimulation(source, trackRgb, preserveX, 0.45, analysis))
                         g.DrawImage(dimFull, 0, 0, source.Width, source.Height);
                 }
                 else

@@ -24,6 +24,7 @@ namespace FischMacro
         private const double EdgeGrip = 10.0;
         private readonly Action<ScreenRect> _onChanged;
         private readonly TextBlock _coordText;
+        private readonly TextBlock _hintText;
 
         private bool _dragging;
         private int _resizeMask; // 1=L, 2=R, 4=T, 8=B
@@ -76,8 +77,8 @@ namespace FischMacro
             pill.Child = sp;
             grid.Children.Add(pill);
 
-            // Corner resize hint
-            var hint = new TextBlock
+            // Corner resize hint (hidden automatically on thin Fish-Bar boxes so it never obscures the bar)
+            _hintText = new TextBlock
             {
                 Text = "Drag inside to move • Drag edges/corners to resize",
                 Foreground = new SolidColorBrush(WpfColor.FromArgb(215, 241, 245, 249)),
@@ -88,15 +89,17 @@ namespace FischMacro
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0, 0, 6, 4)
             };
-            grid.Children.Add(hint);
+            grid.Children.Add(_hintText);
 
             border.Child = grid;
             Content = border;
 
             Loaded += (s, e) => ApplyPhysicalRect(initialPhysicalRect);
+            SizeChanged += (s, e) => { if (_hintText != null) _hintText.Visibility = ActualHeight < 56 ? Visibility.Collapsed : Visibility.Visible; };
             MouseLeftButtonDown += OnMouseDown;
             MouseMove += OnMouseMove;
             MouseLeftButtonUp += OnMouseUp;
+            LostMouseCapture += (s, e) => { _dragging = false; };
         }
 
         public void ApplyPhysicalRect(ScreenRect phys)
@@ -145,11 +148,13 @@ namespace FischMacro
 
         private int HitTestResize(WpfPoint pt)
         {
+            double hGrip = Math.Min(EdgeGrip, Math.Max(4.0, ActualWidth * 0.20));
+            double vGrip = Math.Min(EdgeGrip, Math.Max(3.0, ActualHeight * 0.25));
             int mask = 0;
-            if (pt.X <= EdgeGrip) mask |= 1;
-            else if (pt.X >= ActualWidth - EdgeGrip) mask |= 2;
-            if (pt.Y <= EdgeGrip) mask |= 4;
-            else if (pt.Y >= ActualHeight - EdgeGrip) mask |= 8;
+            if (pt.X <= hGrip) mask |= 1;
+            else if (pt.X >= ActualWidth - hGrip) mask |= 2;
+            if (pt.Y <= vGrip) mask |= 4;
+            else if (pt.Y >= ActualHeight - vGrip) mask |= 8;
             return mask;
         }
 
@@ -241,7 +246,7 @@ namespace FischMacro
     }
 
     /// <summary>
-    /// Fullscreen freeze-frame snipper: freezes the entire primary monitor so the user can drag a box
+    /// Fullscreen freeze-frame snipper: freezes the virtual desktop so the user can drag a box
     /// around the Fisch minigame bar while fishing and send the cropped Bitmap straight to Color Lab!
     /// </summary>
     public sealed class FreezeCaptureWindow : Window
@@ -318,8 +323,9 @@ namespace FischMacro
                 var src = PresentationSource.FromVisual(this);
                 if (src != null && src.CompositionTarget != null)
                 {
-                    sx = src.CompositionTarget.TransformToDevice.M11;
-                    sy = src.CompositionTarget.TransformToDevice.M22;
+                    var m = src.CompositionTarget.TransformToDevice;
+                    if (m.M11 > 0.1) sx = m.M11;
+                    if (m.M22 > 0.1) sy = m.M22;
                 }
                 Left = originX / sx;
                 Top = originY / sy;
@@ -331,6 +337,7 @@ namespace FischMacro
             MouseLeftButtonDown += OnStartSelect;
             MouseMove += OnMoveSelect;
             MouseLeftButtonUp += OnEndSelect;
+            LostMouseCapture += (s, e) => { _selecting = false; };
         }
 
         private void OnStartSelect(object sender, MouseButtonEventArgs e)
@@ -364,20 +371,28 @@ namespace FischMacro
             if (!_selecting) return;
             _selecting = false;
             ReleaseMouseCapture();
+            if (_frozenScreen == null || ActualWidth <= 1 || ActualHeight <= 1)
+            {
+                DialogResult = false;
+                Close();
+                return;
+            }
 
             var cur = e.GetPosition(_canvas);
-            double xDip = Math.Min(_startDip.X, cur.X);
-            double yDip = Math.Min(_startDip.Y, cur.Y);
-            double wDip = Math.Abs(cur.X - _startDip.X);
-            double hDip = Math.Abs(cur.Y - _startDip.Y);
+            double x1 = Math.Max(0.0, Math.Min(ActualWidth, Math.Min(_startDip.X, cur.X)));
+            double x2 = Math.Max(0.0, Math.Min(ActualWidth, Math.Max(_startDip.X, cur.X)));
+            double y1 = Math.Max(0.0, Math.Min(ActualHeight, Math.Min(_startDip.Y, cur.Y)));
+            double y2 = Math.Max(0.0, Math.Min(ActualHeight, Math.Max(_startDip.Y, cur.Y)));
 
-            double sx = _frozenScreen.Width / Math.Max(1.0, ActualWidth);
-            double sy = _frozenScreen.Height / Math.Max(1.0, ActualHeight);
+            double sx = _frozenScreen.Width / ActualWidth;
+            double sy = _frozenScreen.Height / ActualHeight;
 
-            int px = Math.Max(0, (int)Math.Round(xDip * sx));
-            int py = Math.Max(0, (int)Math.Round(yDip * sy));
-            int pw = Math.Min(_frozenScreen.Width - px, (int)Math.Round(wDip * sx));
-            int ph = Math.Min(_frozenScreen.Height - py, (int)Math.Round(hDip * sy));
+            int px = Math.Max(0, Math.Min(_frozenScreen.Width - 1, (int)Math.Floor(x1 * sx)));
+            int py = Math.Max(0, Math.Min(_frozenScreen.Height - 1, (int)Math.Floor(y1 * sy)));
+            int px2 = Math.Max(px, Math.Min(_frozenScreen.Width, (int)Math.Ceiling(x2 * sx)));
+            int py2 = Math.Max(py, Math.Min(_frozenScreen.Height, (int)Math.Ceiling(y2 * sy)));
+            int pw = px2 - px;
+            int ph = py2 - py;
 
             if (pw >= 30 && ph >= 12)
             {
@@ -391,20 +406,36 @@ namespace FischMacro
             Close();
         }
 
-        public static BitmapImage BitmapToImageSource(Bitmap bmp)
+        public static BitmapSource BitmapToImageSource(Bitmap bmp)
         {
             if (bmp == null) return null;
-            using (var ms = new MemoryStream())
+            IntPtr hBmp = IntPtr.Zero;
+            try
             {
-                bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-                ms.Position = 0;
-                var bi = new BitmapImage();
-                bi.BeginInit();
-                bi.CacheOption = BitmapCacheOption.OnLoad;
-                bi.StreamSource = ms;
-                bi.EndInit();
-                bi.Freeze();
-                return bi;
+                hBmp = bmp.GetHbitmap();
+                var src = System.Windows.Interop.Imaging.CreateBitmapSourceFromHBitmap(
+                    hBmp, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                src.Freeze();
+                return src;
+            }
+            catch
+            {
+                using (var ms = new MemoryStream())
+                {
+                    bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                    ms.Position = 0;
+                    var bi = new BitmapImage();
+                    bi.BeginInit();
+                    bi.CacheOption = BitmapCacheOption.OnLoad;
+                    bi.StreamSource = ms;
+                    bi.EndInit();
+                    bi.Freeze();
+                    return bi;
+                }
+            }
+            finally
+            {
+                if (hBmp != IntPtr.Zero) NativeMethods.DeleteObject(hBmp);
             }
         }
     }
@@ -418,19 +449,31 @@ namespace FischMacro
         private const int GridHalf = 5; // 11x11 pixels
         private const int CellPx = 11;  // 121x121 zoomed grid
         private readonly Bitmap _frozenScreen;
+        private readonly byte[] _screenBytes;
+        private readonly int _screenStride;
+        private readonly int _screenBpp;
+        private readonly int _screenW;
+        private readonly int _screenH;
         private readonly Canvas _overlayCanvas;
         private readonly Border _loupeCard;
         private readonly Canvas _zoomGridCanvas;
         private readonly Border _liveSwatch;
+        private readonly SolidColorBrush _liveSwatchBrush;
         private readonly TextBlock _liveHexText;
         private readonly TextBlock _liveCoordText;
-        private readonly WpfShapes.Rectangle[,] _cells;
+        private readonly SolidColorBrush[,] _cellBrushes;
 
         public int PickedRgb { get; private set; }
 
         public ScreenColorPickerWindow(Bitmap frozenScreen, string targetLabel, int originX = 0, int originY = 0)
         {
             _frozenScreen = frozenScreen;
+            if (frozenScreen != null)
+            {
+                _screenW = frozenScreen.Width;
+                _screenH = frozenScreen.Height;
+                FishingTracker.CopyBitmapBytes(frozenScreen, out _screenBytes, out _screenStride, out _screenBpp);
+            }
             WindowStyle = WindowStyle.None;
             Topmost = true;
             ShowInTaskbar = false;
@@ -471,35 +514,41 @@ namespace FischMacro
                 FontSize = 12.5
             };
 
-            // Floating live magnifier loupe card following cursor
+            // Floating live magnifier loupe card following cursor (pre-allocated brushes for 0-allocation MouseMove!)
             int gridSide = (GridHalf * 2 + 1) * CellPx;
             _zoomGridCanvas = new Canvas { Width = gridSide, Height = gridSide, ClipToBounds = true };
-            _cells = new WpfShapes.Rectangle[GridHalf * 2 + 1, GridHalf * 2 + 1];
+            _cellBrushes = new SolidColorBrush[GridHalf * 2 + 1, GridHalf * 2 + 1];
+            var centerStroke = new SolidColorBrush(WpfColor.FromRgb(250, 204, 21));
+            centerStroke.Freeze();
+            var gridStroke = new SolidColorBrush(WpfColor.FromArgb(40, 255, 255, 255));
+            gridStroke.Freeze();
             for (int r = 0; r <= GridHalf * 2; r++)
             {
                 for (int c = 0; c <= GridHalf * 2; c++)
                 {
+                    var fillBrush = new SolidColorBrush(WpfColor.FromRgb(12, 14, 20));
+                    _cellBrushes[r, c] = fillBrush;
                     var rect = new WpfShapes.Rectangle
                     {
                         Width = CellPx,
                         Height = CellPx,
-                        Stroke = (r == GridHalf && c == GridHalf)
-                            ? new SolidColorBrush(WpfColor.FromRgb(250, 204, 21))
-                            : new SolidColorBrush(WpfColor.FromArgb(40, 255, 255, 255)),
+                        Fill = fillBrush,
+                        Stroke = (r == GridHalf && c == GridHalf) ? centerStroke : gridStroke,
                         StrokeThickness = (r == GridHalf && c == GridHalf) ? 2.0 : 0.5
                     };
                     Canvas.SetLeft(rect, c * CellPx);
                     Canvas.SetTop(rect, r * CellPx);
                     _zoomGridCanvas.Children.Add(rect);
-                    _cells[r, c] = rect;
                 }
             }
 
+            _liveSwatchBrush = new SolidColorBrush(WpfColor.FromRgb(0, 0, 0));
             _liveSwatch = new Border
             {
                 Width = 24,
                 Height = 24,
                 CornerRadius = new CornerRadius(5),
+                Background = _liveSwatchBrush,
                 BorderBrush = WpfBrushes.White,
                 BorderThickness = new Thickness(1),
                 Margin = new Thickness(0, 0, 8, 0)
@@ -559,8 +608,9 @@ namespace FischMacro
                 var src = PresentationSource.FromVisual(this);
                 if (src != null && src.CompositionTarget != null)
                 {
-                    sx = src.CompositionTarget.TransformToDevice.M11;
-                    sy = src.CompositionTarget.TransformToDevice.M22;
+                    var m = src.CompositionTarget.TransformToDevice;
+                    if (m.M11 > 0.1) sx = m.M11;
+                    if (m.M22 > 0.1) sy = m.M22;
                 }
                 Left = originX / sx;
                 Top = originY / sy;
@@ -574,18 +624,41 @@ namespace FischMacro
             MouseLeftButtonDown += OnCursorClick;
         }
 
+        private void ReadPixelRgb(int x, int y, out byte r, out byte g, out byte b)
+        {
+            if (_screenBytes != null && _screenBpp >= 3 && x >= 0 && x < _screenW && y >= 0 && y < _screenH)
+            {
+                int idx = y * _screenStride + x * _screenBpp;
+                if (idx + 2 < _screenBytes.Length)
+                {
+                    b = _screenBytes[idx];
+                    g = _screenBytes[idx + 1];
+                    r = _screenBytes[idx + 2];
+                    return;
+                }
+            }
+            if (_frozenScreen != null && x >= 0 && x < _frozenScreen.Width && y >= 0 && y < _frozenScreen.Height)
+            {
+                var c = _frozenScreen.GetPixel(x, y);
+                r = c.R; g = c.G; b = c.B;
+                return;
+            }
+            r = 12; g = 14; b = 20;
+        }
+
         private void OnCursorMove(object sender, MouseEventArgs e)
         {
             if (_frozenScreen == null || ActualWidth <= 1 || ActualHeight <= 1) return;
             var pos = e.GetPosition(this);
-            int px = Math.Max(0, Math.Min(_frozenScreen.Width - 1, (int)Math.Round(pos.X * _frozenScreen.Width / ActualWidth)));
-            int py = Math.Max(0, Math.Min(_frozenScreen.Height - 1, (int)Math.Round(pos.Y * _frozenScreen.Height / ActualHeight)));
+            int px = Math.Max(0, Math.Min(_screenW - 1, (int)(pos.X * _screenW / ActualWidth)));
+            int py = Math.Max(0, Math.Min(_screenH - 1, (int)(pos.Y * _screenH / ActualHeight)));
 
-            var centerCol = _frozenScreen.GetPixel(px, py);
-            int rgb = (centerCol.R << 16) | (centerCol.G << 8) | centerCol.B;
-            _liveSwatch.Background = new SolidColorBrush(WpfColor.FromRgb(centerCol.R, centerCol.G, centerCol.B));
-            _liveHexText.Text = RodProfile.ToHex(rgb);
-            _liveCoordText.Text = string.Format("X:{0} Y:{1}  RGB({2},{3},{4})", px, py, centerCol.R, centerCol.G, centerCol.B);
+            byte cr, cg, cb;
+            ReadPixelRgb(px, py, out cr, out cg, out cb);
+            int rgb = (cr << 16) | (cg << 8) | cb;
+            _liveSwatchBrush.Color = WpfColor.FromRgb(cr, cg, cb);
+            _liveHexText.Text = RodProfile.ToHex(rgb, false);
+            _liveCoordText.Text = string.Format("X:{0} Y:{1}  RGB({2},{3},{4})", px, py, cr, cg, cb);
 
             for (int dy = -GridHalf; dy <= GridHalf; dy++)
             {
@@ -593,10 +666,9 @@ namespace FischMacro
                 for (int dx = -GridHalf; dx <= GridHalf; dx++)
                 {
                     int sx = px + dx;
-                    WpfColor c = (sx >= 0 && sx < _frozenScreen.Width && sy >= 0 && sy < _frozenScreen.Height)
-                        ? ToWpf(_frozenScreen.GetPixel(sx, sy))
-                        : WpfColor.FromRgb(12, 14, 20);
-                    _cells[dy + GridHalf, dx + GridHalf].Fill = new SolidColorBrush(c);
+                    byte pr, pg, pb;
+                    ReadPixelRgb(sx, sy, out pr, out pg, out pb);
+                    _cellBrushes[dy + GridHalf, dx + GridHalf].Color = WpfColor.FromRgb(pr, pg, pb);
                 }
             }
 
@@ -614,17 +686,13 @@ namespace FischMacro
         {
             if (_frozenScreen == null || ActualWidth <= 1 || ActualHeight <= 1) return;
             var pos = e.GetPosition(this);
-            int px = Math.Max(0, Math.Min(_frozenScreen.Width - 1, (int)Math.Round(pos.X * _frozenScreen.Width / ActualWidth)));
-            int py = Math.Max(0, Math.Min(_frozenScreen.Height - 1, (int)Math.Round(pos.Y * _frozenScreen.Height / ActualHeight)));
-            var c = _frozenScreen.GetPixel(px, py);
-            PickedRgb = (c.R << 16) | (c.G << 8) | c.B;
+            int px = Math.Max(0, Math.Min(_screenW - 1, (int)(pos.X * _screenW / ActualWidth)));
+            int py = Math.Max(0, Math.Min(_screenH - 1, (int)(pos.Y * _screenH / ActualHeight)));
+            byte cr, cg, cb;
+            ReadPixelRgb(px, py, out cr, out cg, out cb);
+            PickedRgb = (cr << 16) | (cg << 8) | cb;
             DialogResult = true;
             Close();
-        }
-
-        private static WpfColor ToWpf(System.Drawing.Color c)
-        {
-            return WpfColor.FromRgb(c.R, c.G, c.B);
         }
     }
 
@@ -673,7 +741,7 @@ namespace FischMacro
             Height = 580;
             MinWidth = 540;
             MinHeight = 440;
-            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
             Background = _theme.BgCanvas;
             FontFamily = new System.Windows.Media.FontFamily("Segoe UI");
             Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] = UiFactory.CreateScrollBarStyle(_theme);

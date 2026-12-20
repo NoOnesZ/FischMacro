@@ -59,6 +59,14 @@ if ($LASTEXITCODE -ne 0) { throw "Standalone FischMacro.exe build failed." }
 $exeInfo = Get-Item -LiteralPath $standaloneExe
 Write-Host "  OK: $($exeInfo.FullName) ($([Math]::Round($exeInfo.Length / 1KB, 1)) KB)"
 
+# 1b. Export shared rod catalog JSON (data\rod_catalog.json) for cross-platform / mobile builds
+$catalogJsonPath = Join-Path $root "data\rod_catalog.json"
+$exportCmd = "[void][Reflection.Assembly]::LoadFrom('$standaloneExe'); [void][FischMacro.RodCatalog]::ExportCatalogJson('$catalogJsonPath')"
+& powershell -NoProfile -ExecutionPolicy Bypass -Command $exportCmd
+if ($LASTEXITCODE -ne 0) { throw "Shared rod catalog JSON export failed." }
+$catInfo = Get-Item -LiteralPath $catalogJsonPath
+Write-Host "  OK: $($catInfo.FullName) ($([Math]::Round($catInfo.Length / 1KB, 1)) KB)"
+
 # 2. Build RoMulti Extension FischMacro.dll + Zip package
 if (Test-Path -LiteralPath $RoMultiExe -PathType Leaf) {
     $extDll = Join-Path $outDir "FischMacro.dll"

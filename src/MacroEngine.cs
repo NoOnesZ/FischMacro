@@ -39,6 +39,7 @@ namespace FischMacro
         private double _anchorSec;
         private double _anchorBoxX;
         private double _anchorTargetX;
+        private bool _anchorHold;
         private int _staticFrames;
         private double _lastProgress = -1.0;
 
@@ -48,6 +49,7 @@ namespace FischMacro
             _anchorSec = 0.0;
             _anchorBoxX = 0.0;
             _anchorTargetX = 0.0;
+            _anchorHold = false;
             _staticFrames = 0;
             _lastProgress = -1.0;
         }
@@ -55,12 +57,19 @@ namespace FischMacro
         public void NotifyProgress(double progress)
         {
             if (progress < 0.0) return;
-            if (_lastProgress >= 0.0 && Math.Abs(progress - _lastProgress) >= 0.04)
+            if (_lastProgress < 0.0)
+            {
+                _lastProgress = progress;
+                return;
+            }
+            // Only advance the anchored progress baseline once progress moves >= 4%
+            // so slow Mythic/Exotic/Secret fish creeping 1-3% per 0.2s still trigger resets!
+            if (Math.Abs(progress - _lastProgress) >= 0.04)
             {
                 _anchored = false;
                 _staticFrames = 0;
+                _lastProgress = progress;
             }
-            _lastProgress = progress;
         }
 
         public bool Update(TrackingFrameResult frame, bool commandingHold, double nowSec, double stallSeconds = 2.8)
@@ -91,7 +100,12 @@ namespace FischMacro
                 return false;
             }
 
-            if (!_anchored ||
+            // Active centered hover flips HOLD/REL while staying within +-8px of target (e.g. slow/frozen fish) —
+            // require sustained unidirectional push or off-center stall so tight balanced hover never false-aborts!
+            bool centeredHoverFlip = _anchored && commandingHold != _anchorHold &&
+                Math.Abs(frame.TargetLineX - frame.BoxCenterX) <= 8.0;
+
+            if (!_anchored || centeredHoverFlip ||
                 Math.Abs(frame.BoxCenterX - _anchorBoxX) > 4.0 ||
                 Math.Abs(frame.TargetLineX - _anchorTargetX) > 4.0)
             {
@@ -99,6 +113,7 @@ namespace FischMacro
                 _anchorSec = nowSec;
                 _anchorBoxX = frame.BoxCenterX;
                 _anchorTargetX = frame.TargetLineX;
+                _anchorHold = commandingHold;
                 _staticFrames = 1;
                 return false;
             }
@@ -279,11 +294,13 @@ namespace FischMacro
             int consecutiveDimSamples = 0;
             double dimBoostExtraUntilSec = 0.0;
             int consecutiveFailedCasts = 0;
+            int lastSafeguardRecoveredAtFailCount = 0;
 
             // Active Roblox HWND & Causal Static-Scene Fishing Exit Watchdog
             IntPtr activeRobloxHwnd = IntPtr.Zero;
             string lastNavKey = "\\";
-            var meterCapture = new NativeMethods.FastScreenCapture();
+            var progressCapture = new NativeMethods.FastScreenCapture();
+            var castMeterCapture = new NativeMethods.FastScreenCapture();
             var livenessGuard = new FishingLivenessGuard();
             double suppressStaticUntilSec = 0.0;
             double suppressedStaticBoxX = 0.0;
@@ -325,7 +342,8 @@ namespace FischMacro
                         {
                             activeRobloxHwnd = zoomHwnd;
                             didStartupZoom = true;
-                            PerformAutoZoomIn();
+                            PerformAutoZoomIn(cfg.AutoZoomOutSteps);
+                            EmitLog(string.Format("Auto Zoom-In applied (hold I -> tap O x{0}, {0} step before FPP).", cfg.AutoZoomOutSteps));
                             nextCastActionSec = sw.Elapsed.TotalSeconds + 0.25;
                             continue;
                         }
@@ -439,7 +457,6 @@ namespace FischMacro
                             fishingStartSec = nowSec;
                             sampledProgress = false;
                             progressWasFull = false;
-                            consecutiveFailedCasts = 0;
                             screenDimmedDetected = false;
                             consecutiveDimSamples = 0;
                             EmitLog("Minigame detected -> starting Natural Center-Lock (" + frame.TrackingMode + ").");
@@ -459,10 +476,15 @@ namespace FischMacro
                             if (nowSec - lastProgressScanSec >= 0.20 && !progressWasFull)
                             {
                                 lastProgressScanSec = nowSec;
-                                double progress = ReadCatchProgress(meterCapture, cfg.FishArea, activeRobloxHwnd);
+                                double progress = ReadCatchProgress(progressCapture, cfg.FishArea, activeRobloxHwnd);
                                 livenessGuard.NotifyProgress(progress);
                                 if (progress >= 0 && progress < 0.80) sampledProgress = true;
                                 if (sampledProgress && progress >= 0.93) progressWasFull = true;
+                            }
+                            if (consecutiveFailedCasts > 0 && (sampledProgress || catchElapsedNow >= 2.0))
+                            {
+                                consecutiveFailedCasts = 0;
+                                lastSafeguardRecoveredAtFailCount = 0;
                             }
                             pdOut = _tracker.ComputePdControl(frame, rod, cfg, dt, _isHoldingClick, nowSec);
                             _scanMs = (sw.Elapsed.TotalSeconds - nowSec) * 1000;
@@ -478,6 +500,7 @@ namespace FischMacro
                                 _tracker.ResetCatchState();
                                 livenessGuard.Reset();
                                 consecutiveDetectFrames = 0;
+                                consecutiveFailedCasts++;
                                 targetLostStartSec = 0.0;
                                 barGoneStartSec = 0.0;
                                 barGoneFrames = 0;
@@ -487,7 +510,7 @@ namespace FischMacro
                                 suppressedClearFrames = 0;
                                 nextCastActionSec = nowSec + 0.35;
                                 detail = "Static non-responsive scene -> recasting";
-                                EmitLog("Static non-responsive scene detected (bar did not move with input) -> exiting Fishing to recast.");
+                                EmitLog(string.Format("Static non-responsive scene detected (bar did not move with input) -> exiting Fishing to recast (#{0}).", consecutiveFailedCasts));
                                 lastUiEmitSec = nowSec;
                                 PublishTelemetry(detail, frame, pdOut, emaFps, 0);
                             }
@@ -540,6 +563,11 @@ namespace FischMacro
                                 }
                                 else
                                 {
+                                    if (sampledProgress || (targetLostStartSec - fishingStartSec) >= 1.5)
+                                    {
+                                        consecutiveFailedCasts = 0;
+                                        lastSafeguardRecoveredAtFailCount = 0;
+                                    }
                                     // Overlap post-catch recovery delay from the exact moment the bar vanished (~1s after catch on smooth ping).
                                     nextCastActionSec = Math.Max(nowSec, targetLostStartSec + cfg.PostCatchDelaySeconds);
                                     EmitLog(string.Format("Bar cleared after {0:0.0}s -> preparing next cast.", targetLostStartSec - fishingStartSec));
@@ -577,12 +605,30 @@ namespace FischMacro
                                     activeRobloxHwnd = robloxHwnd;
 
 
-                                    // Self-healing: if RefreshRod is enabled OR 2+ consecutive casts failed without dimming/bite,
-                                    // refresh rod in slot 1 (Key 2 -> Key 1, same as IRUS) so an unequipped/glitched rod recovers!
-                                    if (cfg.RefreshRod || consecutiveFailedCasts >= 2)
+                                    // Safe Rod Safeguard (NEVER touches Slot 2 — avoids accidental Nuke/Totem use and works if Slot 2 is empty!):
+                                    //  - BeforeEveryCast: unequip + re-equip configured RodHotbarSlot (double tap).
+                                    //  - OnStuckOrNuke: triggers once per RodSafeguardFailedCasts failed casts (~18-25s) via cadence guard
+                                    //    so re-equipping after Nuke gets a full retry window without flip-flopping on the next cast!
+                                    if (cfg.RodSafeguard == RodSafeguardMode.BeforeEveryCast)
                                     {
-                                        PerformRodRefresh(cfg.RefreshRod ? cfg.RefreshRodDelaySeconds : 0.30);
+                                        EmitLog(string.Format("Rod Safeguard: refreshing Slot {0} before cast.", cfg.RodHotbarSlot));
+                                        PerformSafeRodRecovery(cfg.RodHotbarSlot, cfg.RefreshRodDelaySeconds, true);
                                         if (!_running || !NativeMethods.IsWindowFocusedAndAlive(activeRobloxHwnd)) continue;
+                                    }
+                                    else if (cfg.RodSafeguard == RodSafeguardMode.OnStuckOrNuke &&
+                                        ShouldTriggerStuckRodRecovery(consecutiveFailedCasts, cfg.RodSafeguardFailedCasts, lastSafeguardRecoveredAtFailCount))
+                                    {
+                                        lastSafeguardRecoveredAtFailCount = consecutiveFailedCasts;
+                                        EmitLog(string.Format("Rod Safeguard: pressing Slot {0} (failed cast #{1}) to recover from Nuke/unequip or stuck cast.",
+                                            cfg.RodHotbarSlot, consecutiveFailedCasts));
+                                        PerformSafeRodRecovery(cfg.RodHotbarSlot, cfg.RefreshRodDelaySeconds, false);
+                                        if (!_running || !NativeMethods.IsWindowFocusedAndAlive(activeRobloxHwnd)) continue;
+                                        if (cfg.AutoZoomIn)
+                                        {
+                                            PerformAutoZoomIn(cfg.AutoZoomOutSteps);
+                                            EmitLog(string.Format("Auto Zoom-In re-applied after Rod Safeguard (hold I -> tap O x{0}).", cfg.AutoZoomOutSteps));
+                                            if (!_running || !NativeMethods.IsWindowFocusedAndAlive(activeRobloxHwnd)) continue;
+                                        }
                                     }
 
                                     // ONLY send LEFTUP beforehand if LMB is actually down (never send a bogus LEFTUP that can glitch Roblox!)
@@ -633,7 +679,7 @@ namespace FischMacro
                     else if (_state == MacroState.Casting)
                     {
                         bool meterReady = cfg.CastHoldSeconds >= 0.85 && nowSec - castStartSec >= 0.25 &&
-                            nowSec < castReleaseAtSec && ReadCastMeter(meterCapture, castMeter, activeRobloxHwnd);
+                            nowSec < castReleaseAtSec && ReadCastMeter(castMeterCapture, castMeter, activeRobloxHwnd);
                         if (meterReady || nowSec >= castReleaseAtSec)
                         {
                             // Clean cast release!
@@ -801,7 +847,7 @@ namespace FischMacro
                                         {
                                             if (NativeMethods.IsPointOnWindow(activeRobloxHwnd, sx, sy))
                                             {
-                                                PerformShakeClick(sx, sy, cfg.ShakeClickCount);
+                                                PerformShakeClick(activeRobloxHwnd, sx, sy, cfg.ShakeClickCount);
                                                 lastShakeX = sx;
                                                 lastShakeY = sy;
                                                 nextShakeActionSec = sw.Elapsed.TotalSeconds + (cfg.ShakeClickDelayMs / 1000.0);
@@ -810,16 +856,20 @@ namespace FischMacro
                                             }
                                             else
                                             {
+                                                nextShakeActionSec = sw.Elapsed.TotalSeconds + 0.05;
                                                 detail = "Shake button covered by overlay window — skipped click safely.";
                                             }
                                         }
                                         else
                                         {
+                                            nextShakeActionSec = sw.Elapsed.TotalSeconds + 0.04;
                                             detail = "Waiting for Shake button to move...";
                                         }
                                     }
                                     else
                                     {
+                                        // Throttle Click-Shake screen scan to 20 Hz when no button is visible (eliminates 90 FPS GDI Bitmap churn!)
+                                        nextShakeActionSec = sw.Elapsed.TotalSeconds + 0.05;
                                         detail = string.Format("Scanning Shake / Bar ({0:0.0}s / {1:0.0}s)...", waitElapsed, watchdogLimit);
                                     }
                                 }
@@ -862,7 +912,8 @@ namespace FischMacro
             {
                 fastFishCapture.Dispose();
                 fastLumaCapture.Dispose();
-                meterCapture.Dispose();
+                progressCapture.Dispose();
+                castMeterCapture.Dispose();
                 if (navModeEntered && NativeMethods.IsWindowFocusedAndAlive(activeRobloxHwnd))
                 {
                     try { NativeMethods.TapKey(NativeMethods.CharToNavVk(lastNavKey), 20); } catch { }
@@ -993,14 +1044,24 @@ namespace FischMacro
                 cfg.CastHoldSeconds, heldConfirmed ? "YES" : "NO");
         }
 
-        private void PerformShakeClick(int screenX, int screenY, int clicks)
+        public string PerformManualZoomIn()
+        {
+            if (_running) return "Stop macro first before running Test Zoom.";
+            MacroConfig cfg = GetConfigSnapshot();
+            IntPtr hwnd = EnsureRobloxFocusedForInput();
+            if (hwnd == IntPtr.Zero) return "Roblox window not found or could not be focused.";
+            ExecuteRobloxZoomKeys(cfg.AutoZoomOutSteps, () => !_disposed && NativeMethods.IsWindowFocusedAndAlive(hwnd));
+            return string.Format("Zoom applied (hold I -> tap O x{0}, {0} step before FPP).", cfg.AutoZoomOutSteps);
+        }
+
+        private void PerformShakeClick(IntPtr activeHwnd, int screenX, int screenY, int clicks)
         {
             NativeMethods.SetCursorPos(screenX, screenY);
             Thread.Sleep(2);
             NativeMethods.SendRelativeMouse(0, 1);
             Thread.Sleep(2);
             int n = Math.Max(1, Math.Min(3, clicks));
-            for (int i = 0; i < n && _running; i++)
+            for (int i = 0; i < n && _running && NativeMethods.IsWindowFocusedAndAlive(activeHwnd); i++)
             {
                 if (i > 0) Thread.Sleep(10);
                 try
@@ -1017,27 +1078,82 @@ namespace FischMacro
             }
         }
 
-        private void PerformRodRefresh(double delaySec)
+        /// <summary>
+        /// Cadence guard for OnStuckOrNuke recovery: fires only once every <paramref name="threshold"/> failed casts
+        /// since the previous recovery so a newly re-equipped rod gets a full retry window instead of flip-flopping.
+        /// </summary>
+        public static bool ShouldTriggerStuckRodRecovery(int consecutiveFailedCasts, int threshold, int lastRecoveredAtCount)
         {
-            int ms = (int)Math.Round(delaySec * 1000.0);
-            NativeMethods.TapKey(0x32, 20); // Key '2'
+            int req = Math.Max(1, Math.Min(6, threshold));
+            if (consecutiveFailedCasts < req) return false;
+            if (consecutiveFailedCasts <= lastRecoveredAtCount) return false;
+            return (consecutiveFailedCasts - lastRecoveredAtCount) >= req;
+        }
+
+        private void PerformSafeRodRecovery(int rodSlot, double delaySec, bool doubleToggle)
+        {
+            int slot = Math.Max(1, Math.Min(9, rodSlot));
+            ushort slotVk = (ushort)(0x30 + slot); // VK '1' (0x31) .. '9' (0x39)
+            int ms = Math.Max(120, (int)Math.Round(delaySec * 1000.0));
+            NativeMethods.TapKey(slotVk, 30);
             SleepInterruptible(ms);
-            if (!_running) return;
-            NativeMethods.TapKey(0x31, 20); // Key '1'
+            if (!doubleToggle || !_running) return;
+            NativeMethods.TapKey(slotVk, 30);
             SleepInterruptible(ms);
         }
 
-        private void PerformAutoZoomIn()
+        private void PerformAutoZoomIn(int zoomOutSteps)
         {
-            for (int i = 0; i < 10 && _running; i++)
+            ExecuteRobloxZoomKeys(zoomOutSteps, () => _running && !_disposed);
+        }
+
+        /// <summary>
+        /// Uses Roblox's built-in camera zoom keys (I = zoom in, O = zoom out via hardware scancodes)
+        /// so any starting camera distance reaches FPP cleanly, then backs out N steps (default 1 = 1 step before FPP).
+        /// </summary>
+        private static void ExecuteRobloxZoomKeys(int zoomOutSteps, Func<bool> keepRunning)
+        {
+            const ushort VK_I = 0x49;
+            const ushort VK_O = 0x4F;
+            int outSteps = Math.Max(1, Math.Min(5, zoomOutSteps));
+            try
             {
-                NativeMethods.SendMouseWheel(120);
-                Thread.Sleep(18);
+                NativeMethods.SendKey(VK_I, true);
+                int remaining = 700;
+                while (remaining > 0 && keepRunning())
+                {
+                    int chunk = Math.Min(25, remaining);
+                    Thread.Sleep(chunk);
+                    remaining -= chunk;
+                }
             }
-            if (_running)
+            finally
             {
-                Thread.Sleep(30);
-                NativeMethods.SendMouseWheel(-120);
+                NativeMethods.SendKey(VK_I, false);
+            }
+
+            if (!keepRunning()) return;
+            int settle = 120;
+            while (settle > 0 && keepRunning())
+            {
+                int chunk = Math.Min(25, settle);
+                Thread.Sleep(chunk);
+                settle -= chunk;
+            }
+
+            for (int i = 0; i < outSteps && keepRunning(); i++)
+            {
+                NativeMethods.TapKey(VK_O, 70);
+                if (i + 1 < outSteps)
+                {
+                    int gap = 65;
+                    while (gap > 0 && keepRunning())
+                    {
+                        int chunk = Math.Min(25, gap);
+                        Thread.Sleep(chunk);
+                        gap -= chunk;
+                    }
+                }
             }
         }
 

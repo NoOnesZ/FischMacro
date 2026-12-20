@@ -242,6 +242,7 @@ public static class FischMacroTests
         Run("Outer-track verification rejects flat snow/fish while keeping translucent gray Default UI locked", TestPlainSnowAndOuterTrackRejection);
         Run("Slash-occluded outer edges & dimmed edge-clips preserve true box center", TestSlashOccludedOuterEdgeAndDimmedEdgeClip);
         Run("Persisted physics accel, pending duplicate-frame dwell flip, WallBrake & snow-immune Shake", TestPersistedAccelPendingDupAndWallBrake);
+        Run("v1.0.10 Audit fixes: EdgeSave, NarrowRecovery C2/C4/C5/M1, LivenessGuard C3, CastMeter M10, OCR M9, Config v6 & UI", TestV1010AuditAndSafeguards);
 
         Console.WriteLine();
         Console.WriteLine(string.Format("=== FischMacroTests: {0} passed, {1} failed, {2} skipped ===", _passed, _failed, _skipped));
@@ -668,7 +669,7 @@ public static class FischMacroTests
         double drop = (l1 - l2) / l1;
         Assert(drop > 0.20 && drop < 0.30, "Expected ~25% luma drop, got " + (drop * 100.0).ToString("0.0") + "%");
 
-        // 2. Verify legacy v1 MacroConfig migrates cleanly to v5 while preserving FishArea
+        // 2. Verify legacy v1 MacroConfig migrates cleanly to v6 while preserving FishArea
         var oldCfg = new MacroConfig
         {
             ConfigVersion = 0,
@@ -686,7 +687,7 @@ public static class FischMacroTests
         };
         oldCfg.MigrateIfNeeded();
         oldCfg.Sanitize();
-        Assert(oldCfg.ConfigVersion == 5, "ConfigVersion should upgrade to 5");
+        Assert(oldCfg.ConfigVersion == 6, "ConfigVersion should upgrade to 6");
         Assert(oldCfg.FishArea.X == 573 && oldCfg.FishArea.Width == 776, "Calibrated FishArea must be preserved");
         Assert(Math.Abs(oldCfg.CastHoldSeconds - 0.95) < 0.01, "Short 0.55s CastHoldSeconds should upgrade to 0.95s");
         Assert(Math.Abs(oldCfg.NoBiteRecastTimeoutSeconds - 7.5) < 0.01, "NoBiteRecastTimeoutSeconds should default to 7.5s");
@@ -2152,6 +2153,181 @@ public static class FischMacroTests
             g.FillRectangle(Brushes.White, 380, 210, 90, 90); // Solid white 90x90 snow patch
             var sh = FishingTracker.DetectShakeButton(snowBlob, ShakeClickType.AutoScaledCircle, 1080);
             Assert(!sh.Found, "AutoScaledCircle Shake detector falsely clicked solid white snow patch!");
+        }
+    }
+
+    private static void TestV1010AuditAndSafeguards()
+    {
+        var cfg = new MacroConfig();
+        var defRod = RodCatalog.CreateDefaultUiProfile();
+
+        // 1. C1: EdgeSave unit fix — fish near right edge of wide bar while bar is closing slowly (+25 px/s < 60 px/s) MUST trigger EdgeSave!
+        {
+            var tr = new FishingTracker();
+            var f1 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 350, BoxLengthPx = 220, TargetLineX = 435 };
+            var f2 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 350.5, BoxLengthPx = 220, TargetLineX = 435 };
+            tr.ComputePdControl(f1, defRod, cfg, 0.02, false, 1.00);
+            var o = tr.ComputePdControl(f2, defRod, cfg, 0.02, false, 1.02); // error=+84.5 (edgeDist=25.5 < 33), boxVel=+25, tgtVel=0 -> closing=25 < 60
+            Assert(o.ShouldHold && o.ModeLabel == "EdgeSave",
+                string.Format("C1: Expected EdgeSave on slow-closing edge threat, got hold={0} mode={1}", o.ShouldHold, o.ModeLabel));
+        }
+
+        // 2. C2 & M1: NarrowRecovery keeps chasing (Recover, NOT Recenter brake) when fish is fleeing fast outside bar, and Recenter flips immediately (0ms dwell)
+        {
+            var tr = new FishingTracker();
+            var cfgDwell = new MacroConfig { MinSwitchIntervalMs = 90 };
+            var f1 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 280, BoxLengthPx = 140, TargetLineX = 390 };
+            var a = tr.ComputePdControl(f1, defRod, cfgDwell, 0.02, false, 1.00);
+            Assert(a.ModeLabel == "Recover" && a.ShouldHold, "C2: Expected initial Recover HOLD");
+            // Fish flees right at +400 px/s, box chases at +450 px/s -> closingSpeed = +50 px/s (< 90*scale) -> MUST stay Recover (not brake away!)
+            var f2 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 289, BoxLengthPx = 140, TargetLineX = 398 };
+            var b = tr.ComputePdControl(f2, defRod, cfgDwell, 0.02, true, 1.02);
+            Assert(b.ModeLabel == "Recover" && b.ShouldHold,
+                string.Format("C2: NarrowRecovery braked away from fast-fleeing fish! mode={0} hold={1}", b.ModeLabel, b.ShouldHold));
+            // Now fish stops and box rockets toward it at +1200 px/s -> Recenter MUST flip immediately even though only 20ms < 90ms MinSwitchIntervalMs elapsed (M1)!
+            var f3 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 313, BoxLengthPx = 140, TargetLineX = 398 };
+            var c = tr.ComputePdControl(f3, defRod, cfgDwell, 0.02, true, 1.04);
+            Assert(c.ModeLabel == "Recenter" && !c.ShouldHold,
+                string.Format("M1: Recenter was blocked by outer dwell! mode={0} hold={1}", c.ModeLabel, c.ShouldHold));
+        }
+
+        // 3. C4: NarrowRecovery clears cleanly when BoundaryLeft triggers (no stale Recenter afterward)
+        {
+            var tr = new FishingTracker();
+            var fEsc = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 388, BoxLengthPx = 140, TargetLineX = 260 };
+            tr.ComputePdControl(fEsc, defRod, cfg, 0.02, true, 1.00);
+            var fWall = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 120, BoxLengthPx = 140, TargetLineX = 10 };
+            var w = tr.ComputePdControl(fWall, defRod, cfg, 0.02, false, 1.02);
+            Assert(w.ModeLabel == "BoundaryLeft" && !w.ShouldHold, "C4: Expected BoundaryLeft");
+            var fInside = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 120, BoxLengthPx = 140, TargetLineX = 125 };
+            var next = tr.ComputePdControl(fInside, defRod, cfg, 0.02, false, 1.04);
+            Assert(!next.ModeLabel.StartsWith("Rec"), "C4: Stale NarrowRecovery survived BoundaryLeft: " + next.ModeLabel);
+        }
+
+        // 4. C5: Default nowSec = 0.0 synthesizes monotonic clock so NarrowRecovery still works cleanly
+        {
+            var tr = new FishingTracker();
+            var f = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 388, BoxLengthPx = 140, TargetLineX = 508 };
+            var a = tr.ComputePdControl(f, defRod, cfg, 0.02, false, 0.0);
+            Assert(a.ModeLabel == "Recover" && a.ShouldHold, "C5: NarrowRecovery failed with default nowSec=0.0: " + a.ModeLabel);
+            f.BoxCenterX += 42;
+            var b = tr.ComputePdControl(f, defRod, cfg, 0.04, true, 0.0);
+            Assert(b.ModeLabel == "Recenter" && !b.ShouldHold, "C5: Recenter failed with default nowSec=0.0: " + b.ModeLabel);
+        }
+
+        // 5. C3: FishingLivenessGuard resets on slow +0.015 progress steps & spares tight centered hover flips
+        {
+            var guard = new FishingLivenessGuard();
+            var slowFish = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxLeftX = 272, BoxRightX = 504, BoxCenterX = 388, BoxLengthPx = 232, TargetLineX = 340 };
+            for (int i = 0; i < 540; i++) // 6 seconds at 90 FPS
+            {
+                double t = 1.0 + i * (1.0 / 90.0);
+                if (i % 18 == 0) guard.NotifyProgress(0.10 + (i / 18) * 0.015); // +1.5% every 0.2s
+                Assert(!guard.Update(slowFish, false, t, 2.8), "C3: Slow +1.5% progress creep false-aborted liveness guard at i=" + i);
+            }
+
+            guard.Reset();
+            var tightHover = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxLeftX = 272, BoxRightX = 504, BoxCenterX = 388, BoxLengthPx = 232, TargetLineX = 392 };
+            for (int i = 0; i < 450; i++) // 5 seconds flipping HOLD/REL every 15 frames while within +-4px
+            {
+                double t = 1.0 + i * (1.0 / 90.0);
+                bool hold = ((i / 15) % 2) == 0;
+                Assert(!guard.Update(tightHover, hold, t, 2.8), "C3: Tight centered hover flip false-aborted liveness guard!");
+            }
+        }
+
+        // 6. M10: CastMeter handles odd height & invalid buffers without throwing
+        {
+            var meter = new CastMeter();
+            Assert(!meter.IsReady(null, 100, 3, 30, 121, 1080), "M10: Null buffer should return false");
+            Assert(!meter.IsReady(new byte[10], 100, 3, 30, 121, 1080), "M10: Short buffer should return false");
+            byte[] oddBuf = new byte[121 * 120 * 3];
+            Assert(!meter.IsReady(oddBuf, 120 * 3, 3, 120, 121, 1080), "M10: Odd height blank buffer should return false cleanly");
+        }
+
+        // 7. M9 & Pure-Black Hex: ToHex(0, false) == "#000000" and short OCR rods don't false-match substrings
+        {
+            Assert(RodProfile.ToHex(0, false) == "#000000", "Expected #000000 when allowNone=false");
+            Assert(RodProfile.ToHex(0, true) == "None", "Expected None when allowNone=true");
+            var cat = RodCatalog.BuildMergedCatalog(null);
+            var falseMatch1 = RodCatalog.MatchFromOcrLines(new[] { "Spare Parts Inventory" }, cat);
+            Assert(falseMatch1 == null || falseMatch1.Rod.Name != "Part", "M9: 'Parts' falsely matched short rod 'Part'!");
+            var falseMatch2 = RodCatalog.MatchFromOcrLines(new[] { "Dried Seaweed" }, cat);
+            Assert(falseMatch2 == null || falseMatch2.Rod.Name != "D.R.E.D.", "M9: 'Dried' falsely matched 'D.R.E.D.'!");
+            var exactPart = RodCatalog.MatchFromOcrLines(new[] { "1  Part" }, cat);
+            Assert(exactPart != null && exactPart.Rod.Name == "Part", "M9: Exact 'Part' hotbar label should still match!");
+        }
+
+        // 8. Config v5 -> v6 migration, hotkey conflict fix, and safeguard clamping
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "fisch_v6_test_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                File.WriteAllText(tmp, "{\"ConfigVersion\":5,\"FreezeDetectKey\":\"F9\",\"EmergencyStopKey\":\"F12\",\"RefreshRod\":true,\"RodHotbarSlot\":99,\"AutoZoomOutSteps\":0,\"RodSafeguardFailedCasts\":99}");
+                var loaded = MacroConfig.Load(tmp);
+                Assert(loaded.ConfigVersion == 6, "ConfigVersion should migrate to 6");
+                Assert(loaded.FreezeDetectKey == "F7", "Legacy F9 should migrate to F7, got " + loaded.FreezeDetectKey);
+                Assert(loaded.EmergencyStopKey == "End", "Legacy F12 should migrate to End, got " + loaded.EmergencyStopKey);
+                Assert(loaded.RodSafeguard == RodSafeguardMode.BeforeEveryCast, "Legacy RefreshRod=true should map to BeforeEveryCast");
+                Assert(loaded.RodHotbarSlot == 9, "RodHotbarSlot should clamp to 9, got " + loaded.RodHotbarSlot);
+                Assert(loaded.AutoZoomOutSteps == 1, "AutoZoomOutSteps should clamp to 1, got " + loaded.AutoZoomOutSteps);
+                Assert(loaded.RodSafeguardFailedCasts == 6, "RodSafeguardFailedCasts should clamp to 6, got " + loaded.RodSafeguardFailedCasts);
+
+                // Custom hotkey must NOT be overwritten during migration!
+                File.WriteAllText(tmp, "{\"ConfigVersion\":5,\"FreezeDetectKey\":\"F10\",\"EmergencyStopKey\":\"Pause\",\"RefreshRod\":false}");
+                var customHk = MacroConfig.Load(tmp);
+                Assert(customHk.FreezeDetectKey == "F10" && customHk.EmergencyStopKey == "Pause",
+                    "Custom v5 hotkeys should be preserved during v6 migration!");
+                Assert(customHk.RodSafeguard == RodSafeguardMode.OnStuckOrNuke, "Default v6 safeguard should be OnStuckOrNuke");
+            }
+            finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        }
+
+        // 9. UI regression: ApplyQuickShakeStyle must NOT pollute CustomRods, and Reset protects [Mine] rods
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "fisch_ui_test_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                using (var engine = new MacroEngine(new MacroConfig()))
+                using (var view = new FischMacroView(engine, tmp, MacroTheme.CreateDark(), () => IntPtr.Zero, null))
+                {
+                    var applyShake = typeof(FischMacroView).GetMethod("ApplyQuickShakeStyle",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    applyShake.Invoke(view, new object[] { ShakeMode.NoShake });
+                    var snap = engine.GetConfigSnapshot();
+                    Assert(snap.ShakeMode == ShakeMode.NoShake && !snap.AutoShake, "Quick shake mode did not update global config");
+                    Assert(snap.CustomRods == null || snap.CustomRods.Count == 0,
+                        "ApplyQuickShakeStyle polluted CustomRods with built-in rod override!");
+                }
+            }
+            finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        }
+
+        // 10. Rod Safeguard cadence guard prevents post-Nuke flip-flop unequip & respects focus-loss resume
+        {
+            Assert(!MacroEngine.ShouldTriggerStuckRodRecovery(0, 2, 0), "Should not trigger at 0 fails");
+            Assert(!MacroEngine.ShouldTriggerStuckRodRecovery(1, 2, 0), "Should not trigger at 1 fail (threshold=2)");
+            Assert(MacroEngine.ShouldTriggerStuckRodRecovery(2, 2, 0), "Should trigger at 2 fails");
+            Assert(!MacroEngine.ShouldTriggerStuckRodRecovery(2, 2, 2), "Must NOT double-trigger at 2 fails after focus loss");
+            Assert(!MacroEngine.ShouldTriggerStuckRodRecovery(3, 2, 2), "Must give 2 full cast attempts after re-equip (no flip-flop at fail #3!)");
+            Assert(MacroEngine.ShouldTriggerStuckRodRecovery(4, 2, 2), "Should trigger again at fail #4");
+            Assert(MacroEngine.ShouldTriggerStuckRodRecovery(1, 1, 0), "Threshold=1 should trigger on fail #1");
+            Assert(!MacroEngine.ShouldTriggerStuckRodRecovery(1, 1, 1), "Threshold=1 must not double-trigger at fail #1");
+        }
+
+        // 11. Shared rod catalog JSON export produces valid portable catalog for mobile sync
+        {
+            string json = RodCatalog.ExportCatalogJson();
+            var ser = new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+            var root = ser.Deserialize<Dictionary<string, object>>(json);
+            Assert(root != null && Convert.ToInt32(root["schemaVersion"]) == 1, "Invalid catalog JSON schemaVersion");
+            Assert(Convert.ToString(root["appVersion"]) == MacroConfig.AppVersion, "Catalog JSON appVersion mismatch");
+            var profiles = root["profiles"] as System.Collections.ArrayList;
+            var stdNames = root["standardRodNames"] as System.Collections.ArrayList;
+            Assert(profiles != null && profiles.Count >= 80, "Expected >=80 exported profiles");
+            Assert(stdNames != null && stdNames.Count >= 100, "Expected >=100 exported standard rod names");
+            Assert(json.Contains("\"Default UI\"") && json.Contains("\"Astraeus Serenade\"") && json.Contains("\"Onirifalx\"") && json.Contains("\"Fabulous Rod\""),
+                "Missing expected key rods in exported catalog JSON");
         }
     }
 }

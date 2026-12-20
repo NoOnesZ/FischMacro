@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -51,6 +52,7 @@ namespace FischMacro
         private TextBlock _fpsText;
         private Button _startStopBtn;
         private Button _overlayBtn;
+        private Button _freezeBtn;
 
         // Tab 1: Quick Fish (Braindead-Easy Main Screen)
         private TextBox _rodSearchBox;
@@ -68,6 +70,8 @@ namespace FischMacro
         private TextBlock _quickFeedbackText;
         private TextBlock _ocrStatusText;
         private Button _ocrDetectBtn;
+        private Button _resetRodQuickBtn;
+        private Button _testCastBtn;
 
         // Simple Quick-Fish toggles & segmented pills
         private CheckBox _quickAutoCastToggle;
@@ -105,7 +109,8 @@ namespace FischMacro
         private TextBox _labTolTargetBox, _labTolBoxBox, _labFpsBox;
         private CheckBox _labContrastCheck;
         private TextBox _labTrackHexBox, _labTargetHexBox, _labBox1HexBox, _labBox2HexBox, _labBox3HexBox;
-        private Button _labUseMatchedBtn, _labSave, _labApply;
+        private Button _labUseMatchedBtn, _labSave, _labApply, _labFreezeBtn, _labOcrBtn;
+        private TextBlock _labSubtitleText, _labEmptyHintText;
         private int _labGeneration;
         private bool _burstBusy;
         private BurstCalibration _burst;
@@ -113,14 +118,21 @@ namespace FischMacro
         private RodProfile _labMatchedCatalogRod;
 
         // Tab 3: Advanced (Collapsible Power-User Settings)
-        private TextBlock _advRodSummaryText, _advCastSummaryText, _advPdSummaryText;
+        private TextBlock _advSafeguardSummaryText, _advRodSummaryText, _advCastSummaryText, _advPdSummaryText;
+        private CheckBox _autoZoomCheck;
+        private TextBox _zoomOutStepsBox, _rodSlotBox, _rodFailedCastsBox, _refreshDelayBox;
+        private ComboBox _rodSafeguardCombo;
+        private Button _testZoomBtn;
+        private TextBlock _safeguardFeedbackText, _castSaveFeedbackText, _pdSaveFeedbackText;
+
         private TextBox _profTargetHexBox, _profBox1HexBox, _profBox2HexBox, _profBox3HexBox, _profTrackHexBox;
         private TextBox _profTolTargetBox, _profTolBoxBox, _profSpeedFpsBox;
         private CheckBox _profContrastCheck, _profDimmingCheck, _profSkipShakeCheck;
+        private Button _resetRodAdvBtn;
         private TextBlock _profSaveFeedbackText;
 
-        private CheckBox _autoCastCheck, _dimWatchdogCheck, _refreshRodCheck, _autoZoomCheck, _autoShakeCheck;
-        private TextBox _castHoldBox, _postCatchDelayBox, _noBiteTimeoutBox, _maxCatchTimeoutBox, _castWaitBox, _refreshDelayBox;
+        private CheckBox _autoCastCheck, _dimWatchdogCheck, _autoShakeCheck;
+        private TextBox _castHoldBox, _postCatchDelayBox, _noBiteTimeoutBox, _maxCatchTimeoutBox, _castWaitBox;
         private ComboBox _shakeModeCombo, _shakeClickTypeCombo;
         private TextBox _navKeyBox, _enterDelayBox, _navTimeoutBox;
         private TextBox _shakeDelayBox, _shakeClicksBox, _shakeDupBox;
@@ -131,8 +143,14 @@ namespace FischMacro
         private TextBox _globalFpsBox, _globalTolBoostBox;
         private CheckBox _globalOverrideFpsCheck, _globalEnhancedTrackingCheck;
 
+        private bool _testCastBusy, _testZoomBusy, _labOcrBusy, _hotbarOcrBusy;
+        private MacroTelemetry _pendingTelemetry;
+        private int _telemetryScheduled;
+        private MacroTelemetry _lastRenderedTelemetry;
+
         private bool _suppressUiEvents;
-        private bool _disposed;
+        private int _disposed;
+        private bool IsDisposed { get { return Interlocked.CompareExchange(ref _disposed, 0, 0) != 0; } }
 
         public FischMacroView(MacroEngine engine, string configPath, MacroTheme initialTheme,
             Func<IntPtr> resolveRobloxHwnd, Action<string> externalLogger)
@@ -171,14 +189,17 @@ namespace FischMacro
 
         public void SetAlwaysOnTop(bool value)
         {
-            if (_disposed) return;
+            if (IsDisposed) return;
             _cfg.AlwaysOnTop = value;
             PersistAndApplyConfig();
         }
 
         public void ApplyTheme(MacroTheme newTheme)
         {
-            if (newTheme == null || _disposed) return;
+            if (newTheme == null || IsDisposed) return;
+
+            string prevSearch = _rodSearchBox != null ? _rodSearchBox.Text : "";
+            int prevEyeIdx = _eyedropperTargetCombo != null ? _eyedropperTargetCombo.SelectedIndex : 0;
 
             bool hadLab = _labSourceBitmap != null;
             string labTrack = hadLab && _labTrackHexBox != null ? _labTrackHexBox.Text : null;
@@ -197,11 +218,27 @@ namespace FischMacro
 
             _theme = newTheme;
             BuildVisualTree();
+            _suppressUiEvents = true;
+            try
+            {
+                if (_rodSearchBox != null) _rodSearchBox.Text = prevSearch ?? "";
+                if (_eyedropperTargetCombo != null && prevEyeIdx >= 0 && prevEyeIdx < _eyedropperTargetCombo.Items.Count)
+                    _eyedropperTargetCombo.SelectedIndex = prevEyeIdx;
+            }
+            finally
+            {
+                _suppressUiEvents = false;
+            }
             SyncControlsFromConfig();
             RefreshRodList();
             LoadSelectedRodIntoEditor();
             UpdateOptionalPanelsVisibility();
-            ReplayLogHistoryToBox();
+            if (_cfg.ShowActivityLog) ReplayLogHistoryToBox();
+            if (_ocrDetectBtn != null) _ocrDetectBtn.IsEnabled = !_hotbarOcrBusy;
+            if (_testCastBtn != null) _testCastBtn.IsEnabled = !_testCastBusy;
+            if (_testZoomBtn != null) _testZoomBtn.IsEnabled = !_testZoomBusy;
+            if (_labOcrBtn != null) _labOcrBtn.IsEnabled = !_labOcrBusy;
+            if (_lastRenderedTelemetry != null) ApplyTelemetryToUi(_lastRenderedTelemetry);
 
             if (hadLab)
             {
@@ -268,6 +305,7 @@ namespace FischMacro
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Command Header
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Integrated Nav + View Toggles
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Body
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Global Optional Monitor & Log
 
             // --- COMMAND HEADER ---
             var headerCard = new Border
@@ -336,16 +374,16 @@ namespace FischMacro
             _startStopBtn.Margin = new Thickness(0, 0, 8, 0);
             rightBtns.Children.Add(_startStopBtn);
 
-            _overlayBtn = UiFactory.MakeButton(_theme, "Align Box (" + _cfg.ToggleOverlayKey + ")", _theme.AccentBg, _theme.Accent, (s, e) => ToggleOverlays());
+            _overlayBtn = UiFactory.MakeButton(_theme, (_overlaysVisible ? "Lock Boxes (" : "Align Box (") + _cfg.ToggleOverlayKey + ")", _theme.AccentBg, _theme.Accent, (s, e) => ToggleOverlays());
             _overlayBtn.BorderBrush = _theme.Accent;
             _overlayBtn.Padding = new Thickness(12, 7, 12, 7);
             _overlayBtn.Margin = new Thickness(0, 0, 8, 0);
             rightBtns.Children.Add(_overlayBtn);
 
-            var freezeBtn = UiFactory.MakeButton(_theme, "Grab Bar (" + _cfg.FreezeDetectKey + ")", _theme.BgElevated, _theme.Amber, (s, e) => RunFreezeScreenCapture());
-            freezeBtn.BorderBrush = _theme.BorderStrong;
-            freezeBtn.Padding = new Thickness(11, 7, 11, 7);
-            rightBtns.Children.Add(freezeBtn);
+            _freezeBtn = UiFactory.MakeButton(_theme, "Grab Bar (" + _cfg.FreezeDetectKey + ")", _theme.BgElevated, _theme.Amber, (s, e) => RunFreezeScreenCapture());
+            _freezeBtn.BorderBrush = _theme.BorderStrong;
+            _freezeBtn.Padding = new Thickness(11, 7, 11, 7);
+            rightBtns.Children.Add(_freezeBtn);
 
             Grid.SetColumn(rightBtns, 1);
             hdrGrid.Children.Add(rightBtns);
@@ -378,7 +416,7 @@ namespace FischMacro
                     (s, e) => SwitchTab(idx), 0, 8);
                 btn.BorderBrush = active ? _theme.Accent : WpfBrushes.Transparent;
                 btn.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
-                btn.Padding = new Thickness(14, 5, 14, 5);
+                btn.Padding = new Thickness(12, 5, 12, 5);
                 btn.Margin = new Thickness(0, 0, 6, 0);
                 _navTabButtons.Add(btn);
                 navRow.Children.Add(btn);
@@ -390,7 +428,7 @@ namespace FischMacro
             _showMonitorToggle = UiFactory.MakeToggle(_theme, "Live Monitor", _cfg.ShowLivePreview);
             _showMonitorToggle.FontSize = 11.5;
             _showMonitorToggle.Foreground = _theme.TextSecondary;
-            _showMonitorToggle.Margin = new Thickness(0, 0, 14, 0);
+            _showMonitorToggle.Margin = new Thickness(0, 0, 10, 0);
             _showMonitorToggle.Checked += OnOptionalPanelToggleChanged;
             _showMonitorToggle.Unchecked += OnOptionalPanelToggleChanged;
             viewToggles.Children.Add(_showMonitorToggle);
@@ -423,8 +461,70 @@ namespace FischMacro
             Grid.SetRow(contentHost, 2);
             root.Children.Add(contentHost);
 
+            // --- GLOBAL OPTIONAL BOTTOM PANELS (Monitor & Log — Visible Across All Tabs) ---
+            _bottomPanelsGrid = BuildGlobalBottomPanels();
+            Grid.SetRow(_bottomPanelsGrid, 3);
+            root.Children.Add(_bottomPanelsGrid);
+
             Content = root;
             UpdateHeaderHotkeyLabels();
+        }
+
+        private Grid BuildGlobalBottomPanels()
+        {
+            var grid = new Grid { Margin = new Thickness(0, 10, 0, 0) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var liveStack = new StackPanel();
+            var liveHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            _liveTrackerInfoText = new TextBlock { Text = "Waiting for fishing bar...", Foreground = _theme.TextMuted, FontSize = 10.5 };
+            DockPanel.SetDock(_liveTrackerInfoText, Dock.Right);
+            liveHdr.Children.Add(_liveTrackerInfoText);
+            liveHdr.Children.Add(new TextBlock { Text = "Live Tracking Monitor", Foreground = _theme.TextPrimary, FontWeight = FontWeights.SemiBold, FontSize = 11.5 });
+            liveStack.Children.Add(liveHdr);
+
+            var liveBorder = new Border
+            {
+                Background = _theme.BgInput,
+                BorderBrush = _theme.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Height = 46,
+                ClipToBounds = true
+            };
+            _liveTrackerCanvas = new Canvas { Height = 44 };
+            liveBorder.Child = _liveTrackerCanvas;
+            liveStack.Children.Add(liveBorder);
+            _liveMonitorCard = UiFactory.MakeCard(_theme, liveStack, new Thickness(0));
+            _liveMonitorCard.Padding = new Thickness(12, 9, 12, 9);
+
+            var logStack = new StackPanel();
+            logStack.Children.Add(new TextBlock { Text = "Activity Log", Foreground = _theme.TextPrimary, FontWeight = FontWeights.SemiBold, FontSize = 11.5, Margin = new Thickness(0, 0, 0, 5) });
+            _activityLogBox = new TextBox
+            {
+                IsReadOnly = true,
+                IsUndoEnabled = false,
+                AcceptsReturn = true,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                TextWrapping = TextWrapping.Wrap,
+                Height = 46,
+                Background = _theme.BgInput,
+                Foreground = _theme.TextSecondary,
+                BorderBrush = _theme.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                FontSize = 10.5,
+                Padding = new Thickness(6, 4, 6, 4)
+            };
+            logStack.Children.Add(_activityLogBox);
+            _activityLogCard = UiFactory.MakeCard(_theme, logStack, new Thickness(0));
+            _activityLogCard.Padding = new Thickness(12, 9, 12, 9);
+
+            grid.Children.Add(_liveMonitorCard);
+            grid.Children.Add(_activityLogCard);
+            return grid;
         }
 
         private void SwitchTab(int index)
@@ -462,14 +562,10 @@ namespace FischMacro
         // =========================================================================
         private UIElement BuildQuickFishTab()
         {
-            var outer = new Grid();
-            outer.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Main 2-col area
-            outer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Optional Monitor / Log
-
             // --- MAIN 2-COLUMN AREA ---
             var topGrid = new Grid();
-            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(256) });
-            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(228) });
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
             topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             // LEFT: STEP 1 — ROD PICKER + OCR
@@ -554,14 +650,14 @@ namespace FischMacro
             var rodCardInner = new StackPanel();
 
             var titleRow = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
-            var resetRodBtn = UiFactory.MakeButton(_theme, "Reset", WpfBrushes.Transparent, _theme.TextMuted, OnResetInlineProfileClick, 0, 6);
-            resetRodBtn.BorderBrush = _theme.BorderSubtle;
-            resetRodBtn.Padding = new Thickness(9, 3, 9, 3);
-            resetRodBtn.FontSize = 11;
-            resetRodBtn.Margin = new Thickness(8, 0, 0, 0);
-            resetRodBtn.ToolTip = "Restore built-in colors & settings for this rod";
-            DockPanel.SetDock(resetRodBtn, Dock.Right);
-            titleRow.Children.Add(resetRodBtn);
+            _resetRodQuickBtn = UiFactory.MakeButton(_theme, "Reset", WpfBrushes.Transparent, _theme.TextMuted, OnResetInlineProfileClick, 0, 6);
+            _resetRodQuickBtn.BorderBrush = _theme.BorderSubtle;
+            _resetRodQuickBtn.Padding = new Thickness(9, 3, 9, 3);
+            _resetRodQuickBtn.FontSize = 11;
+            _resetRodQuickBtn.Margin = new Thickness(8, 0, 0, 0);
+            _resetRodQuickBtn.ToolTip = "Restore built-in colors & settings for this rod";
+            DockPanel.SetDock(_resetRodQuickBtn, Dock.Right);
+            titleRow.Children.Add(_resetRodQuickBtn);
 
             _rodBadgeBorder = new Border
             {
@@ -644,13 +740,14 @@ namespace FischMacro
             pickLineBtn.Padding = new Thickness(11, 5, 11, 5);
             pickLineBtn.FontSize = 11.5;
             pickLineBtn.ToolTip = "Point your mouse directly at the moving fish line in Roblox and left-click.";
-            pickLineBtn.Margin = new Thickness(0, 0, 7, 0);
+            pickLineBtn.Margin = new Thickness(0, 0, 7, 4);
             calGroup.Children.Add(pickLineBtn);
 
             var pickBarBtn = UiFactory.MakeButton(_theme, "Pick Bar Color", _theme.BgElevated, _theme.TextPrimary, (s, e) => PickQuickAnchorColor(false), 0, 7);
             pickBarBtn.Padding = new Thickness(11, 5, 11, 5);
             pickBarBtn.FontSize = 11.5;
             pickBarBtn.ToolTip = "Point your mouse directly at your sliding control bar in Roblox and left-click.";
+            pickBarBtn.Margin = new Thickness(0, 0, 0, 4);
             calGroup.Children.Add(pickBarBtn);
             Grid.SetColumn(calGroup, 0);
             actionBar.Children.Add(calGroup);
@@ -664,12 +761,12 @@ namespace FischMacro
             testAreaBtn.Margin = new Thickness(0, 0, 7, 0);
             testGroup.Children.Add(testAreaBtn);
 
-            var testCastBtn = UiFactory.MakeButton(_theme, "Test Cast", _theme.GreenBg, _theme.Green, OnTestCastClick, 0, 7);
-            testCastBtn.BorderBrush = _theme.Green;
-            testCastBtn.Padding = new Thickness(11, 5, 11, 5);
-            testCastBtn.FontSize = 11.5;
-            testCastBtn.ToolTip = "Focuses Roblox and runs 1 real cast hold to verify left-click holding works.";
-            testGroup.Children.Add(testCastBtn);
+            _testCastBtn = UiFactory.MakeButton(_theme, "Test Cast", _theme.GreenBg, _theme.Green, OnTestCastClick, 0, 7);
+            _testCastBtn.BorderBrush = _theme.Green;
+            _testCastBtn.Padding = new Thickness(11, 5, 11, 5);
+            _testCastBtn.FontSize = 11.5;
+            _testCastBtn.ToolTip = "Focuses Roblox and runs 1 real cast hold to verify left-click holding works.";
+            testGroup.Children.Add(_testCastBtn);
             Grid.SetColumn(testGroup, 1);
             actionBar.Children.Add(testGroup);
 
@@ -735,65 +832,7 @@ namespace FischMacro
             Grid.SetColumn(rightScroll, 2);
             topGrid.Children.Add(rightScroll);
 
-            Grid.SetRow(topGrid, 0);
-            outer.Children.Add(topGrid);
-
-            // --- OPTIONAL BOTTOM PANELS (Monitor & Log — Toggleable from Nav Bar) ---
-            _bottomPanelsGrid = new Grid { Margin = new Thickness(0, 10, 0, 0) };
-            _bottomPanelsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            _bottomPanelsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-            _bottomPanelsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            var liveStack = new StackPanel();
-            var liveHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
-            _liveTrackerInfoText = new TextBlock { Text = "Waiting for fishing bar...", Foreground = _theme.TextMuted, FontSize = 10.5 };
-            DockPanel.SetDock(_liveTrackerInfoText, Dock.Right);
-            liveHdr.Children.Add(_liveTrackerInfoText);
-            liveHdr.Children.Add(new TextBlock { Text = "Live Tracking Monitor", Foreground = _theme.TextPrimary, FontWeight = FontWeights.SemiBold, FontSize = 11.5 });
-            liveStack.Children.Add(liveHdr);
-
-            var liveBorder = new Border
-            {
-                Background = _theme.BgInput,
-                BorderBrush = _theme.BorderSubtle,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
-                Height = 46,
-                ClipToBounds = true
-            };
-            _liveTrackerCanvas = new Canvas { Height = 44 };
-            liveBorder.Child = _liveTrackerCanvas;
-            liveStack.Children.Add(liveBorder);
-            _liveMonitorCard = UiFactory.MakeCard(_theme, liveStack, new Thickness(0));
-            _liveMonitorCard.Padding = new Thickness(12, 9, 12, 9);
-
-            var logStack = new StackPanel();
-            logStack.Children.Add(new TextBlock { Text = "Activity Log", Foreground = _theme.TextPrimary, FontWeight = FontWeights.SemiBold, FontSize = 11.5, Margin = new Thickness(0, 0, 0, 5) });
-            _activityLogBox = new TextBox
-            {
-                IsReadOnly = true,
-                AcceptsReturn = true,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                TextWrapping = TextWrapping.Wrap,
-                Height = 46,
-                Background = _theme.BgInput,
-                Foreground = _theme.TextSecondary,
-                BorderBrush = _theme.BorderSubtle,
-                BorderThickness = new Thickness(1),
-                FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-                FontSize = 10.5,
-                Padding = new Thickness(6, 4, 6, 4)
-            };
-            logStack.Children.Add(_activityLogBox);
-            _activityLogCard = UiFactory.MakeCard(_theme, logStack, new Thickness(0));
-            _activityLogCard.Padding = new Thickness(12, 9, 12, 9);
-
-            _bottomPanelsGrid.Children.Add(_liveMonitorCard);
-            _bottomPanelsGrid.Children.Add(_activityLogCard);
-            Grid.SetRow(_bottomPanelsGrid, 1);
-            outer.Children.Add(_bottomPanelsGrid);
-
-            return outer;
+            return topGrid;
         }
 
         private StackPanel MakeLegendSwatchItem(string label, out Border swatch, out TextBlock hexTxt)
@@ -840,10 +879,10 @@ namespace FischMacro
             };
 
             var row = new Grid();
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(206) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(168) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
             left.Children.Add(new TextBlock
             {
                 Text = title,
@@ -944,34 +983,36 @@ namespace FischMacro
 
             var labTitles = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             labTitles.Children.Add(UiFactory.MakeSectionEyebrow(_theme, "STEP 1 · CAPTURE & LIVE TRACKER TEST", new Thickness(0, 0, 0, 2)));
-            labTitles.Children.Add(new TextBlock
+            _labSubtitleText = new TextBlock
             {
-                Text = "Align the red box with F8. Use Burst while the fish moves to compare colors across nine frames.",
+                Text = "Align the red box with " + _cfg.ToggleOverlayKey + ". Use Burst while the fish moves to compare colors across nine frames.",
                 Foreground = _theme.TextSecondary,
-                FontSize = 11
-            });
+                FontSize = 11,
+                TextWrapping = TextWrapping.Wrap
+            };
+            labTitles.Children.Add(_labSubtitleText);
             labHdr.Children.Add(labTitles);
             topStack.Children.Add(labHdr);
 
             // Row 2: Dedicated action toolbar (never collides with header text!)
             var btnRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 8) };
 
-            var bFreeze = UiFactory.MakeButton(_theme, "Freeze & Crop (" + _cfg.FreezeDetectKey + ")", _theme.AmberBg, _theme.Amber, (s, e) => RunFreezeScreenCapture(), 0, 7);
-            bFreeze.BorderBrush = _theme.Amber;
-            bFreeze.Padding = new Thickness(10, 5, 10, 5);
-            bFreeze.FontSize = 11.2;
-            bFreeze.Margin = new Thickness(0, 0, 6, 0);
-            btnRow.Children.Add(bFreeze);
+            _labFreezeBtn = UiFactory.MakeButton(_theme, "Freeze & Crop (" + _cfg.FreezeDetectKey + ")", _theme.AmberBg, _theme.Amber, (s, e) => RunFreezeScreenCapture(), 0, 7);
+            _labFreezeBtn.BorderBrush = _theme.Amber;
+            _labFreezeBtn.Padding = new Thickness(10, 5, 10, 5);
+            _labFreezeBtn.FontSize = 11.2;
+            _labFreezeBtn.Margin = new Thickness(0, 0, 6, 4);
+            btnRow.Children.Add(_labFreezeBtn);
 
             var bSnapBox = UiFactory.MakeButton(_theme, "Snap Red Box", _theme.BgElevated, _theme.TextPrimary, OnLabSnapFishAreaClick, 0, 7);
             bSnapBox.Padding = new Thickness(10, 5, 10, 5);
             bSnapBox.FontSize = 11.2;
             bSnapBox.ToolTip = "Instantly captures your calibrated Red Fish Box area straight into Color Lab";
-            bSnapBox.Margin = new Thickness(0, 0, 6, 0);
+            bSnapBox.Margin = new Thickness(0, 0, 6, 4);
             btnRow.Children.Add(bSnapBox);
             var burst = UiFactory.MakeButton(_theme, "Burst · Auto", _theme.AccentBg, _theme.Accent, CaptureLabBurst, 0, 7);
             burst.ToolTip = "Compare palettes on 9 frames from your visible Red Fish Box while the fish moves.";
-            burst.Margin = new Thickness(0, 0, 6, 0);
+            burst.Margin = new Thickness(0, 0, 6, 4);
             burst.Padding = new Thickness(10, 5, 10, 5);
             btnRow.Children.Add(burst);
 
@@ -979,24 +1020,25 @@ namespace FischMacro
             bPaste.BorderBrush = _theme.Accent;
             bPaste.Padding = new Thickness(10, 5, 10, 5);
             bPaste.FontSize = 11.2;
-            bPaste.Margin = new Thickness(0, 0, 6, 0);
+            bPaste.Margin = new Thickness(0, 0, 6, 4);
             btnRow.Children.Add(bPaste);
 
             var bOpen = UiFactory.MakeButton(_theme, "Open PNG...", _theme.BgElevated, _theme.TextPrimary, OnOpenImageToLabClick, 0, 7);
             bOpen.Padding = new Thickness(10, 5, 10, 5);
             bOpen.FontSize = 11.2;
-            bOpen.Margin = new Thickness(0, 0, 6, 0);
+            bOpen.Margin = new Thickness(0, 0, 6, 4);
             btnRow.Children.Add(bOpen);
 
-            var bOcrImg = UiFactory.MakeButton(_theme, "OCR Name", _theme.BgElevated, _theme.TextPrimary, OnLabOcrImageClick, 0, 7);
-            bOcrImg.Padding = new Thickness(10, 5, 10, 5);
-            bOcrImg.FontSize = 11.2;
-            bOcrImg.Margin = new Thickness(0, 0, 6, 0);
-            btnRow.Children.Add(bOcrImg);
+            _labOcrBtn = UiFactory.MakeButton(_theme, "OCR Name", _theme.BgElevated, _theme.TextPrimary, OnLabOcrImageClick, 0, 7);
+            _labOcrBtn.Padding = new Thickness(10, 5, 10, 5);
+            _labOcrBtn.FontSize = 11.2;
+            _labOcrBtn.Margin = new Thickness(0, 0, 6, 4);
+            btnRow.Children.Add(_labOcrBtn);
 
             var bReAuto = UiFactory.MakeButton(_theme, "Re-Auto", _theme.BgElevated, _theme.TextSecondary, OnLabReAutoAnalyzeClick, 0, 7);
             bReAuto.Padding = new Thickness(10, 5, 10, 5);
             bReAuto.FontSize = 11.2;
+            bReAuto.Margin = new Thickness(0, 0, 0, 4);
             bReAuto.ToolTip = "Re-run automatic Track, Bar & Fish Line extraction on the current screenshot";
             btnRow.Children.Add(bReAuto);
 
@@ -1023,14 +1065,15 @@ namespace FischMacro
                 FontWeight = FontWeights.SemiBold,
                 HorizontalAlignment = HorizontalAlignment.Center
             });
-            _labEmptyStatePanel.Children.Add(new TextBlock
+            _labEmptyHintText = new TextBlock
             {
                 Text = "Press " + _cfg.FreezeDetectKey + " mid-minigame, click Snap Red Box, or press Ctrl+V to paste a bar screenshot.",
                 Foreground = _theme.TextMuted,
                 FontSize = 11,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 4, 0, 0)
-            });
+            };
+            _labEmptyStatePanel.Children.Add(_labEmptyHintText);
             imgHost.Children.Add(_labEmptyStatePanel);
 
             _labPreviewImage = new System.Windows.Controls.Image
@@ -1092,9 +1135,10 @@ namespace FischMacro
             DockPanel.SetDock(_labDimPreviewToggle, Dock.Right);
             eyeBar.Children.Add(_labDimPreviewToggle);
 
-            var eyeRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            eyeRow.Children.Add(new TextBlock { Text = "Click image to pick:", Foreground = _theme.TextSecondary, FontSize = 11.2, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
-            _eyedropperTargetCombo = UiFactory.MakeComboBox(_theme, 170);
+            var eyeRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            eyeRow.Children.Add(new TextBlock { Text = "Click image to pick:", Foreground = _theme.TextSecondary, FontSize = 11.2, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 2) });
+            _eyedropperTargetCombo = UiFactory.MakeComboBox(_theme, 154);
+            _eyedropperTargetCombo.Margin = new Thickness(0, 0, 0, 2);
             _eyedropperTargetCombo.Items.Add("Target Line (Fish)");
             _eyedropperTargetCombo.Items.Add("Control Bar Color 1");
             _eyedropperTargetCombo.Items.Add("Control Bar Color 2");
@@ -1111,10 +1155,10 @@ namespace FischMacro
                 Background = _theme.BgElevated,
                 BorderBrush = _theme.BorderStrong,
                 BorderThickness = new Thickness(1),
-                Margin = new Thickness(10, 0, 6, 0)
+                Margin = new Thickness(10, 0, 6, 2)
             };
             eyeRow.Children.Add(_labHoverSwatch);
-            _labHoverText = new TextBlock { Text = "Hover image to inspect RGB", Foreground = _theme.TextMuted, FontSize = 11, FontFamily = new System.Windows.Media.FontFamily("Consolas"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+            _labHoverText = new TextBlock { Text = "Hover image to inspect RGB", Foreground = _theme.TextMuted, FontSize = 11, FontFamily = new System.Windows.Media.FontFamily("Consolas"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 2) };
             eyeRow.Children.Add(_labHoverText);
             eyeBar.Children.Add(eyeRow);
             topStack.Children.Add(eyeBar);
@@ -1123,13 +1167,13 @@ namespace FischMacro
             labTopCard.Padding = new Thickness(14, 11, 14, 10);
             stack.Children.Add(labTopCard);
 
-            // Bottom Card: 2-Column Side-by-Side (Left: Name, Tolerances & Actions; Right: 6 Color Swatches)
+            // Bottom Card: Proportional 2-Column Side-by-Side (Left: Name, Tolerances & Actions; Right: 5 Clean Color Rows)
             var bottomInner = new StackPanel();
             bottomInner.Children.Add(UiFactory.MakeSectionEyebrow(_theme, "STEP 2 · FINE-TUNE COLORS, TOLERANCES & SAVE", new Thickness(0, 0, 0, 7)));
 
             var saveCols = new Grid();
-            saveCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(308) });
-            saveCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+            saveCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
+            saveCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
             saveCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             var leftForm = new StackPanel();
@@ -1156,7 +1200,7 @@ namespace FischMacro
             leftForm.Children.Add(nameGrid);
 
             // Live Tolerance + Scan FPS + Contrast Fallback strip
-            var tuneRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 9) };
+            var tuneRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 7) };
             _labTolTargetBox = UiFactory.MakeTextBox(_theme, "18", 46);
             _labTolTargetBox.TextChanged += (s, e) => { if (!_suppressUiEvents) RunLiveLabTrackerTest(); };
             _labTolBoxBox = UiFactory.MakeTextBox(_theme, "18", 46);
@@ -1169,19 +1213,19 @@ namespace FischMacro
 
             _labContrastCheck = UiFactory.MakeToggle(_theme, "Contrast", true);
             _labContrastCheck.FontSize = 11;
-            _labContrastCheck.Margin = new Thickness(4, 12, 0, 0);
+            _labContrastCheck.Margin = new Thickness(4, 12, 0, 4);
             _labContrastCheck.ToolTip = "Enable adaptive median contrast fallback for dimmed bars & slash auras";
             _labContrastCheck.Checked += (s, e) => { if (!_suppressUiEvents) RunLiveLabTrackerTest(); };
             _labContrastCheck.Unchecked += (s, e) => { if (!_suppressUiEvents) RunLiveLabTrackerTest(); };
             tuneRow.Children.Add(_labContrastCheck);
             leftForm.Children.Add(tuneRow);
 
-            var saveRow = new StackPanel { Orientation = Orientation.Horizontal };
+            var saveRow = new WrapPanel();
             var saveBtn = UiFactory.MakeButton(_theme, "Save New", _theme.GreenBg, _theme.Green, OnLabSaveProfileClick, 0, 7);
             saveBtn.BorderBrush = _theme.Green;
             saveBtn.Padding = new Thickness(11, 6, 11, 6);
             saveBtn.FontSize = 11.2;
-            saveBtn.Margin = new Thickness(0, 0, 6, 0);
+            saveBtn.Margin = new Thickness(0, 0, 6, 4);
             saveRow.Children.Add(saveBtn);
 
             var applyActiveBtn = UiFactory.MakeButton(_theme, "Apply to Active", _theme.AccentBg, _theme.Accent, OnLabApplyToActiveRodClick, 0, 7);
@@ -1189,7 +1233,7 @@ namespace FischMacro
             applyActiveBtn.Padding = new Thickness(10, 6, 10, 6);
             applyActiveBtn.FontSize = 11.2;
             applyActiveBtn.ToolTip = "Saves these extracted colors & tolerances onto your currently selected rod";
-            applyActiveBtn.Margin = new Thickness(0, 0, 6, 0);
+            applyActiveBtn.Margin = new Thickness(0, 0, 6, 4);
             saveRow.Children.Add(applyActiveBtn);
             _labApply = applyActiveBtn;
             _labSave = saveBtn;
@@ -1199,27 +1243,22 @@ namespace FischMacro
             delBtn.BorderBrush = _theme.Red;
             delBtn.Padding = new Thickness(9, 6, 9, 6);
             delBtn.FontSize = 11.2;
+            delBtn.Margin = new Thickness(0, 0, 0, 4);
             delBtn.ToolTip = "Delete currently selected [Mine] custom rod";
             saveRow.Children.Add(delBtn);
             leftForm.Children.Add(saveRow);
             Grid.SetColumn(leftForm, 0);
             saveCols.Children.Add(leftForm);
 
-            var colorGrid = new Grid { VerticalAlignment = VerticalAlignment.Center };
-            colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-            colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            AddLabColorField(colorGrid, 0, 0, "Fish Line", out _labTargetHexBox);
-            AddLabColorField(colorGrid, 0, 2, "Track BG", out _labTrackHexBox);
-            AddLabColorField(colorGrid, 1, 0, "Bar Color 1", out _labBox1HexBox);
-            AddLabColorField(colorGrid, 1, 2, "Bar Color 2", out _labBox2HexBox);
-            AddLabColorField(colorGrid, 2, 0, "Bar Color 3", out _labBox3HexBox);
-            Grid.SetColumn(colorGrid, 2);
-            saveCols.Children.Add(colorGrid);
+            // Single-column swatch stack keeps every Hex TextBox generous even inside narrow RoMulti Extension panes
+            var colorStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            colorStack.Children.Add(BuildCompactColorPickerRow("Fish Line", out _labTargetHexBox, () => RunLiveLabTrackerTest(), false));
+            colorStack.Children.Add(BuildCompactColorPickerRow("Track BG", out _labTrackHexBox, () => RunLiveLabTrackerTest(), false));
+            colorStack.Children.Add(BuildCompactColorPickerRow("Bar Color 1", out _labBox1HexBox, () => RunLiveLabTrackerTest(), false));
+            colorStack.Children.Add(BuildCompactColorPickerRow("Bar Color 2", out _labBox2HexBox, () => RunLiveLabTrackerTest(), true));
+            colorStack.Children.Add(BuildCompactColorPickerRow("Bar Color 3", out _labBox3HexBox, () => RunLiveLabTrackerTest(), true));
+            Grid.SetColumn(colorStack, 2);
+            saveCols.Children.Add(colorStack);
 
             bottomInner.Children.Add(saveCols);
             var labBottomCard = UiFactory.MakeCard(_theme, bottomInner, new Thickness(0));
@@ -1245,6 +1284,58 @@ namespace FischMacro
             };
             stack.Children.Add(intro);
 
+            // --- EXPANDER 0: CAMERA & SESSION SAFEGUARDS (OPTIONAL) ---
+            var safeAdv = new StackPanel();
+            _autoZoomCheck = UiFactory.MakeToggle(_theme, "Enabled (Optional — zooms once on Start)", false);
+            _zoomOutStepsBox = UiFactory.MakeTextBox(_theme, "1", 56);
+            _testZoomBtn = UiFactory.MakeButton(_theme, "Test Zoom", _theme.AccentBg, _theme.Accent, OnTestZoomClick, 0, 6);
+            _testZoomBtn.BorderBrush = _theme.Accent;
+            _testZoomBtn.Padding = new Thickness(10, 4, 10, 4);
+            _testZoomBtn.FontSize = 11;
+            _testZoomBtn.Margin = new Thickness(8, 0, 0, 0);
+            _testZoomBtn.ToolTip = "Focuses Roblox and runs hold 'I' -> tap 'O' so you can preview the exact camera zoom level.";
+
+            var zoomStepsRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            zoomStepsRow.Children.Add(_zoomOutStepsBox);
+            zoomStepsRow.Children.Add(_testZoomBtn);
+
+            safeAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Auto Zoom-In (1 Step Before FPP)",
+                "Holds Roblox 'I' to zoom to first-person, then taps 'O' to back out so avatars, effects & clutter stay off the fishing bar.", _autoZoomCheck));
+            safeAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Zoom-Out Steps ('O' Key Taps)",
+                "Number of 'O' taps after zooming in (1 = 1 step before FPP, range 1-5).", zoomStepsRow));
+
+            safeAdv.Children.Add(new Border { Height = 1, Background = _theme.BorderSubtle, Margin = new Thickness(0, 6, 0, 8) });
+
+            _rodSafeguardCombo = UiFactory.MakeComboBox(_theme, 252);
+            _rodSafeguardCombo.Items.Add("Off");
+            _rodSafeguardCombo.Items.Add("Auto-Recover on Stuck / Nuke (Recommended)");
+            _rodSafeguardCombo.Items.Add("Before Every Cast");
+            _rodSlotBox = UiFactory.MakeTextBox(_theme, "1", 56);
+            _rodFailedCastsBox = UiFactory.MakeTextBox(_theme, "2", 56);
+            _refreshDelayBox = UiFactory.MakeTextBox(_theme, "0.45", 72);
+
+            safeAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Rod Re-Equip Safeguard",
+                "Re-equips your rod slot if a Nuke unequipped it or casts fail repeatedly. Only presses your configured rod slot (never Slot 2).", _rodSafeguardCombo));
+            safeAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Rod Hotbar Slot (1-9)",
+                "Roblox hotbar key holding your fishing rod (default 1).", _rodSlotBox));
+            safeAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Failed Casts Before Re-Equip",
+                "Consecutive failed/stuck casts (~15-30s) before pressing your rod slot (default 2, range 1-6).", _rodFailedCastsBox));
+            safeAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Rod Re-Equip Settle Delay (seconds)",
+                "Pause after pressing your rod slot before recasting (0.35-0.60s).", _refreshDelayBox));
+
+            var safeBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 6, 0, 0) };
+            var saveSafeBtn = UiFactory.MakeButton(_theme, "Save Safeguards", _theme.GreenBg, _theme.Green, (s, e) => SaveSafeguardsFromUi());
+            saveSafeBtn.BorderBrush = _theme.Green;
+            saveSafeBtn.Margin = new Thickness(0, 0, 10, 0);
+            safeBtns.Children.Add(saveSafeBtn);
+
+            _safeguardFeedbackText = new TextBlock { Foreground = _theme.Green, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
+            safeBtns.Children.Add(_safeguardFeedbackText);
+            safeAdv.Children.Add(safeBtns);
+
+            stack.Children.Add(MakeCollapsibleCard("Camera & Session Safeguards (Optional)",
+                "Optional Auto Zoom-In (I/O, 1 step before FPP) and safe Nuke / stuck-cast rod re-equip.", safeAdv, false, out _advSafeguardSummaryText));
+
             // --- EXPANDER 1: ROD COLORS, TOLERANCES & DETECTION SPEED ---
             var rodAdv = new StackPanel();
             var colorGrid = new Grid { Margin = new Thickness(0, 4, 0, 8) };
@@ -1255,11 +1346,11 @@ namespace FischMacro
             colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            AddProfileColorField(colorGrid, 0, 0, "Fish Line", out _profTargetHexBox);
-            AddProfileColorField(colorGrid, 0, 2, "Track BG", out _profTrackHexBox);
-            AddProfileColorField(colorGrid, 1, 0, "Bar Color 1", out _profBox1HexBox);
-            AddProfileColorField(colorGrid, 1, 2, "Bar Color 2", out _profBox2HexBox);
-            AddProfileColorField(colorGrid, 2, 0, "Bar Color 3", out _profBox3HexBox);
+            AddProfileColorField(colorGrid, 0, 0, "Fish Line", out _profTargetHexBox, false);
+            AddProfileColorField(colorGrid, 0, 2, "Track BG", out _profTrackHexBox, false);
+            AddProfileColorField(colorGrid, 1, 0, "Bar Color 1", out _profBox1HexBox, false);
+            AddProfileColorField(colorGrid, 1, 2, "Bar Color 2", out _profBox2HexBox, true);
+            AddProfileColorField(colorGrid, 2, 0, "Bar Color 3", out _profBox3HexBox, true);
             rodAdv.Children.Add(colorGrid);
 
             var tolRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 8), VerticalAlignment = VerticalAlignment.Center };
@@ -1302,9 +1393,9 @@ namespace FischMacro
             saveProfBtn.Margin = new Thickness(0, 0, 8, 0);
             profBtns.Children.Add(saveProfBtn);
 
-            var resetProfBtn = UiFactory.MakeButton(_theme, "Reset Rod to Default", _theme.BgElevated, _theme.TextPrimary, OnResetInlineProfileClick);
-            resetProfBtn.Margin = new Thickness(0, 0, 10, 0);
-            profBtns.Children.Add(resetProfBtn);
+            _resetRodAdvBtn = UiFactory.MakeButton(_theme, "Reset Rod to Default", _theme.BgElevated, _theme.TextPrimary, OnResetInlineProfileClick);
+            _resetRodAdvBtn.Margin = new Thickness(0, 0, 10, 0);
+            profBtns.Children.Add(_resetRodAdvBtn);
 
             _profSaveFeedbackText = new TextBlock { Foreground = _theme.Green, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
             profBtns.Children.Add(_profSaveFeedbackText);
@@ -1316,26 +1407,20 @@ namespace FischMacro
             // --- EXPANDER 2: CAST, POST-CATCH, WATCHDOG, SHAKE & HOTKEYS ---
             var castAdv = new StackPanel();
             _autoCastCheck = UiFactory.MakeToggle(_theme, "Enabled", true);
-            _castHoldBox = UiFactory.MakeTextBox(_theme, "0.85", 80);
+            _castHoldBox = UiFactory.MakeTextBox(_theme, "0.95", 80);
             _postCatchDelayBox = UiFactory.MakeTextBox(_theme, "1.6", 80);
             _noBiteTimeoutBox = UiFactory.MakeTextBox(_theme, "7.5", 80);
             _maxCatchTimeoutBox = UiFactory.MakeTextBox(_theme, "90", 80);
             _dimWatchdogCheck = UiFactory.MakeToggle(_theme, "Enabled", true);
             _castWaitBox = UiFactory.MakeTextBox(_theme, "2.2", 80);
-            _refreshRodCheck = UiFactory.MakeToggle(_theme, "Enabled", false);
-            _refreshDelayBox = UiFactory.MakeTextBox(_theme, "0.45", 80);
-            _autoZoomCheck = UiFactory.MakeToggle(_theme, "Enabled", false);
 
             castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Auto-Cast", "Automatically holds left-click to cast whenever returning to IDLE.", _autoCastCheck));
             castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Cast Hold Duration (seconds)", "Short casts use this duration. Longer casts can release early when the charge meter is detected.", _castHoldBox));
             castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Post-Catch Animation Delay (seconds)", "Pause after catching a fish so Fisch's catch popup finishes before next cast (recommended 1.5-2.0s).", _postCatchDelayBox));
             castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "No-Dim / No-Bar Recast Watchdog (seconds)", "Auto-recasts if screen doesn't dim and no bar appears after cast (default 7.5s).", _noBiteTimeoutBox));
-            castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Screen-Dimming Watchdog & Boost", "Detects >=10% screen dimming after cast to immediately boost bar lock.", _dimWatchdogCheck));
+            castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Screen-Dimming Watchdog & Boost", "Detects >=12% screen dimming after cast to immediately boost bar lock.", _dimWatchdogCheck));
             castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Max Catch Safety Timeout (seconds)", "Hard safety limit so the macro can never get permanently stuck holding mouse (default 90s).", _maxCatchTimeoutBox));
             castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Bobber Settle / Click-Shake Wait (seconds)", "Buffer for bobber landing before shaking starts (recommended 1.8-2.5s).", _castWaitBox));
-            castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Refresh Rod Before Cast (Key 2 -> 1)", "Swaps to slot 2 then back to slot 1 to unstick bugged rod animations.", _refreshRodCheck));
-            castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Refresh Rod Delay (seconds)", "Pause between pressing 2 and 1 (0.4-0.6s).", _refreshDelayBox));
-            castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Auto Zoom-In on Start", "Zooms camera in once when starting macro so sky/water glare stays out of the bar.", _autoZoomCheck));
 
             castAdv.Children.Add(new Border { Height = 1, Background = _theme.BorderSubtle, Margin = new Thickness(0, 6, 0, 8) });
 
@@ -1370,22 +1455,26 @@ namespace FischMacro
 
             _hkStartBox = UiFactory.MakeTextBox(_theme, "F6", 80);
             _hkOverlayBox = UiFactory.MakeTextBox(_theme, "F8", 80);
-            _hkFreezeBox = UiFactory.MakeTextBox(_theme, "F9", 80);
-            _hkEmergencyBox = UiFactory.MakeTextBox(_theme, "F12", 80);
+            _hkFreezeBox = UiFactory.MakeTextBox(_theme, "F7", 80);
+            _hkEmergencyBox = UiFactory.MakeTextBox(_theme, "End", 80);
 
             castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Start / Stop Hotkey", "Starts or stops the macro globally (default F6).", _hkStartBox));
             castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Align Box Overlay Hotkey", "Shows/hides the Red Fish Area & Blue Shake Area boxes (default F8).", _hkOverlayBox));
-            castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Freeze & Grab Bar Hotkey", "Freezes screen to crop the bar into Color Lab (default F9).", _hkFreezeBox));
-            castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Emergency Stop Hotkey", "Instantly halts macro and releases left mouse button (default F12).", _hkEmergencyBox));
+            castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Freeze & Grab Bar Hotkey", "Freezes screen to crop the bar into Color Lab (default F7 — avoids Roblox F9 console).", _hkFreezeBox));
+            castAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Emergency Stop Hotkey", "Instantly halts macro and releases left mouse button (default End — avoids Roblox F12 video).", _hkEmergencyBox));
 
-            var castBtns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
-            var saveCastBtn = UiFactory.MakeButton(_theme, "Save Cast, Shake & Hotkeys", _theme.GreenBg, _theme.Green, (s, e) => SaveGlobalSettingsFromUi("Cast, Shake & Hotkey settings saved."));
+            var castBtns = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 6, 0, 0) };
+            var saveCastBtn = UiFactory.MakeButton(_theme, "Save Cast, Shake & Hotkeys", _theme.GreenBg, _theme.Green, (s, e) => SaveCastShakeHotkeysFromUi());
             saveCastBtn.BorderBrush = _theme.Green;
-            saveCastBtn.Margin = new Thickness(0, 0, 8, 0);
+            saveCastBtn.Margin = new Thickness(0, 0, 8, 4);
             castBtns.Children.Add(saveCastBtn);
 
             var resetAreaBtn = UiFactory.MakeButton(_theme, "Reset Box Areas to Screen", _theme.BgElevated, _theme.TextPrimary, OnResetAreasClick);
+            resetAreaBtn.Margin = new Thickness(0, 0, 10, 4);
             castBtns.Children.Add(resetAreaBtn);
+
+            _castSaveFeedbackText = new TextBlock { Foreground = _theme.Green, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 4) };
+            castBtns.Children.Add(_castSaveFeedbackText);
             castAdv.Children.Add(castBtns);
 
             stack.Children.Add(MakeCollapsibleCard("Cast Timing, Post-Catch Delay, Watchdog, Shake & Hotkeys",
@@ -1421,7 +1510,7 @@ namespace FischMacro
             _kpBox = UiFactory.MakeTextBox(_theme, "1.45", 80);
             _kdBox = UiFactory.MakeTextBox(_theme, "0.28", 80);
             _dSmoothBox = UiFactory.MakeTextBox(_theme, "0.50", 80);
-            _deadzoneBox = UiFactory.MakeTextBox(_theme, "1.8", 80);
+            _deadzoneBox = UiFactory.MakeTextBox(_theme, "2.0", 80);
             _minSwitchMsBox = UiFactory.MakeTextBox(_theme, "75", 80);
             _pdClampBox = UiFactory.MakeTextBox(_theme, "45.0", 80);
             _boundaryBox = UiFactory.MakeTextBox(_theme, "0.50", 80);
@@ -1440,11 +1529,15 @@ namespace FischMacro
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Min Control Bar Pixels", "Minimum slider-box pixels to confirm bar presence (default 28).", _minBoxPxBox));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Target Lost Cooldown (seconds)", "How long the fish line stays gone before catch finishes (1.0-1.4s).", _lostCooldownBox));
 
-            var savePdBtn = UiFactory.MakeButton(_theme, "Save Global Tracking & PD", _theme.GreenBg, _theme.Green, (s, e) => SaveGlobalSettingsFromUi("Global Tracking & PD settings saved for all rods."));
+            var pdBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 6, 0, 0) };
+            var savePdBtn = UiFactory.MakeButton(_theme, "Save Global Tracking & PD", _theme.GreenBg, _theme.Green, (s, e) => SaveGlobalPdFromUi());
             savePdBtn.BorderBrush = _theme.Green;
-            savePdBtn.HorizontalAlignment = HorizontalAlignment.Left;
-            savePdBtn.Margin = new Thickness(0, 6, 0, 0);
-            pdAdv.Children.Add(savePdBtn);
+            savePdBtn.Margin = new Thickness(0, 0, 10, 0);
+            pdBtns.Children.Add(savePdBtn);
+
+            _pdSaveFeedbackText = new TextBlock { Foreground = _theme.Green, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
+            pdBtns.Children.Add(_pdSaveFeedbackText);
+            pdAdv.Children.Add(pdBtns);
 
             stack.Children.Add(MakeCollapsibleCard("Global Tracking (All Custom UIs) & PD Controller",
                 "Global Scan FPS, Universal Gradient/Slash/Edge-Clip Tracking, Tolerance Boost, and PD physics.", pdAdv, false, out _advPdSummaryText));
@@ -1464,13 +1557,15 @@ namespace FischMacro
                 Text = title,
                 Foreground = _theme.TextPrimary,
                 FontWeight = FontWeights.SemiBold,
-                FontSize = 13
+                FontSize = 13,
+                TextTrimming = TextTrimming.CharacterEllipsis
             });
             left.Children.Add(new TextBlock
             {
                 Text = subtitle,
                 Foreground = _theme.TextMuted,
                 FontSize = 11,
+                TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(0, 2, 0, 0)
             });
             Grid.SetColumn(left, 0);
@@ -1527,23 +1622,15 @@ namespace FischMacro
             parent.Children.Add(sp);
         }
 
-        private void AddProfileColorField(Grid grid, int row, int col, string label, out TextBox hexBox)
+        private void AddProfileColorField(Grid grid, int row, int col, string label, out TextBox hexBox, bool allowNone)
         {
-            var sp = BuildCompactColorPickerRow(label, out hexBox, () => RenderBarPreviewCanvas());
+            var sp = BuildCompactColorPickerRow(label, out hexBox, null, allowNone);
             Grid.SetRow(sp, row);
             Grid.SetColumn(sp, col);
             grid.Children.Add(sp);
         }
 
-        private void AddLabColorField(Grid grid, int row, int col, string label, out TextBox hexBox)
-        {
-            var sp = BuildCompactColorPickerRow(label, out hexBox, () => RunLiveLabTrackerTest());
-            Grid.SetRow(sp, row);
-            Grid.SetColumn(sp, col);
-            grid.Children.Add(sp);
-        }
-
-        private DockPanel BuildCompactColorPickerRow(string label, out TextBox hexBox, Action onColorChanged)
+        private DockPanel BuildCompactColorPickerRow(string label, out TextBox hexBox, Action onColorChanged, bool allowNone)
         {
             var dp = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
             var lbl = new TextBlock
@@ -1551,7 +1638,7 @@ namespace FischMacro
                 Text = label,
                 Foreground = _theme.TextSecondary,
                 FontSize = 11,
-                Width = 68,
+                Width = 62,
                 VerticalAlignment = VerticalAlignment.Center
             };
             DockPanel.SetDock(lbl, Dock.Left);
@@ -1571,7 +1658,7 @@ namespace FischMacro
             DockPanel.SetDock(sw, Dock.Left);
             dp.Children.Add(sw);
 
-            var tb = UiFactory.MakeTextBox(_theme, "None", double.NaN);
+            var tb = UiFactory.MakeTextBox(_theme, allowNone ? "None" : "#000000", double.NaN);
             tb.HorizontalAlignment = HorizontalAlignment.Stretch;
             tb.FontFamily = new System.Windows.Media.FontFamily("Consolas");
             tb.FontSize = 11;
@@ -1580,15 +1667,15 @@ namespace FischMacro
             {
                 string txt = (tb.Text ?? "").Trim();
                 bool isExplicitBlack = txt == "#000000" || txt == "000000";
-                int rgb = RodProfile.ParseHex(txt, 0);
+                int rgb = RodProfile.ParseHex(txt, -1);
                 sw.Background = isExplicitBlack
-                    ? MacroTheme.B(8, 8, 10)
-                    : (rgb > 0 ? MacroTheme.FromRgbInt(rgb) : _theme.BgElevated);
+                    ? MacroTheme.FromRgbInt(0, false)
+                    : (rgb > 0 ? MacroTheme.FromRgbInt(rgb, false) : _theme.BgElevated);
                 if (!_suppressUiEvents && onColorChanged != null) onColorChanged();
             };
 
-            var pickBtn = UiFactory.MakeButton(_theme, "Pick", _theme.BgElevated, _theme.Accent, (s, e) => LaunchScreenColorPicker(label, tb));
-            pickBtn.Padding = new Thickness(8, 3, 8, 3);
+            var pickBtn = UiFactory.MakeButton(_theme, "Pick", _theme.BgElevated, _theme.Accent, (s, e) => LaunchScreenColorPicker(label, tb, allowNone));
+            pickBtn.Padding = new Thickness(7, 3, 7, 3);
             pickBtn.FontSize = 10.5;
             pickBtn.Margin = new Thickness(5, 0, 0, 0);
             pickBtn.ToolTip = "Pick color directly with your mouse cursor (11x11 magnifier)";
@@ -1624,15 +1711,17 @@ namespace FischMacro
         {
             _cfg.ShakeMode = mode;
             _cfg.AutoShake = (mode != ShakeMode.NoShake);
-            if (_selectedRod != null)
-            {
-                _selectedRod.SkipShake = (mode == ShakeMode.NoShake);
-                UpsertUserRodOverride(_selectedRod);
-            }
             PersistAndApplyConfig();
             SyncControlsFromConfig();
-            LoadSelectedRodIntoEditor();
-            AppendLog("Shake mode set to " + mode + ".");
+            if (mode != ShakeMode.NoShake && _selectedRod != null && _selectedRod.SkipShake)
+            {
+                _quickFeedbackText.Text = "Global Shake set to " + mode + " (note: '" + _selectedRod.Name + "' has Rod Skip-Shake ON in Advanced).";
+                AppendLog("Global Shake mode set to " + mode + " (active rod '" + _selectedRod.Name + "' still has SkipShake=ON).");
+            }
+            else
+            {
+                AppendLog("Global Shake mode set to " + mode + ".");
+            }
         }
 
         private void ApplyQuickReelFeel(int level)
@@ -1669,7 +1758,7 @@ namespace FischMacro
             if (_selectedRod == null || _inModalDialog) return;
             var targetBox = isFishLine ? _profTargetHexBox : _profBox1HexBox;
             string label = isFishLine ? "Fish Line" : "Control Bar";
-            if (LaunchScreenColorPicker(label, targetBox))
+            if (LaunchScreenColorPicker(label, targetBox, false))
             {
                 if (isFishLine)
                     _selectedRod.TargetLineColor = RodProfile.ParseHex(targetBox.Text, _selectedRod.TargetLineColor);
@@ -1698,9 +1787,9 @@ namespace FischMacro
             return NativeMethods.CaptureScreenRegion(vl, vt, vw, vh);
         }
 
-        private bool LaunchScreenColorPicker(string slotLabel, TextBox targetHexBox)
+        private bool LaunchScreenColorPicker(string slotLabel, TextBox targetHexBox, bool allowNone = false)
         {
-            if (_inModalDialog) return false;
+            if (_inModalDialog || IsDisposed) return false;
             _inModalDialog = true;
             try
             {
@@ -1709,9 +1798,11 @@ namespace FischMacro
                 {
                     if (screen == null) return false;
                     var picker = new ScreenColorPickerWindow(screen, slotLabel, vl, vt);
-                    if (picker.ShowDialog() == true && picker.PickedRgb >= 0)
+                    bool? res = picker.ShowDialog();
+                    if (IsDisposed) return false;
+                    if (res == true && picker.PickedRgb >= 0)
                     {
-                        string hex = RodProfile.ToHex(picker.PickedRgb);
+                        string hex = RodProfile.ToHex(picker.PickedRgb, allowNone);
                         targetHexBox.Text = hex;
                         AppendLog("Picked " + slotLabel + " color via cursor: " + hex);
                         return true;
@@ -1720,7 +1811,7 @@ namespace FischMacro
             }
             catch (Exception ex)
             {
-                AppendLog("Color picker error: " + ex.Message);
+                if (!IsDisposed) AppendLog("Color picker error: " + ex.Message);
             }
             finally
             {
@@ -1775,10 +1866,32 @@ namespace FischMacro
         private void OnOptionalPanelToggleChanged(object sender, RoutedEventArgs e)
         {
             if (_suppressUiEvents) return;
+            bool wasLog = _cfg.ShowActivityLog;
+            bool wasMon = _cfg.ShowLivePreview;
             _cfg.ShowLivePreview = _showMonitorToggle.IsChecked == true;
             _cfg.ShowActivityLog = _showLogToggle.IsChecked == true;
             PersistAndApplyConfig();
             UpdateOptionalPanelsVisibility();
+            if (!wasLog && _cfg.ShowActivityLog) ReplayLogHistoryToBox();
+            if (!wasMon && _cfg.ShowLivePreview && _lastRenderedTelemetry != null)
+                RenderLiveTrackerCanvas(_lastRenderedTelemetry);
+        }
+
+        private void SyncQuickFeedbackSummary()
+        {
+            if (_quickFeedbackText == null) return;
+            string msg = string.Format(CultureInfo.InvariantCulture,
+                "Global Tracking ({0} FPS): {1}{2}",
+                _cfg.TargetFps,
+                _cfg.GlobalEnhancedTracking ? "Gradient + Slash + Dimming + Edge-Shield ON" : "Standard mode",
+                _cfg.GlobalToleranceBoost > 0 ? " · Tol +" + _cfg.GlobalToleranceBoost : "");
+            if (_cfg.AutoZoomIn)
+                msg += " · Auto-Zoom (I/O×" + _cfg.AutoZoomOutSteps + ")";
+            if (_cfg.RodSafeguard != RodSafeguardMode.Off)
+                msg += " · Rod Safeguard (Slot " + _cfg.RodHotbarSlot + ")";
+            if (_selectedRod != null && _selectedRod.SkipShake && _cfg.AutoShake && _cfg.ShakeMode != ShakeMode.NoShake)
+                msg += " · Rod Skip-Shake ON";
+            _quickFeedbackText.Text = msg;
         }
 
         private void SyncControlsFromConfig()
@@ -1794,7 +1907,7 @@ namespace FischMacro
                 int castIdx = _cfg.CastHoldSeconds <= 0.82 ? 0 : (_cfg.CastHoldSeconds >= 1.15 ? 2 : 1);
                 HighlightSegmentedPill(_castPowerPills, castIdx);
 
-                bool isNoShake = !_cfg.AutoShake || _cfg.ShakeMode == ShakeMode.NoShake || (_selectedRod != null && _selectedRod.SkipShake);
+                bool isNoShake = !_cfg.AutoShake || _cfg.ShakeMode == ShakeMode.NoShake;
                 int shakeIdx = isNoShake ? 0 : (_cfg.ShakeMode == ShakeMode.Navigation ? 1 : 2);
                 HighlightSegmentedPill(_shakeStylePills, shakeIdx);
 
@@ -1804,7 +1917,16 @@ namespace FischMacro
                 int wdIdx = _cfg.NoBiteRecastTimeoutSeconds <= 6.0 ? 0 : (_cfg.NoBiteRecastTimeoutSeconds >= 9.0 ? 2 : 1);
                 HighlightSegmentedPill(_watchdogPills, wdIdx);
 
-                // Sync Advanced fields
+                // Sync Safeguards (Expander 0)
+                _autoZoomCheck.IsChecked = _cfg.AutoZoomIn;
+                _zoomOutStepsBox.Text = _cfg.AutoZoomOutSteps.ToString(CultureInfo.InvariantCulture);
+                _rodSafeguardCombo.SelectedIndex = _cfg.RodSafeguard == RodSafeguardMode.Off ? 0
+                    : (_cfg.RodSafeguard == RodSafeguardMode.OnStuckOrNuke ? 1 : 2);
+                _rodSlotBox.Text = _cfg.RodHotbarSlot.ToString(CultureInfo.InvariantCulture);
+                _rodFailedCastsBox.Text = _cfg.RodSafeguardFailedCasts.ToString(CultureInfo.InvariantCulture);
+                _refreshDelayBox.Text = _cfg.RefreshRodDelaySeconds.ToString("0.00", CultureInfo.InvariantCulture);
+
+                // Sync Advanced fields (Expander 2)
                 _autoCastCheck.IsChecked = _cfg.AutoCast;
                 _castHoldBox.Text = _cfg.CastHoldSeconds.ToString("0.00", CultureInfo.InvariantCulture);
                 _postCatchDelayBox.Text = _cfg.PostCatchDelaySeconds.ToString("0.0", CultureInfo.InvariantCulture);
@@ -1812,9 +1934,6 @@ namespace FischMacro
                 _maxCatchTimeoutBox.Text = _cfg.MaxCatchTimeoutSeconds.ToString("0", CultureInfo.InvariantCulture);
                 _dimWatchdogCheck.IsChecked = _cfg.EnableScreenDimWatchdog;
                 _castWaitBox.Text = _cfg.CastWaitSeconds.ToString("0.0", CultureInfo.InvariantCulture);
-                _refreshRodCheck.IsChecked = _cfg.RefreshRod;
-                _refreshDelayBox.Text = _cfg.RefreshRodDelaySeconds.ToString("0.00", CultureInfo.InvariantCulture);
-                _autoZoomCheck.IsChecked = _cfg.AutoZoomIn;
 
                 _autoShakeCheck.IsChecked = _cfg.AutoShake;
                 _shakeModeCombo.SelectedIndex = _cfg.ShakeMode == ShakeMode.Navigation ? 0 : (_cfg.ShakeMode == ShakeMode.Click ? 1 : 2);
@@ -1848,6 +1967,16 @@ namespace FischMacro
                 _minBoxPxBox.Text = _cfg.MinBoxPixelsToStart.ToString(CultureInfo.InvariantCulture);
                 _lostCooldownBox.Text = _cfg.TargetLostCooldownSeconds.ToString("0.00", CultureInfo.InvariantCulture);
 
+                if (_advSafeguardSummaryText != null)
+                {
+                    string zoomSum = _cfg.AutoZoomIn ? ("Zoom ON (I/O×" + _cfg.AutoZoomOutSteps + ")") : "Zoom OFF";
+                    string rodSum = _cfg.RodSafeguard == RodSafeguardMode.Off
+                        ? "Rod Recovery OFF"
+                        : (_cfg.RodSafeguard == RodSafeguardMode.OnStuckOrNuke
+                            ? string.Format(CultureInfo.InvariantCulture, "Rod Slot {0} (Stuck/Nuke ×{1})", _cfg.RodHotbarSlot, _cfg.RodSafeguardFailedCasts)
+                            : string.Format(CultureInfo.InvariantCulture, "Rod Slot {0} (Every Cast)", _cfg.RodHotbarSlot));
+                    _advSafeguardSummaryText.Text = zoomSum + " · " + rodSum;
+                }
                 if (_advCastSummaryText != null)
                 {
                     _advCastSummaryText.Text = string.Format(CultureInfo.InvariantCulture,
@@ -1864,14 +1993,7 @@ namespace FischMacro
                         _cfg.GlobalToleranceBoost,
                         _cfg.Kp);
                 }
-                if (_quickFeedbackText != null)
-                {
-                    _quickFeedbackText.Text = string.Format(CultureInfo.InvariantCulture,
-                        "Global Tracking ({0} FPS): {1}{2}",
-                        _cfg.TargetFps,
-                        _cfg.GlobalEnhancedTracking ? "Gradient + Slash + Dimming + Edge-Shield ON" : "Standard mode",
-                        _cfg.GlobalToleranceBoost > 0 ? " · Tol +" + _cfg.GlobalToleranceBoost : "");
-                }
+                SyncQuickFeedbackSummary();
             }
             finally
             {
@@ -1896,15 +2018,33 @@ namespace FischMacro
                     : _selectedRod.Description;
                 _rodDescriptionText.ToolTip = _rodDescriptionText.Text;
 
-                _profTargetHexBox.Text = _selectedRod.TargetLineColor == 0 ? "#000000" : RodProfile.ToHex(_selectedRod.TargetLineColor);
-                _profBox1HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor1);
-                _profBox2HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor2);
-                _profBox3HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor3);
-                _profTrackHexBox.Text = RodProfile.ToHex(_selectedRod.TrackColor);
+                bool canReset = !_selectedRod.IsUserCreated;
+                string resetTip = canReset
+                    ? "Restore built-in colors & settings for this rod"
+                    : "Custom [Mine] rods have no built-in default (use Delete in Color Lab)";
+                if (_resetRodQuickBtn != null)
+                {
+                    _resetRodQuickBtn.IsEnabled = canReset;
+                    _resetRodQuickBtn.Opacity = canReset ? 1.0 : 0.45;
+                    _resetRodQuickBtn.ToolTip = resetTip;
+                }
+                if (_resetRodAdvBtn != null)
+                {
+                    _resetRodAdvBtn.IsEnabled = canReset;
+                    _resetRodAdvBtn.Opacity = canReset ? 1.0 : 0.45;
+                    _resetRodAdvBtn.ToolTip = resetTip;
+                }
+
+                _profTargetHexBox.Text = RodProfile.ToHex(_selectedRod.TargetLineColor, false);
+                _profBox1HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor1, false);
+                _profBox2HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor2, true);
+                _profBox3HexBox.Text = RodProfile.ToHex(_selectedRod.BoxColor3, true);
+                _profTrackHexBox.Text = RodProfile.ToHex(_selectedRod.TrackColor, false);
 
                 _profTolTargetBox.Text = _selectedRod.TargetLineTolerance.ToString(CultureInfo.InvariantCulture);
                 _profTolBoxBox.Text = _selectedRod.BoxColorTolerance.ToString(CultureInfo.InvariantCulture);
                 int fps = _selectedRod.DetectionFps >= 15 ? _selectedRod.DetectionFps : _cfg.TargetFps;
+                int effFps = _cfg.GlobalOverrideFps ? Math.Max(_cfg.TargetFps, fps) : fps;
                 _profSpeedFpsBox.Text = fps.ToString(CultureInfo.InvariantCulture);
                 _profSkipShakeCheck.IsChecked = _selectedRod.SkipShake;
                 _profDimmingCheck.IsChecked = _selectedRod.AdaptiveDimming;
@@ -1913,14 +2053,15 @@ namespace FischMacro
 
                 if (_advRodSummaryText != null)
                 {
+                    string fpsNote = (_cfg.GlobalOverrideFps && effFps > fps)
+                        ? string.Format(CultureInfo.InvariantCulture, "{0} FPS (eff. {1})", fps, effFps)
+                        : string.Format(CultureInfo.InvariantCulture, "{0} FPS", fps);
                     _advRodSummaryText.Text = string.Format(CultureInfo.InvariantCulture,
-                        "{0} FPS · Line ±{1} · Bar ±{2}",
-                        fps, _selectedRod.TargetLineTolerance, _selectedRod.BoxColorTolerance);
+                        "{0} · Line ±{1} · Bar ±{2}",
+                        fpsNote, _selectedRod.TargetLineTolerance, _selectedRod.BoxColorTolerance);
                 }
 
-                bool isNoShake = !_cfg.AutoShake || _cfg.ShakeMode == ShakeMode.NoShake || _selectedRod.SkipShake;
-                int shakeIdx = isNoShake ? 0 : (_cfg.ShakeMode == ShakeMode.Navigation ? 1 : 2);
-                HighlightSegmentedPill(_shakeStylePills, shakeIdx);
+                SyncQuickFeedbackSummary();
             }
             finally
             {
@@ -1949,13 +2090,23 @@ namespace FischMacro
             _cfg.SelectedRodName = _selectedRod.Name;
             PersistAndApplyConfig();
             LoadSelectedRodIntoEditor();
-            _profSaveFeedbackText.Text = "Saved (" + _selectedRod.DetectionFps + " FPS)";
+            int effFps = _cfg.GlobalOverrideFps ? Math.Max(_cfg.TargetFps, _selectedRod.DetectionFps) : _selectedRod.DetectionFps;
+            _profSaveFeedbackText.Text = (_cfg.GlobalOverrideFps && effFps > _selectedRod.DetectionFps)
+                ? string.Format(CultureInfo.InvariantCulture, "Saved ({0} FPS; effective {1} FPS via Global Override)", _selectedRod.DetectionFps, effFps)
+                : string.Format(CultureInfo.InvariantCulture, "Saved ({0} FPS)", _selectedRod.DetectionFps);
             AppendLog("Rod profile '" + _selectedRod.Name + "' saved.");
         }
 
         private void OnResetInlineProfileClick(object sender, RoutedEventArgs e)
         {
             if (_selectedRod == null) return;
+            if (_selectedRod.IsUserCreated)
+            {
+                string msg = "Custom [Mine] rods have no built-in default (use Delete in Color Lab).";
+                if (_quickFeedbackText != null) _quickFeedbackText.Text = msg;
+                if (_profSaveFeedbackText != null) _profSaveFeedbackText.Text = msg;
+                return;
+            }
             string name = _selectedRod.Name;
             var builtIn = RodCatalog.GetBuiltInDefaultByName(name);
             if (_cfg.CustomRods != null)
@@ -1980,11 +2131,12 @@ namespace FischMacro
             if (w < 60) w = 420;
             if (h < 24) h = 40;
 
-            int trackRgb = _profTrackHexBox != null ? RodProfile.ParseHex(_profTrackHexBox.Text, _selectedRod.TrackColor) : _selectedRod.TrackColor;
-            int box1Rgb = _profBox1HexBox != null ? RodProfile.ParseHex(_profBox1HexBox.Text, _selectedRod.BoxColor1) : _selectedRod.BoxColor1;
-            int box2Rgb = _profBox2HexBox != null ? RodProfile.ParseHex(_profBox2HexBox.Text, _selectedRod.BoxColor2) : _selectedRod.BoxColor2;
-            int box3Rgb = _profBox3HexBox != null ? RodProfile.ParseHex(_profBox3HexBox.Text, _selectedRod.BoxColor3) : _selectedRod.BoxColor3;
-            int targetRgb = _profTargetHexBox != null ? RodProfile.ParseHex(_profTargetHexBox.Text, _selectedRod.TargetLineColor) : _selectedRod.TargetLineColor;
+            // Always render strictly from the persisted/active _selectedRod (never unsaved Tab 3 edits!)
+            int trackRgb = _selectedRod.TrackColor;
+            int box1Rgb = _selectedRod.BoxColor1;
+            int box2Rgb = _selectedRod.BoxColor2;
+            int box3Rgb = _selectedRod.BoxColor3;
+            int targetRgb = _selectedRod.TargetLineColor;
 
             double padX = 14;
             double trackW = Math.Max(40, w - padX * 2);
@@ -1997,7 +2149,7 @@ namespace FischMacro
                 Height = trackH,
                 RadiusX = 5,
                 RadiusY = 5,
-                Fill = MacroTheme.FromRgbInt(trackRgb),
+                Fill = MacroTheme.FromRgbInt(trackRgb, false),
                 Stroke = _theme.BorderStrong,
                 StrokeThickness = 1
             };
@@ -2025,7 +2177,7 @@ namespace FischMacro
             }
             else
             {
-                sliderBrush = MacroTheme.FromRgbInt(box1Rgb);
+                sliderBrush = MacroTheme.FromRgbInt(box1Rgb, false);
             }
 
             var sliderRect = new System.Windows.Shapes.Rectangle
@@ -2049,7 +2201,7 @@ namespace FischMacro
                 Height = trackH + 6,
                 RadiusX = 1.5,
                 RadiusY = 1.5,
-                Fill = MacroTheme.FromRgbInt(targetRgb),
+                Fill = MacroTheme.FromRgbInt(targetRgb, false),
                 Stroke = MacroTheme.B(255, 255, 255),
                 StrokeThickness = 0.5
             };
@@ -2060,12 +2212,12 @@ namespace FischMacro
             // Sync inline bar color legend swatches (0x000000 is pure black on rods like Onirifalx/Chrysalis!)
             if (_barLegendTrackSw != null)
             {
-                _barLegendTrackSw.Background = trackRgb > 0 ? MacroTheme.FromRgbInt(trackRgb) : MacroTheme.B(10, 10, 12);
-                _barLegendTrackTxt.Text = trackRgb > 0 ? RodProfile.ToHex(trackRgb) : "#000000";
-                _barLegendBoxSw.Background = box1Rgb > 0 ? MacroTheme.FromRgbInt(box1Rgb) : MacroTheme.B(10, 10, 12);
-                _barLegendBoxTxt.Text = box1Rgb > 0 ? RodProfile.ToHex(box1Rgb) : "#000000";
-                _barLegendTargetSw.Background = targetRgb > 0 ? MacroTheme.FromRgbInt(targetRgb) : MacroTheme.B(8, 8, 10);
-                _barLegendTargetTxt.Text = targetRgb > 0 ? RodProfile.ToHex(targetRgb) : "#000000";
+                _barLegendTrackSw.Background = MacroTheme.FromRgbInt(trackRgb, false);
+                _barLegendTrackTxt.Text = RodProfile.ToHex(trackRgb, false);
+                _barLegendBoxSw.Background = MacroTheme.FromRgbInt(box1Rgb, false);
+                _barLegendBoxTxt.Text = RodProfile.ToHex(box1Rgb, false);
+                _barLegendTargetSw.Background = MacroTheme.FromRgbInt(targetRgb, false);
+                _barLegendTargetTxt.Text = RodProfile.ToHex(targetRgb, false);
                 int rodFps = _selectedRod.DetectionFps >= 15 ? _selectedRod.DetectionFps : _cfg.TargetFps;
                 int effFps = _cfg.GlobalOverrideFps ? Math.Max(_cfg.TargetFps, rodFps) : rodFps;
                 _barLegendFpsTxt.Text = _cfg.GlobalOverrideFps && effFps > rodFps
@@ -2081,7 +2233,7 @@ namespace FischMacro
             {
                 if (bmp == null)
                 {
-                    _quickFeedbackText.Text = "Capture failed — check Red Box coordinates (press F8).";
+                    _quickFeedbackText.Text = "Capture failed — check Red Box coordinates (press " + _cfg.ToggleOverlayKey + ").";
                     return;
                 }
                 var t = new FishingTracker();
@@ -2097,11 +2249,15 @@ namespace FischMacro
 
         private async void OnTestCastClick(object sender, RoutedEventArgs e)
         {
+            if (_testCastBusy || _testZoomBusy) return;
             if (_engine.IsRunning)
             {
                 _quickFeedbackText.Text = "Stop macro first before running Test Cast.";
                 return;
             }
+            _testCastBusy = true;
+            if (_testCastBtn != null) _testCastBtn.IsEnabled = false;
+
             // Hand focus to Roblox right on the UI thread (owns foreground) before worker runs the hold!
             IntPtr hwnd = ResolveTargetRobloxHwnd();
             if (hwnd != IntPtr.Zero) NativeMethods.TryFocusWindow(hwnd);
@@ -2110,7 +2266,7 @@ namespace FischMacro
             try
             {
                 string msg = await Task.Run(() => _engine.PerformSingleTestCast());
-                if (!_disposed)
+                if (!IsDisposed)
                 {
                     _quickFeedbackText.Text = msg;
                     AppendLog("[Test Cast] " + msg);
@@ -2118,13 +2274,127 @@ namespace FischMacro
             }
             catch (Exception ex)
             {
-                if (!_disposed) _quickFeedbackText.Text = "Test Cast error: " + ex.Message;
+                if (!IsDisposed) _quickFeedbackText.Text = "Test Cast error: " + ex.Message;
+            }
+            finally
+            {
+                _testCastBusy = false;
+                if (!IsDisposed && _testCastBtn != null) _testCastBtn.IsEnabled = true;
             }
         }
 
-        private void SaveGlobalSettingsFromUi(string logMsg)
+        private async void OnTestZoomClick(object sender, RoutedEventArgs e)
+        {
+            if (_testZoomBusy || _testCastBusy) return;
+            if (_engine.IsRunning)
+            {
+                if (_safeguardFeedbackText != null)
+                {
+                    _safeguardFeedbackText.Foreground = _theme.Amber;
+                    _safeguardFeedbackText.Text = "Stop macro first before running Test Zoom.";
+                }
+                return;
+            }
+
+            // Apply currently typed Zoom-Out Steps so Test Zoom immediately previews the edited step count
+            _cfg.AutoZoomOutSteps = ParseI(_zoomOutStepsBox != null ? _zoomOutStepsBox.Text : "1", _cfg.AutoZoomOutSteps);
+            _cfg.Sanitize();
+            PersistAndApplyConfig();
+            if (_zoomOutStepsBox != null) _zoomOutStepsBox.Text = _cfg.AutoZoomOutSteps.ToString(CultureInfo.InvariantCulture);
+
+            _testZoomBusy = true;
+            if (_testZoomBtn != null) _testZoomBtn.IsEnabled = false;
+
+            IntPtr hwnd = ResolveTargetRobloxHwnd();
+            if (hwnd != IntPtr.Zero) NativeMethods.TryFocusWindow(hwnd);
+
+            if (_safeguardFeedbackText != null)
+            {
+                _safeguardFeedbackText.Foreground = _theme.TextSecondary;
+                _safeguardFeedbackText.Text = "Running Auto Zoom-In test in Roblox...";
+            }
+            try
+            {
+                string msg = await Task.Run(() => _engine.PerformManualZoomIn());
+                if (!IsDisposed)
+                {
+                    if (_safeguardFeedbackText != null)
+                    {
+                        _safeguardFeedbackText.Foreground = _theme.Green;
+                        _safeguardFeedbackText.Text = msg;
+                    }
+                    AppendLog("[Test Zoom] " + msg);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && _safeguardFeedbackText != null)
+                {
+                    _safeguardFeedbackText.Foreground = _theme.Red;
+                    _safeguardFeedbackText.Text = "Test Zoom error: " + ex.Message;
+                }
+            }
+            finally
+            {
+                _testZoomBusy = false;
+                if (!IsDisposed && _testZoomBtn != null) _testZoomBtn.IsEnabled = true;
+            }
+        }
+
+        private void SaveSafeguardsFromUi()
         {
             if (_suppressUiEvents) return;
+            _cfg.AutoZoomIn = _autoZoomCheck.IsChecked == true;
+            _cfg.AutoZoomOutSteps = ParseI(_zoomOutStepsBox.Text, _cfg.AutoZoomOutSteps);
+            _cfg.RodSafeguard = _rodSafeguardCombo.SelectedIndex == 0 ? RodSafeguardMode.Off
+                : (_rodSafeguardCombo.SelectedIndex == 2 ? RodSafeguardMode.BeforeEveryCast : RodSafeguardMode.OnStuckOrNuke);
+            _cfg.RodHotbarSlot = ParseI(_rodSlotBox.Text, _cfg.RodHotbarSlot);
+            _cfg.RodSafeguardFailedCasts = ParseI(_rodFailedCastsBox.Text, _cfg.RodSafeguardFailedCasts);
+            _cfg.RefreshRodDelaySeconds = ParseD(_refreshDelayBox.Text, _cfg.RefreshRodDelaySeconds);
+
+            _cfg.Sanitize();
+            PersistAndApplyConfig();
+            SyncControlsFromConfig();
+            if (_safeguardFeedbackText != null)
+            {
+                _safeguardFeedbackText.Foreground = _theme.Green;
+                _safeguardFeedbackText.Text = "Safeguards saved.";
+            }
+            AppendLog("Camera & Session Safeguards saved (" + (_advSafeguardSummaryText != null ? _advSafeguardSummaryText.Text : "") + ").");
+        }
+
+        private void SaveCastShakeHotkeysFromUi()
+        {
+            if (_suppressUiEvents) return;
+
+            string hkStart = string.IsNullOrWhiteSpace(_hkStartBox.Text) ? "F6" : _hkStartBox.Text.Trim();
+            string hkOverlay = string.IsNullOrWhiteSpace(_hkOverlayBox.Text) ? "F8" : _hkOverlayBox.Text.Trim();
+            string hkFreeze = string.IsNullOrWhiteSpace(_hkFreezeBox.Text) ? "F7" : _hkFreezeBox.Text.Trim();
+            string hkEmergency = string.IsNullOrWhiteSpace(_hkEmergencyBox.Text) ? "End" : _hkEmergencyBox.Text.Trim();
+
+            string[] names = { "Start/Stop", "Align Box", "Grab Bar", "Emergency Stop" };
+            string[] keys = { hkStart, hkOverlay, hkFreeze, hkEmergency };
+            var usedVks = new Dictionary<ushort, string>();
+            for (int i = 0; i < keys.Length; i++)
+            {
+                ushort vk = NativeMethods.CharToVk(keys[i]);
+                if (vk == 0)
+                {
+                    string err = "Invalid " + names[i] + " hotkey '" + keys[i] + "' (use F1-F12, End, Home, Insert, Pause, or A-Z/0-9).";
+                    if (_castSaveFeedbackText != null) { _castSaveFeedbackText.Foreground = _theme.Red; _castSaveFeedbackText.Text = err; }
+                    AppendLog(err);
+                    return;
+                }
+                string existing;
+                if (usedVks.TryGetValue(vk, out existing))
+                {
+                    string err = "Duplicate hotkey '" + keys[i] + "' shared by " + existing + " and " + names[i] + ".";
+                    if (_castSaveFeedbackText != null) { _castSaveFeedbackText.Foreground = _theme.Red; _castSaveFeedbackText.Text = err; }
+                    AppendLog(err);
+                    return;
+                }
+                usedVks[vk] = names[i];
+            }
 
             _cfg.AutoCast = _autoCastCheck.IsChecked == true;
             _cfg.CastHoldSeconds = ParseD(_castHoldBox.Text, _cfg.CastHoldSeconds);
@@ -2133,9 +2403,6 @@ namespace FischMacro
             _cfg.MaxCatchTimeoutSeconds = ParseD(_maxCatchTimeoutBox.Text, _cfg.MaxCatchTimeoutSeconds);
             _cfg.EnableScreenDimWatchdog = _dimWatchdogCheck.IsChecked == true;
             _cfg.CastWaitSeconds = ParseD(_castWaitBox.Text, _cfg.CastWaitSeconds);
-            _cfg.RefreshRod = _refreshRodCheck.IsChecked == true;
-            _cfg.RefreshRodDelaySeconds = ParseD(_refreshDelayBox.Text, _cfg.RefreshRodDelaySeconds);
-            _cfg.AutoZoomIn = _autoZoomCheck.IsChecked == true;
 
             _cfg.AutoShake = _autoShakeCheck.IsChecked == true;
             _cfg.ShakeMode = _shakeModeCombo.SelectedIndex == 0 ? ShakeMode.Navigation
@@ -2148,10 +2415,26 @@ namespace FischMacro
             _cfg.ShakeClickCount = ParseI(_shakeClicksBox.Text, _cfg.ShakeClickCount);
             _cfg.ShakeDuplicateOverrideMs = ParseI(_shakeDupBox.Text, _cfg.ShakeDuplicateOverrideMs);
 
-            _cfg.StartStopKey = string.IsNullOrWhiteSpace(_hkStartBox.Text) ? "F6" : _hkStartBox.Text.Trim().ToUpperInvariant();
-            _cfg.ToggleOverlayKey = string.IsNullOrWhiteSpace(_hkOverlayBox.Text) ? "F8" : _hkOverlayBox.Text.Trim().ToUpperInvariant();
-            _cfg.FreezeDetectKey = string.IsNullOrWhiteSpace(_hkFreezeBox.Text) ? "F9" : _hkFreezeBox.Text.Trim().ToUpperInvariant();
-            _cfg.EmergencyStopKey = string.IsNullOrWhiteSpace(_hkEmergencyBox.Text) ? "F12" : _hkEmergencyBox.Text.Trim().ToUpperInvariant();
+            _cfg.StartStopKey = hkStart;
+            _cfg.ToggleOverlayKey = hkOverlay;
+            _cfg.FreezeDetectKey = hkFreeze;
+            _cfg.EmergencyStopKey = hkEmergency;
+
+            _cfg.Sanitize();
+            PersistAndApplyConfig();
+            SyncControlsFromConfig();
+            UpdateHeaderHotkeyLabels();
+            if (_castSaveFeedbackText != null)
+            {
+                _castSaveFeedbackText.Foreground = _theme.Green;
+                _castSaveFeedbackText.Text = "Saved.";
+            }
+            AppendLog("Cast, Shake & Hotkey settings saved.");
+        }
+
+        private void SaveGlobalPdFromUi()
+        {
+            if (_suppressUiEvents) return;
 
             if (_globalFpsBox != null) _cfg.TargetFps = ParseI(_globalFpsBox.Text, _cfg.TargetFps);
             if (_globalOverrideFpsCheck != null) _cfg.GlobalOverrideFps = _globalOverrideFpsCheck.IsChecked == true;
@@ -2173,10 +2456,14 @@ namespace FischMacro
             _cfg.Sanitize();
             PersistAndApplyConfig();
             SyncControlsFromConfig();
-            UpdateHeaderHotkeyLabels();
+            LoadSelectedRodIntoEditor();
             RunLiveLabTrackerTest();
-            RenderBarPreviewCanvas();
-            if (!string.IsNullOrEmpty(logMsg)) AppendLog(logMsg);
+            if (_pdSaveFeedbackText != null)
+            {
+                _pdSaveFeedbackText.Foreground = _theme.Green;
+                _pdSaveFeedbackText.Text = "Saved.";
+            }
+            AppendLog("Global Tracking & PD settings saved for all rods.");
         }
 
         private void PersistAndApplyConfig()
@@ -2196,14 +2483,16 @@ namespace FischMacro
 
         private void OnManageCustomRodsClick(object sender, RoutedEventArgs e)
         {
-            if (_inModalDialog) return;
+            if (_inModalDialog || IsDisposed) return;
             _inModalDialog = true;
             try
             {
                 var dlg = new ManageCustomRodsWindow(_theme, _catalog, _cfg, _selectedRod != null ? _selectedRod.Name : "");
                 var owner = Window.GetWindow(this);
                 if (owner != null && owner.IsLoaded) dlg.Owner = owner;
-                if (dlg.ShowDialog() == true)
+                bool? ok = dlg.ShowDialog();
+                if (IsDisposed) return;
+                if (ok == true)
                 {
                     _cfg.FilterCustomUiRods = dlg.ResultFilterEnabled;
                     _cfg.VisibleCustomRodNames = dlg.ResultVisibleNames ?? new List<string>();
@@ -2216,7 +2505,7 @@ namespace FischMacro
             }
             catch (Exception ex)
             {
-                AppendLog("Manage Custom UI rods error: " + ex.Message);
+                if (!IsDisposed) AppendLog("Manage Custom UI rods error: " + ex.Message);
             }
             finally
             {
@@ -2356,17 +2645,20 @@ namespace FischMacro
         // =========================================================================
         private async void OnDetectRodOcrClick(object sender, RoutedEventArgs e)
         {
-            _ocrDetectBtn.IsEnabled = false;
+            if (_hotbarOcrBusy || IsDisposed) return;
+            _hotbarOcrBusy = true;
+            if (_ocrDetectBtn != null) _ocrDetectBtn.IsEnabled = false;
             _ocrStatusText.Text = "Scanning Roblox hotbar with Windows OCR...";
             try
             {
                 IntPtr hwnd = ResolveTargetRobloxHwnd();
                 var catSnapshot = _catalog.ToList();
                 var res = await Task.Run(() => RodOcrDetector.DetectRodFromScreenAsync(catSnapshot, hwnd));
-                if (_disposed) return;
+                if (IsDisposed) return;
 
-                _ocrStatusText.Text = res.StatusMessage;
-                AppendLog("[OCR] " + res.StatusMessage);
+                string msg = res != null && !string.IsNullOrEmpty(res.StatusMessage) ? res.StatusMessage : "OCR returned no result.";
+                _ocrStatusText.Text = msg;
+                AppendLog("[OCR] " + msg);
 
                 if (res != null && res.BestMatch != null && res.BestMatch.Rod != null)
                 {
@@ -2377,11 +2669,12 @@ namespace FischMacro
             }
             catch (Exception ex)
             {
-                if (!_disposed) _ocrStatusText.Text = "OCR failed: " + ex.Message;
+                if (!IsDisposed) _ocrStatusText.Text = "OCR failed: " + ex.Message;
             }
             finally
             {
-                if (!_disposed && _ocrDetectBtn != null) _ocrDetectBtn.IsEnabled = true;
+                _hotbarOcrBusy = false;
+                if (!IsDisposed && _ocrDetectBtn != null) _ocrDetectBtn.IsEnabled = true;
             }
         }
 
@@ -2409,7 +2702,7 @@ namespace FischMacro
 
         private void OnOpenImageToLabClick(object sender, RoutedEventArgs e)
         {
-            if (_inModalDialog) return;
+            if (_inModalDialog || IsDisposed) return;
             _inModalDialog = true;
             try
             {
@@ -2418,7 +2711,8 @@ namespace FischMacro
                     Title = "Select Fisch Fishing Bar Screenshot",
                     Filter = "Image Files (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp|All Files (*.*)|*.*"
                 };
-                if (dlg.ShowDialog() != true) return;
+                bool? ok = dlg.ShowDialog();
+                if (IsDisposed || ok != true) return;
 
                 // Load via bytes -> detached Bitmap so the file on disk is NEVER locked!
                 byte[] fileBytes = File.ReadAllBytes(dlg.FileName);
@@ -2430,7 +2724,7 @@ namespace FischMacro
             }
             catch (Exception ex)
             {
-                _labStatusText.Text = "Failed to open image: " + ex.Message;
+                if (!IsDisposed) _labStatusText.Text = "Failed to open image: " + ex.Message;
             }
             finally
             {
@@ -2440,7 +2734,7 @@ namespace FischMacro
 
         public void RunFreezeScreenCapture()
         {
-            if (_inModalDialog) return;
+            if (_inModalDialog || IsDisposed) return;
             _inModalDialog = true;
             try
             {
@@ -2449,18 +2743,28 @@ namespace FischMacro
                 {
                     if (screen == null) return;
                     var win = new FreezeCaptureWindow(screen, vl, vt);
-                    if (win.ShowDialog() == true && win.CroppedResult != null)
+                    bool? ok = win.ShowDialog();
+                    if (IsDisposed)
                     {
-                        var cropped = new Bitmap(win.CroppedResult);
-                        win.CroppedResult.Dispose();
+                        if (win.CroppedResult != null) win.CroppedResult.Dispose();
+                        return;
+                    }
+                    if (ok == true && win.CroppedResult != null)
+                    {
+                        // Transfer CroppedResult ownership directly (zero redundant Bitmap clone!)
+                        var cropped = win.CroppedResult;
                         SwitchTab(1);
                         LoadBitmapIntoColorLab(cropped, "Captured Bar");
+                    }
+                    else if (win.CroppedResult != null)
+                    {
+                        win.CroppedResult.Dispose();
                     }
                 }
             }
             catch (Exception ex)
             {
-                AppendLog("Freeze capture error: " + ex.Message);
+                if (!IsDisposed) AppendLog("Freeze capture error: " + ex.Message);
             }
             finally
             {
@@ -2513,7 +2817,7 @@ namespace FischMacro
             {
                 for (int i = 0; i < 9; i++)
                 {
-                    if (_disposed || generation != _labGeneration) return;
+                    if (IsDisposed || generation != _labGeneration) return;
                     var bmp = NativeMethods.CaptureScreenRegion(r.X, r.Y, r.Width, r.Height);
                     if (bmp == null) throw new InvalidOperationException("Capture failed.");
                     frames.Add(bmp);
@@ -2522,7 +2826,7 @@ namespace FischMacro
                 var cfg = _cfg.Clone();
                 var catalog = _engine.GetCatalog();
                 var result = await Task.Run(() => BarImageAnalyzer.SelectBurst(frames, catalog, cfg));
-                if (_disposed || generation != _labGeneration) return;
+                if (IsDisposed || generation != _labGeneration) return;
                 var source = frames[result.SourceIndex];
                 frames[result.SourceIndex] = null;
                 if (cfg.GlobalEnhancedTracking != _cfg.GlobalEnhancedTracking || cfg.GlobalToleranceBoost != _cfg.GlobalToleranceBoost ||
@@ -2532,7 +2836,7 @@ namespace FischMacro
             }
             catch (Exception ex)
             {
-                if (!_disposed && generation == _labGeneration)
+                if (!IsDisposed && generation == _labGeneration)
                 {
                     _labStatusText.Text = "Burst failed. " + ex.Message;
                     _labLiveTest = null;
@@ -2623,12 +2927,11 @@ namespace FischMacro
 
         private bool LabCanSave()
         {
-            if (_labSourceBitmap == null || _labAnalysis == null || !_labAnalysis.Success ||
-                _labLiveTest == null || !_labLiveTest.PassedNormal) return false;
+            if (_labSourceBitmap == null || _labLiveTest == null || !_labLiveTest.PassedNormal) return false;
             foreach (var box in new[] { _labTargetHexBox, _labTrackHexBox, _labBox1HexBox, _labBox2HexBox, _labBox3HexBox })
             {
-                string value = box.Text.Trim();
-                if (value.Equals("None", StringComparison.OrdinalIgnoreCase) &&
+                string value = (box.Text ?? "").Trim();
+                if ((value.Length == 0 || value.Equals("None", StringComparison.OrdinalIgnoreCase)) &&
                     (box == _labBox2HexBox || box == _labBox3HexBox)) continue;
                 if (value.StartsWith("#")) value = value.Substring(1);
                 if (value.Length != 6 || RodProfile.ParseHex(value, -1) < 0) return false;
@@ -2705,11 +3008,11 @@ namespace FischMacro
                         _labAnalysis.RecommendContrastFallback = r.UseContrastFallback;
                         _labAnalysis.DiagnosticNote = "Auto-selected palette · Line ±" + r.TargetLineTolerance + " · Bar ±" + r.BoxColorTolerance;
                     }
-                    _labTrackHexBox.Text = _labAnalysis.TrackColor > 0 ? RodProfile.ToHex(_labAnalysis.TrackColor) : "#000000";
-                    _labTargetHexBox.Text = _labAnalysis.TargetLineColor > 0 ? RodProfile.ToHex(_labAnalysis.TargetLineColor) : "#000000";
-                    _labBox1HexBox.Text = RodProfile.ToHex(_labAnalysis.BoxColor1);
-                    _labBox2HexBox.Text = RodProfile.ToHex(_labAnalysis.BoxColor2);
-                    _labBox3HexBox.Text = RodProfile.ToHex(_labAnalysis.BoxColor3);
+                    _labTrackHexBox.Text = RodProfile.ToHex(_labAnalysis.TrackColor, false);
+                    _labTargetHexBox.Text = RodProfile.ToHex(_labAnalysis.TargetLineColor, false);
+                    _labBox1HexBox.Text = RodProfile.ToHex(_labAnalysis.BoxColor1, false);
+                    _labBox2HexBox.Text = RodProfile.ToHex(_labAnalysis.BoxColor2, true);
+                    _labBox3HexBox.Text = RodProfile.ToHex(_labAnalysis.BoxColor3, true);
 
                     if (_labTolTargetBox != null) _labTolTargetBox.Text = _labAnalysis.SuggestedTargetTolerance.ToString(CultureInfo.InvariantCulture);
                     if (_labTolBoxBox != null) _labTolBoxBox.Text = _labAnalysis.SuggestedBoxTolerance.ToString(CultureInfo.InvariantCulture);
@@ -2746,7 +3049,8 @@ namespace FischMacro
             if (_labSourceBitmap == null || _labPreviewImage == null) return;
             if (_labEmptyStatePanel != null) _labEmptyStatePanel.Visibility = Visibility.Collapsed;
             bool showDim = _labDimPreviewToggle != null && _labDimPreviewToggle.IsChecked == true;
-            using (var annotated = BarImageAnalyzer.RenderAnnotatedPreview(_labSourceBitmap, _labAnalysis, _labLiveTest, showDim))
+            var draft = BuildLabDraftRodProfile();
+            using (var annotated = BarImageAnalyzer.RenderAnnotatedPreview(_labSourceBitmap, _labAnalysis, _labLiveTest, showDim, draft.TrackColor))
             {
                 _labPreviewImage.Source = FreezeCaptureWindow.BitmapToImageSource(annotated);
             }
@@ -2759,8 +3063,8 @@ namespace FischMacro
             int px = (int)Math.Round(pos.X * _labSourceBitmap.Width / _labPreviewImage.ActualWidth);
             int py = (int)Math.Round(pos.Y * _labSourceBitmap.Height / _labPreviewImage.ActualHeight);
             int rgb = BarImageAnalyzer.SamplePixelRgb(_labSourceBitmap, px, py);
-            string hex = rgb > 0 ? RodProfile.ToHex(rgb) : "#000000";
-            if (_labHoverSwatch != null) _labHoverSwatch.Background = MacroTheme.FromRgbInt(rgb);
+            string hex = RodProfile.ToHex(rgb, false);
+            if (_labHoverSwatch != null) _labHoverSwatch.Background = MacroTheme.FromRgbInt(rgb, false);
             if (_labHoverText != null) _labHoverText.Text = string.Format("({0},{1})  {2}", px, py, hex);
         }
 
@@ -2771,7 +3075,7 @@ namespace FischMacro
             int px = (int)Math.Round(pos.X * _labSourceBitmap.Width / _labPreviewImage.ActualWidth);
             int py = (int)Math.Round(pos.Y * _labSourceBitmap.Height / _labPreviewImage.ActualHeight);
             int rgb = BarImageAnalyzer.SamplePixelRgb(_labSourceBitmap, px, py);
-            string hex = rgb > 0 ? RodProfile.ToHex(rgb) : "#000000";
+            string hex = RodProfile.ToHex(rgb, false);
 
             switch (_eyedropperTargetCombo.SelectedIndex)
             {
@@ -2786,11 +3090,14 @@ namespace FischMacro
 
         private async void OnLabOcrImageClick(object sender, RoutedEventArgs e)
         {
+            if (_labOcrBusy || IsDisposed) return;
             if (_labSourceBitmap == null)
             {
                 _labStatusText.Text = "Load or paste an image first.";
                 return;
             }
+            _labOcrBusy = true;
+            if (_labOcrBtn != null) _labOcrBtn.IsEnabled = false;
             int generation = _labGeneration;
             _labStatusText.Text = "Running Windows OCR on image...";
             Bitmap copy = null;
@@ -2799,10 +3106,10 @@ namespace FischMacro
                 copy = new Bitmap(_labSourceBitmap);
                 var catSnapshot = _catalog.ToList();
                 var res = await Task.Run(() => RodOcrDetector.DetectRodFromBitmapAsync(copy, catSnapshot));
-                if (_disposed || generation != _labGeneration) return;
+                if (IsDisposed || generation != _labGeneration) return;
 
-                _labStatusText.Text = res.StatusMessage;
-                if (res.BestMatch != null && res.BestMatch.Rod != null)
+                _labStatusText.Text = res != null && !string.IsNullOrEmpty(res.StatusMessage) ? res.StatusMessage : "OCR returned no result.";
+                if (res != null && res.BestMatch != null && res.BestMatch.Rod != null)
                 {
                     _labNameBox.Text = res.BestMatch.DetectedRodName ?? res.BestMatch.Rod.Name;
                     _labDescBox.Text = res.BestMatch.Rod.Description;
@@ -2810,11 +3117,13 @@ namespace FischMacro
             }
             catch (Exception ex)
             {
-                if (!_disposed && generation == _labGeneration) _labStatusText.Text = "OCR error: " + ex.Message;
+                if (!IsDisposed && generation == _labGeneration) _labStatusText.Text = "OCR error: " + ex.Message;
             }
             finally
             {
                 if (copy != null) copy.Dispose();
+                _labOcrBusy = false;
+                if (!IsDisposed && _labOcrBtn != null) _labOcrBtn.IsEnabled = true;
             }
         }
 
@@ -2890,10 +3199,11 @@ namespace FischMacro
                 return;
             }
             string victim = _selectedRod.Name;
-            _cfg.CustomRods.RemoveAll(r => string.Equals(r.Name, victim, StringComparison.OrdinalIgnoreCase));
+            if (_cfg.CustomRods != null)
+                _cfg.CustomRods.RemoveAll(r => string.Equals(r.Name, victim, StringComparison.OrdinalIgnoreCase));
             _cfg.SelectedRodName = RodProfile.DefaultUiName;
             PersistAndApplyConfig();
-            SelectRodProfile(_catalog[0], false);
+            if (_catalog != null && _catalog.Count > 0) SelectRodProfile(_catalog[0], false);
             RefreshRodList();
             _labStatusText.Text = "Deleted custom rod '" + victim + "'.";
         }
@@ -2909,7 +3219,12 @@ namespace FischMacro
             }
             else
             {
-                if (_overlaysVisible) HideOverlays();
+                if (_testCastBusy || _testZoomBusy)
+                {
+                    AppendLog("Wait for the active Test Cast / Test Zoom action to finish before starting.");
+                    return;
+                }
+                if (_overlaysVisible) HideOverlays(true);
                 // Hand foreground focus directly to Roblox on the UI thread (clicking Start in FischMacro now focuses Roblox 100%!)
                 IntPtr hwnd = ResolveTargetRobloxHwnd();
                 if (hwnd != IntPtr.Zero) NativeMethods.TryFocusWindow(hwnd);
@@ -2919,7 +3234,7 @@ namespace FischMacro
 
         public void ToggleOverlays()
         {
-            if (_overlaysVisible) HideOverlays();
+            if (_overlaysVisible) HideOverlays(true);
             else ShowOverlays();
         }
 
@@ -2940,34 +3255,39 @@ namespace FischMacro
 
         private void OnAnyOverlayClosedExternally(object sender, EventArgs e)
         {
-            if (_overlaysVisible && !_disposed)
+            if (_overlaysVisible && !IsDisposed)
             {
-                HideOverlays();
+                HideOverlays(true);
             }
         }
 
-        private void HideOverlays()
+        private void HideOverlays(bool saveAndLog = true)
         {
             if (!_overlaysVisible) return;
             _overlaysVisible = false;
-            try
+            if (_fishOverlay != null)
             {
-                if (_fishOverlay != null)
+                try
                 {
                     _fishOverlay.Closed -= OnAnyOverlayClosedExternally;
-                    if (_fishOverlay.IsLoaded) _cfg.FishArea = _fishOverlay.GetPhysicalRect();
+                    if (saveAndLog && _fishOverlay.IsLoaded) _cfg.FishArea = _fishOverlay.GetPhysicalRect();
                     _fishOverlay.Close();
                 }
-                if (_shakeOverlay != null)
+                catch { }
+                _fishOverlay = null;
+            }
+            if (_shakeOverlay != null)
+            {
+                try
                 {
                     _shakeOverlay.Closed -= OnAnyOverlayClosedExternally;
-                    if (_shakeOverlay.IsLoaded) _cfg.ShakeArea = _shakeOverlay.GetPhysicalRect();
+                    if (saveAndLog && _shakeOverlay.IsLoaded) _cfg.ShakeArea = _shakeOverlay.GetPhysicalRect();
                     _shakeOverlay.Close();
                 }
+                catch { }
+                _shakeOverlay = null;
             }
-            catch { }
-            _fishOverlay = null;
-            _shakeOverlay = null;
+            if (!saveAndLog) return;
             _cfg.Sanitize();
             PersistAndApplyConfig();
             if (_overlayBtn != null) _overlayBtn.Content = "Align Box (" + _cfg.ToggleOverlayKey + ")";
@@ -2976,7 +3296,7 @@ namespace FischMacro
 
         private void OnResetAreasClick(object sender, RoutedEventArgs e)
         {
-            if (_overlaysVisible) HideOverlays();
+            if (_overlaysVisible) HideOverlays(true);
             var fresh = new MacroConfig();
             _cfg.FishArea = fresh.FishArea;
             _cfg.ShakeArea = fresh.ShakeArea;
@@ -2986,7 +3306,7 @@ namespace FischMacro
 
         private void OnHotkeyPollTick(object sender, EventArgs e)
         {
-            if (_disposed) return;
+            if (IsDisposed) return;
 
             bool startDown = IsKeyDown(_cfg.StartStopKey);
             bool overlayDown = IsKeyDown(_cfg.ToggleOverlayKey);
@@ -3004,7 +3324,7 @@ namespace FischMacro
             _prevFreezeDown = freezeDown;
             _prevEmergencyDown = emergencyDown;
 
-            // Emergency stop ALWAYS works (even inside modals or TextBoxes!)
+            // Emergency stop ALWAYS works (even inside modals, TextBoxes, or with modifier keys held!)
             if (emergencyPressed && _engine.IsRunning)
             {
                 _engine.Stop();
@@ -3014,6 +3334,13 @@ namespace FischMacro
 
             if (_inModalDialog) return;
             if (Keyboard.FocusedElement is TextBox) return;
+
+            // Ignore Shift/Ctrl/Alt chords (e.g., Alt+F8, Ctrl+F6) so system/IDE shortcuts never misfire!
+            bool anyModifierDown =
+                (NativeMethods.GetAsyncKeyState(0x10) & 0x8000) != 0 ||
+                (NativeMethods.GetAsyncKeyState(0x11) & 0x8000) != 0 ||
+                (NativeMethods.GetAsyncKeyState(0x12) & 0x8000) != 0;
+            if (anyModifierDown) return;
 
             if (startPressed) ToggleStartStop();
             if (overlayPressed) ToggleOverlays();
@@ -3028,47 +3355,62 @@ namespace FischMacro
         }
 
         // =========================================================================
-        // TELEMETRY & LOGGING
+        // TELEMETRY & LOGGING (COALESCED UI DISPATCH + BOUNDED LOG)
         // =========================================================================
         private void OnEngineTelemetry(MacroTelemetry t)
         {
-            if (_disposed || t == null) return;
+            if (IsDisposed || t == null) return;
+            Interlocked.Exchange(ref _pendingTelemetry, t);
+            if (Interlocked.Exchange(ref _telemetryScheduled, 1) != 0) return;
+
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                if (_disposed) return;
-                _statusBadgeText.Text = t.State.ToString().ToUpperInvariant();
-                if (t.State == MacroState.Fishing)
+                Interlocked.Exchange(ref _telemetryScheduled, 0);
+                if (IsDisposed) return;
+                var latest = Interlocked.Exchange(ref _pendingTelemetry, null);
+                if (latest != null)
                 {
-                    _statusBadge.Background = _theme.GreenBg;
-                    _statusBadge.BorderBrush = _theme.Green;
-                    _statusBadgeText.Foreground = _theme.Green;
+                    _lastRenderedTelemetry = latest;
+                    ApplyTelemetryToUi(latest);
                 }
-                else if (t.State == MacroState.Casting || t.State == MacroState.Shaking)
-                {
-                    _statusBadge.Background = _theme.AmberBg;
-                    _statusBadge.BorderBrush = _theme.Amber;
-                    _statusBadgeText.Foreground = _theme.Amber;
-                }
-                else if (t.State == MacroState.Idle)
-                {
-                    _statusBadge.Background = _theme.AccentBg;
-                    _statusBadge.BorderBrush = _theme.Accent;
-                    _statusBadgeText.Foreground = _theme.Accent;
-                }
-                else
-                {
-                    _statusBadge.Background = _theme.BgElevated;
-                    _statusBadge.BorderBrush = _theme.BorderStrong;
-                    _statusBadgeText.Foreground = _theme.TextSecondary;
-                }
+            }), DispatcherPriority.Background);
+        }
 
-                _fpsText.Text = t.ActualFps > 1 ? string.Format("{0:0} FPS", t.ActualFps) : "-- FPS";
-                if (t.ScanMs > 0) _fpsText.Text += string.Format(" · Scan {0:0.0} ms", t.ScanMs);
-                _headerDetailText.Text = t.StatusDetail ?? "";
+        private void ApplyTelemetryToUi(MacroTelemetry t)
+        {
+            if (IsDisposed || t == null || _statusBadgeText == null) return;
+            _statusBadgeText.Text = t.State.ToString().ToUpperInvariant();
+            if (t.State == MacroState.Fishing)
+            {
+                _statusBadge.Background = _theme.GreenBg;
+                _statusBadge.BorderBrush = _theme.Green;
+                _statusBadgeText.Foreground = _theme.Green;
+            }
+            else if (t.State == MacroState.Casting || t.State == MacroState.Shaking)
+            {
+                _statusBadge.Background = _theme.AmberBg;
+                _statusBadge.BorderBrush = _theme.Amber;
+                _statusBadgeText.Foreground = _theme.Amber;
+            }
+            else if (t.State == MacroState.Idle)
+            {
+                _statusBadge.Background = _theme.AccentBg;
+                _statusBadge.BorderBrush = _theme.Accent;
+                _statusBadgeText.Foreground = _theme.Accent;
+            }
+            else
+            {
+                _statusBadge.Background = _theme.BgElevated;
+                _statusBadge.BorderBrush = _theme.BorderStrong;
+                _statusBadgeText.Foreground = _theme.TextSecondary;
+            }
 
-                if (_cfg.ShowLivePreview)
-                    RenderLiveTrackerCanvas(t);
-            }));
+            _fpsText.Text = t.ActualFps > 1 ? string.Format("{0:0} FPS", t.ActualFps) : "-- FPS";
+            if (t.ScanMs > 0) _fpsText.Text += string.Format(" · Scan {0:0.0} ms", t.ScanMs);
+            _headerDetailText.Text = t.StatusDetail ?? "";
+
+            if (_cfg.ShowLivePreview)
+                RenderLiveTrackerCanvas(t);
         }
 
         private void RenderLiveTrackerCanvas(MacroTelemetry t)
@@ -3131,10 +3473,10 @@ namespace FischMacro
 
         private void OnEngineRunningChanged(bool running)
         {
-            if (_disposed) return;
+            if (IsDisposed) return;
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                if (_disposed) return;
+                if (IsDisposed) return;
                 UpdateHeaderHotkeyLabels();
             }));
         }
@@ -3147,17 +3489,29 @@ namespace FischMacro
             _startStopBtn.Background = running ? _theme.RedBg : _theme.GreenBg;
             _startStopBtn.Foreground = running ? _theme.Red : _theme.Green;
             _startStopBtn.BorderBrush = running ? _theme.Red : _theme.Green;
-            if (_overlayBtn != null && !_overlaysVisible)
-                _overlayBtn.Content = "Align Box (" + _cfg.ToggleOverlayKey + ")";
+            if (_overlayBtn != null)
+                _overlayBtn.Content = (_overlaysVisible ? "Lock Boxes (" : "Align Box (") + _cfg.ToggleOverlayKey + ")";
+            if (_freezeBtn != null)
+                _freezeBtn.Content = "Grab Bar (" + _cfg.FreezeDetectKey + ")";
+            if (!running && _headerDetailText != null && (_lastRenderedTelemetry == null || _lastRenderedTelemetry.State == MacroState.Stopped))
+            {
+                _headerDetailText.Text = "1) Choose Rod   2) Align Red Box (" + _cfg.ToggleOverlayKey + ")   3) Focus Roblox & Press " + _cfg.StartStopKey;
+            }
+            if (_labFreezeBtn != null)
+                _labFreezeBtn.Content = "Freeze & Crop (" + _cfg.FreezeDetectKey + ")";
+            if (_labSubtitleText != null)
+                _labSubtitleText.Text = "Align the red box with " + _cfg.ToggleOverlayKey + ". Use Burst while the fish moves to compare colors across nine frames.";
+            if (_labEmptyHintText != null)
+                _labEmptyHintText.Text = "Press " + _cfg.FreezeDetectKey + " mid-minigame, click Snap Red Box, or press Ctrl+V to paste a bar screenshot.";
         }
 
         private void OnEngineLog(string msg)
         {
+            if (IsDisposed) return;
             if (_externalLogger != null) _externalLogger(msg);
-            if (_disposed) return;
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                if (!_disposed) AppendLog(msg);
+                if (!IsDisposed) AppendLog(msg);
             }));
         }
 
@@ -3167,9 +3521,16 @@ namespace FischMacro
             string line = string.Format("[{0:HH:mm:ss}] {1}", DateTime.Now, msg);
             _logHistory.Add(line);
             if (_logHistory.Count > 120) _logHistory.RemoveAt(0);
-            if (_activityLogBox != null)
+            if (_activityLogBox != null && _cfg.ShowActivityLog)
             {
-                _activityLogBox.AppendText((_activityLogBox.Text.Length > 0 ? Environment.NewLine : "") + line);
+                if (_activityLogBox.LineCount > 150)
+                {
+                    _activityLogBox.Text = string.Join(Environment.NewLine, _logHistory);
+                }
+                else
+                {
+                    _activityLogBox.AppendText((_activityLogBox.Text.Length > 0 ? Environment.NewLine : "") + line);
+                }
                 _activityLogBox.ScrollToEnd();
             }
         }
@@ -3190,17 +3551,32 @@ namespace FischMacro
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             _engine.TelemetryUpdated -= OnEngineTelemetry;
             _engine.LogMessage -= OnEngineLog;
             _engine.RunningStateChanged -= OnEngineRunningChanged;
+
+            Action cleanupUi = () =>
+            {
+                try { this.PreviewKeyDown -= OnViewPreviewKeyDown; } catch { }
+                try
+                {
+                    _hotkeyTimer.Tick -= OnHotkeyPollTick;
+                    _hotkeyTimer.Stop();
+                }
+                catch { }
+                HideOverlays(false);
+                if (_labSourceBitmap != null) { _labSourceBitmap.Dispose(); _labSourceBitmap = null; }
+            };
+
             if (Dispatcher == null || Dispatcher.CheckAccess())
             {
-                _hotkeyTimer.Stop();
-                HideOverlays();
+                cleanupUi();
             }
-            if (_labSourceBitmap != null) { _labSourceBitmap.Dispose(); _labSourceBitmap = null; }
+            else if (!Dispatcher.HasShutdownStarted)
+            {
+                try { Dispatcher.BeginInvoke(cleanupUi); } catch { }
+            }
         }
 
         private static Bitmap BitmapSourceToDrawingBitmap(BitmapSource src)

@@ -89,11 +89,11 @@ namespace FischMacro
                 }
             }
 
-            // Bottom 24% centered 75% covers Roblox Fisch hotbar + equipped tool tooltip
+            // Bottom 24% centered 75% covers Roblox Fisch hotbar + equipped tool tooltip (clamped inside window)
             int cropX = left + (int)(width * 0.12);
             int cropY = top + (int)(height * 0.74);
-            int cropW = Math.Max(200, (int)(width * 0.76));
-            int cropH = Math.Max(80, (int)(height * 0.25));
+            int cropW = Math.Max(120, Math.Min(width - (cropX - left), (int)(width * 0.76)));
+            int cropH = Math.Max(40, Math.Min(height - (cropY - top), (int)(height * 0.25)));
 
             using (var bmp = NativeMethods.CaptureScreenRegion(cropX, cropY, cropW, cropH))
             {
@@ -126,31 +126,32 @@ namespace FischMacro
             try
             {
                 var allLines = new List<string>();
-                // Pass 1: Upscaled 2x normal image (best for crisp white-on-dark Roblox hotbar text)
+                // Upscale ONCE (aspect-preserving) and reuse for optional Pass 2 inverted grayscale
                 using (var up = UpscaleBitmap(source, 2.0))
                 {
                     var lines1 = await RunOcrPassAsync(engine, up).ConfigureAwait(false);
                     allLines.AddRange(lines1);
-                }
 
-                // Pass 2: Inverted high-contrast grayscale if Pass 1 found no match (helps colored/glowing rod names!)
-                var match = RodCatalog.MatchFromOcrLines(allLines, catalog);
-                if (match == null || match.Score < 0.85)
-                {
-                    using (var inv = CreateInvertedGrayscaleUpscaled(source, 2.0))
+                    var match = RodCatalog.MatchFromOcrLines(allLines, catalog);
+                    if (match == null || match.Score < 0.85)
                     {
-                        var lines2 = await RunOcrPassAsync(engine, inv).ConfigureAwait(false);
-                        allLines.AddRange(lines2);
+                        using (var inv = CreateInvertedGrayscaleFromUpscaled(up))
+                        {
+                            var lines2 = await RunOcrPassAsync(engine, inv).ConfigureAwait(false);
+                            allLines.AddRange(lines2);
+                        }
+                        match = RodCatalog.MatchFromOcrLines(allLines, catalog);
                     }
-                    match = RodCatalog.MatchFromOcrLines(allLines, catalog);
+
+                    result.RawLines = DedupeLines(allLines);
+                    result.BestMatch = match;
                 }
 
-                result.RawLines = DedupeLines(allLines);
-                result.BestMatch = match;
-                result.StatusMessage = match != null
-                    ? (match.MappedToDefaultUi
-                        ? string.Format("OCR: '{0}' detected -> using Default UI ({1:0}%)", match.DetectedRodName, match.Score * 100.0)
-                        : string.Format("OCR matched Custom UI: {0} ({1:0}% confidence)", match.Rod.Name, match.Score * 100.0))
+                var finalMatch = result.BestMatch;
+                result.StatusMessage = finalMatch != null
+                    ? (finalMatch.MappedToDefaultUi
+                        ? string.Format("OCR: '{0}' detected -> using Default UI ({1:0}%)", finalMatch.DetectedRodName, finalMatch.Score * 100.0)
+                        : string.Format("OCR matched Custom UI: {0} ({1:0}% confidence)", finalMatch.Rod.Name, finalMatch.Score * 100.0))
                     : (result.RawLines.Count > 0
                         ? "Text read (" + string.Join(" | ", result.RawLines.GetRange(0, Math.Min(3, result.RawLines.Count))) + ") — no matching Fisch rod found."
                         : "No rod name text detected in the hotbar area.");
@@ -201,8 +202,12 @@ namespace FischMacro
 
         private static Bitmap UpscaleBitmap(Bitmap src, double factor)
         {
-            int nw = Math.Min(2600, Math.Max(src.Width, (int)Math.Round(src.Width * factor)));
-            int nh = Math.Min(1200, Math.Max(src.Height, (int)Math.Round(src.Height * factor)));
+            // Uniform aspect-preserving scale so 1440p/4K crops are never stretched vertically
+            double maxDim = Math.Min(2600.0, (double)OcrEngine.MaxImageDimension);
+            double scale = Math.Min(factor, Math.Min(maxDim / Math.Max(1, src.Width), 1200.0 / Math.Max(1, src.Height)));
+            if (scale < 0.25) scale = 0.25;
+            int nw = Math.Max(1, (int)Math.Round(src.Width * scale));
+            int nh = Math.Max(1, (int)Math.Round(src.Height * scale));
             var dst = new Bitmap(nw, nh, PixelFormat.Format24bppRgb);
             using (var g = Graphics.FromImage(dst))
             {
@@ -212,27 +217,24 @@ namespace FischMacro
             return dst;
         }
 
-        private static Bitmap CreateInvertedGrayscaleUpscaled(Bitmap src, double factor)
+        private static Bitmap CreateInvertedGrayscaleFromUpscaled(Bitmap up)
         {
-            using (var up = UpscaleBitmap(src, factor))
+            var cm = new ColorMatrix(new[]
             {
-                var cm = new ColorMatrix(new[]
-                {
-                    new[] { -0.45f, -0.45f, -0.45f, 0f, 0f },
-                    new[] { -0.45f, -0.45f, -0.45f, 0f, 0f },
-                    new[] { -0.45f, -0.45f, -0.45f, 0f, 0f },
-                    new[] {  0f,     0f,     0f,    1f, 0f },
-                    new[] {  1.15f,  1.15f,  1.15f, 0f, 1f }
-                });
-                var dst = new Bitmap(up.Width, up.Height, PixelFormat.Format24bppRgb);
-                using (var g = Graphics.FromImage(dst))
-                using (var attrs = new ImageAttributes())
-                {
-                    attrs.SetColorMatrix(cm);
-                    g.DrawImage(up, new Rectangle(0, 0, dst.Width, dst.Height), 0, 0, up.Width, up.Height, GraphicsUnit.Pixel, attrs);
-                }
-                return dst;
+                new[] { -0.45f, -0.45f, -0.45f, 0f, 0f },
+                new[] { -0.45f, -0.45f, -0.45f, 0f, 0f },
+                new[] { -0.45f, -0.45f, -0.45f, 0f, 0f },
+                new[] {  0f,     0f,     0f,    1f, 0f },
+                new[] {  1.15f,  1.15f,  1.15f, 0f, 1f }
+            });
+            var dst = new Bitmap(up.Width, up.Height, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(dst))
+            using (var attrs = new ImageAttributes())
+            {
+                attrs.SetColorMatrix(cm);
+                g.DrawImage(up, new Rectangle(0, 0, dst.Width, dst.Height), 0, 0, up.Width, up.Height, GraphicsUnit.Pixel, attrs);
             }
+            return dst;
         }
 
         private static List<string> DedupeLines(List<string> raw)
@@ -251,9 +253,16 @@ namespace FischMacro
             var tcs = new TaskCompletionSource<T>();
             op.Completed = (info, status) =>
             {
-                if (status == AsyncStatus.Completed) tcs.TrySetResult(info.GetResults());
-                else if (status == AsyncStatus.Canceled) tcs.TrySetCanceled();
-                else tcs.TrySetException(info.ErrorCode ?? new Exception("WinRT async operation failed."));
+                try
+                {
+                    if (status == AsyncStatus.Completed) tcs.TrySetResult(info.GetResults());
+                    else if (status == AsyncStatus.Canceled) tcs.TrySetCanceled();
+                    else tcs.TrySetException(info.ErrorCode ?? new Exception("WinRT async operation failed."));
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
             };
             return tcs.Task;
         }

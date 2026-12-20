@@ -44,8 +44,17 @@ namespace FischMacro
         WhiteCluster
     }
 
+    public enum RodSafeguardMode
+    {
+        Off,
+        OnStuckOrNuke,
+        BeforeEveryCast
+    }
+
     public sealed class MacroConfig
     {
+        public const string AppVersion = "1.0.10";
+
         public int ConfigVersion { get; set; }
 
         // Window & Overlay geometry (auto-scaled on first run)
@@ -73,9 +82,13 @@ namespace FischMacro
         public double MaxCatchTimeoutSeconds { get; set; } // Hard safety cap so macro can never get permanently trapped in FISHING
         public double NoBiteRecastTimeoutSeconds { get; set; } // Fallback watchdog: recast if no screen dim & no bar after N sec
         public bool EnableScreenDimWatchdog { get; set; } // Monitor screen dimming after cast to boost bar lock & trigger clean recast
-        public bool RefreshRod { get; set; }
+        public bool RefreshRod { get; set; } // Legacy compatibility (mapped to RodSafeguard in v6)
         public double RefreshRodDelaySeconds { get; set; }
+        public RodSafeguardMode RodSafeguard { get; set; }
+        public int RodHotbarSlot { get; set; }
+        public int RodSafeguardFailedCasts { get; set; }
         public bool AutoZoomIn { get; set; }
+        public int AutoZoomOutSteps { get; set; }
 
         public bool AutoShake { get; set; }
         public ShakeMode ShakeMode { get; set; }
@@ -134,7 +147,7 @@ namespace FischMacro
                 Math.Max(300, (int)Math.Round(1588 * sx)),
                 Math.Max(200, (int)Math.Round(792 * sy)));
 
-            ConfigVersion = 5;
+            ConfigVersion = 6;
             AlwaysOnTop = true;
             DarkTheme = true;
             ShowLivePreview = false;
@@ -142,8 +155,8 @@ namespace FischMacro
 
             StartStopKey = "F6";
             ToggleOverlayKey = "F8";
-            FreezeDetectKey = "F9";
-            EmergencyStopKey = "F12";
+            FreezeDetectKey = "F7";
+            EmergencyStopKey = "End";
 
             SelectedRodName = RodProfile.DefaultUiName;
 
@@ -156,7 +169,11 @@ namespace FischMacro
             EnableScreenDimWatchdog = true;
             RefreshRod = false;
             RefreshRodDelaySeconds = 0.45;
+            RodSafeguard = RodSafeguardMode.OnStuckOrNuke;
+            RodHotbarSlot = 1;
+            RodSafeguardFailedCasts = 2;
             AutoZoomIn = false;
+            AutoZoomOutSteps = 1;
 
             AutoShake = true;
             ShakeMode = ShakeMode.Navigation;
@@ -205,10 +222,10 @@ namespace FischMacro
             ShakeArea.Width = ClampInt(ShakeArea.Width, 30, Math.Min(8192, vw));
             ShakeArea.Height = ClampInt(ShakeArea.Height, 30, Math.Min(4320, vh));
 
-            if (string.IsNullOrWhiteSpace(StartStopKey)) StartStopKey = "F6";
-            if (string.IsNullOrWhiteSpace(ToggleOverlayKey)) ToggleOverlayKey = "F8";
-            if (string.IsNullOrWhiteSpace(FreezeDetectKey)) FreezeDetectKey = "F9";
-            if (string.IsNullOrWhiteSpace(EmergencyStopKey)) EmergencyStopKey = "F12";
+            if (string.IsNullOrWhiteSpace(StartStopKey) || NativeMethods.CharToVk(StartStopKey) == 0) StartStopKey = "F6";
+            if (string.IsNullOrWhiteSpace(ToggleOverlayKey) || NativeMethods.CharToVk(ToggleOverlayKey) == 0) ToggleOverlayKey = "F8";
+            if (string.IsNullOrWhiteSpace(FreezeDetectKey) || NativeMethods.CharToVk(FreezeDetectKey) == 0) FreezeDetectKey = "F7";
+            if (string.IsNullOrWhiteSpace(EmergencyStopKey) || NativeMethods.CharToVk(EmergencyStopKey) == 0) EmergencyStopKey = "End";
             if (string.IsNullOrWhiteSpace(SelectedRodName) ||
                 string.Equals(SelectedRodName, "Default (Standard Bar)", StringComparison.OrdinalIgnoreCase))
                 SelectedRodName = RodProfile.DefaultUiName;
@@ -228,6 +245,12 @@ namespace FischMacro
                 ? 7.5
                 : ClampDouble(NoBiteRecastTimeoutSeconds, 3.0, 25.0);
             RefreshRodDelaySeconds = ClampDouble(RefreshRodDelaySeconds, 0.1, 3.0);
+            if (!Enum.IsDefined(typeof(RodSafeguardMode), RodSafeguard))
+                RodSafeguard = RodSafeguardMode.OnStuckOrNuke;
+            RodHotbarSlot = ClampInt(RodHotbarSlot, 1, 9);
+            RodSafeguardFailedCasts = ClampInt(RodSafeguardFailedCasts, 1, 6);
+            AutoZoomOutSteps = ClampInt(AutoZoomOutSteps, 1, 5);
+            RefreshRod = (RodSafeguard == RodSafeguardMode.BeforeEveryCast);
             EnterSpamDelaySeconds = ClampDouble(EnterSpamDelaySeconds, 0.04, 1.0);
             NavigationRecastTimeoutSeconds = ClampDouble(NavigationRecastTimeoutSeconds, 3.0, 25.0);
             ShakeClickDelayMs = ClampInt(ShakeClickDelayMs, 10, 1000);
@@ -420,7 +443,22 @@ namespace FischMacro
                         }
                     }
                 }
-                ConfigVersion = 5;
+            }
+
+            if (ConfigVersion < 6)
+            {
+                // Migrate legacy F9 (Roblox Dev Console) & F12 (Roblox Video Record) defaults cleanly
+                if (string.Equals(FreezeDetectKey, "F9", StringComparison.OrdinalIgnoreCase))
+                    FreezeDetectKey = "F7";
+                if (string.Equals(EmergencyStopKey, "F12", StringComparison.OrdinalIgnoreCase))
+                    EmergencyStopKey = "End";
+
+                // Migrate legacy RefreshRod bool into structured RodSafeguard without losing user intent
+                RodSafeguard = RefreshRod ? RodSafeguardMode.BeforeEveryCast : RodSafeguardMode.OnStuckOrNuke;
+                if (RodHotbarSlot <= 0) RodHotbarSlot = 1;
+                if (RodSafeguardFailedCasts <= 0) RodSafeguardFailedCasts = 2;
+                if (AutoZoomOutSteps <= 0) AutoZoomOutSteps = 1;
+                ConfigVersion = 6;
             }
         }
 

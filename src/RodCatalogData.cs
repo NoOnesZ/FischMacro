@@ -154,5 +154,10 @@ namespace FischMacro
             }
             return list.AsReadOnly();
         }
+
+        public static IReadOnlyList<string> GetStandardRodNames()
+        {
+            return System.Array.AsReadOnly(StandardRodNames);
+        }
     }
 }

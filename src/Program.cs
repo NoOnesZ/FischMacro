@@ -3,7 +3,6 @@ using System;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
 
 namespace FischMacro
 {
@@ -14,7 +13,10 @@ namespace FischMacro
         {
             NativeMethods.EnablePerMonitorDpiAwareness();
 
-            var app = new Application();
+            var app = new Application
+            {
+                ShutdownMode = ShutdownMode.OnMainWindowClose
+            };
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
             string cfgPath = Path.Combine(exeDir, "fischmacro-config.json");
             var cfg = MacroConfig.Load(cfgPath);
@@ -28,21 +30,21 @@ namespace FischMacro
                 () => NativeMethods.FindRobloxWindow(),
                 null);
 
-            int sw, sh;
-            NativeMethods.GetPrimaryScreenSize(out sw, out sh);
-            double winW = 980;
-            double winH = 770;
+            // Use WPF WorkArea (already in 96-DPI DIPs & taskbar-aware) so high-DPI monitors never spawn off-screen!
+            var wa = SystemParameters.WorkArea;
+            double winW = Math.Min(980, Math.Max(680, wa.Width - 32));
+            double winH = Math.Min(770, Math.Max(520, wa.Height - 32));
             var win = new Window
             {
                 Title = "FischMacro — Smart Roblox Fisch Macro",
                 Width = winW,
                 Height = winH,
-                MinWidth = 860,
-                MinHeight = 620,
+                MinWidth = Math.Min(860, winW),
+                MinHeight = Math.Min(620, winH),
                 Topmost = cfg.AlwaysOnTop,
                 WindowStartupLocation = WindowStartupLocation.Manual,
-                Left = Math.Max(16, (sw / 1.0) - winW - 24),
-                Top = Math.Max(16, (sh - winH) * 0.14),
+                Left = wa.Left + Math.Max(16, wa.Width - winW - 24),
+                Top = wa.Top + Math.Max(16, (wa.Height - winH) * 0.14),
                 Background = theme.BgCanvas
             };
 
@@ -83,7 +85,7 @@ namespace FischMacro
             };
             var verText = new TextBlock
             {
-                Text = "v1.0.9-center.1",
+                Text = "v" + MacroConfig.AppVersion,
                 Foreground = theme.Accent,
                 FontWeight = FontWeights.SemiBold,
                 FontSize = 10.5

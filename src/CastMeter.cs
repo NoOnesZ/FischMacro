@@ -2,7 +2,7 @@ using System;
 
 namespace FischMacro
 {
-    internal sealed class CastMeter
+    public sealed class CastMeter
     {
         private int previousX;
         private int previousTop;
@@ -17,22 +17,44 @@ namespace FischMacro
 
         public bool IsReady(byte[] buffer, int stride, int bpp, int width, int height, int viewportHeight)
         {
+            if (buffer == null || width < 16 || height < 24 || bpp < 3 || stride < width * bpp || viewportHeight < 100)
+                return false;
+            int requiredBytes = (height - 1) * stride + width * bpp;
+            if (buffer.Length < requiredBytes) return false;
+
             int railMin = Math.Max(24, viewportHeight * 8 / 100);
-            int railMax = viewportHeight * 14 / 100;
+            int railMax = Math.Max(railMin + 4, viewportHeight * 14 / 100);
             int gapMin = Math.Max(3, viewportHeight * 4 / 1080);
             int gapMax = Math.Max(gapMin, viewportHeight * 7 / 1080);
+            if (width <= gapMax + 1) return false;
+
+            // Precompute column rail counts so empty columns skip the inner gap loop completely (~4x faster)
+            int[] colRailHits = new int[width];
+            int minRailSamples = Math.Max(6, railMin / 2);
+            for (int y = 0; y < height; y += 2)
+            {
+                int row = y * stride;
+                for (int x = 0; x < width; x++)
+                {
+                    if (IsRail(buffer, row + x * bpp)) colRailHits[x]++;
+                }
+            }
+
             int bestX = 0, bestTop = 0, bestHeight = 0;
             double bestFill = 0, bestScore = 0;
             for (int x = 0; x < width - gapMax; x++)
             {
+                if (colRailHits[x] < minRailSamples) continue;
                 for (int gap = gapMin; gap <= gapMax; gap++)
                 {
+                    if (colRailHits[x + gap] < minRailSamples) continue;
                     int top = -1, filled = 0, fillStart = -1, minSampleY = 0;
                     int center = x + gap / 2;
-                    for (int y = 0; y <= height; y += 2)
+                    for (int y = 0; y < height + 2; y += 2)
                     {
-                        int row = y * stride;
-                        if (y < height && IsRail(buffer, row + x * bpp) && IsRail(buffer, row + (x + gap) * bpp))
+                        bool inBounds = y < height;
+                        int row = inBounds ? y * stride : 0;
+                        if (inBounds && IsRail(buffer, row + x * bpp) && IsRail(buffer, row + (x + gap) * bpp))
                         {
                             if (top < 0) top = y;
                             if (IsFill(buffer, row + center * bpp))
@@ -43,7 +65,8 @@ namespace FischMacro
                             minSampleY = y;
                             continue;
                         }
-                        int length = y - top;
+                        int endY = inBounds ? y : height;
+                        int length = endY - top;
                         if (top >= 0 && length >= railMin && length <= railMax && filled >= length * 0.10 &&
                             fillStart >= 0 && filled >= (minSampleY - fillStart + 2) * 0.88 &&
                             IsFill(buffer, minSampleY * stride + center * bpp))

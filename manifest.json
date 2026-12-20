@@ -1,7 +1,7 @@
 {
   "id": "fisch-macro",
   "name": "Fisch Macro",
-  "version": "1.0.9-center.1",
+  "version": "1.0.10",
   "apiVersion": 1,
   "author": "NoOnesZ",
   "description": "External Roblox Fisch macro (0ms Win32 SendInput, kinetic-energy center-lock PD, slash & dimming immunity, 80+ Custom UI rods, WinRT OCR, Color Lab).",

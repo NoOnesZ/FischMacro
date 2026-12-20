@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text;
+using System.Web.Script.Serialization;
 
 namespace FischMacro
 {
@@ -52,7 +55,12 @@ namespace FischMacro
 
         public static string ToHex(int rgb)
         {
-            if (rgb <= 0) return "None";
+            return ToHex(rgb, true);
+        }
+
+        public static string ToHex(int rgb, bool allowNone)
+        {
+            if (allowNone && rgb <= 0) return "None";
             return string.Format(CultureInfo.InvariantCulture, "#{0:X6}", rgb & 0xFFFFFF);
         }
 
@@ -213,6 +221,7 @@ namespace FischMacro
             if (normalizedLines.Count == 0) return null;
 
             string joined = string.Join(" ", normalizedLines);
+            string paddedJoined = " " + joined + " ";
 
             // Search pool = full 295 built-in rods + any extra user custom rods
             var searchPool = new List<RodProfile>();
@@ -242,7 +251,6 @@ namespace FischMacro
                 if (rodNorm.Length < 3) continue;
 
                 // Word-boundary check prevents short names like "dred" from falsely matching inside "hundred"
-                string paddedJoined = " " + joined + " ";
                 string paddedRod = " " + rodNorm + " ";
                 if (paddedJoined.IndexOf(paddedRod, StringComparison.Ordinal) >= 0)
                 {
@@ -254,6 +262,10 @@ namespace FischMacro
                     }
                     continue;
                 }
+
+                // Short single-word names <= 4 chars (e.g. "Part", "D.R.E.D.") require exact word match above
+                // so ordinary words like "parts", "party", "dried", "red" never false-match!
+                if (rodNorm.Length <= 4 && rodNorm.IndexOf(' ') < 0) continue;
 
                 foreach (var line in normalizedLines)
                 {
@@ -298,7 +310,7 @@ namespace FischMacro
 
             return new RodMatchResult
             {
-                Rod = resolved,
+                Rod = resolved.Clone(),
                 DetectedRodName = bestRaw.Name,
                 MappedToDefaultUi = mapToDefault,
                 Score = bestScore
@@ -318,12 +330,14 @@ namespace FischMacro
             foreach (var rod in catalog)
             {
                 if (rod == null) continue;
-                if (!rod.HasWikiColors && !string.Equals(rod.Name, RodProfile.DefaultUiName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!rod.HasWikiColors && !rod.IsUserCreated && !string.Equals(rod.Name, RodProfile.DefaultUiName, StringComparison.OrdinalIgnoreCase)) continue;
 
                 double dTrack = RodProfile.ColorDistance(trackColor, rod.TrackColor);
                 double dBox = RodProfile.ColorDistance(box1Color, rod.BoxColor1);
                 if (rod.BoxColor2 > 0)
                     dBox = Math.Min(dBox, RodProfile.ColorDistance(box1Color, rod.BoxColor2));
+                if (rod.BoxColor3 > 0)
+                    dBox = Math.Min(dBox, RodProfile.ColorDistance(box1Color, rod.BoxColor3));
                 double dTarget = RodProfile.ColorDistance(targetLineColor, rod.TargetLineColor);
 
                 double total = dBox * 0.48 + dTarget * 0.34 + dTrack * 0.18;
@@ -404,6 +418,70 @@ namespace FischMacro
                 var tmp = prev; prev = curr; curr = tmp;
             }
             return prev[m];
+        }
+
+        /// <summary>
+        /// Exports the built-in rod catalog (Default UI + 80+ Custom UIs + standard rod names)
+        /// into a portable, line-formatted JSON schema shared with companion/mobile builds.
+        /// </summary>
+        public static string ExportCatalogJson(string outputPath = null)
+        {
+            var ser = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+            var profiles = BuildMergedCatalog(null);
+            var stdNames = RodCatalogData.GetStandardRodNames();
+
+            var sb = new StringBuilder(32768);
+            sb.AppendLine("{");
+            sb.AppendLine("  \"schemaVersion\": 1,");
+            sb.AppendLine("  \"appVersion\": " + ser.Serialize(MacroConfig.AppVersion) + ",");
+            sb.AppendLine("  \"generatedFrom\": \"src/RodCatalogData.cs\",");
+            sb.AppendLine("  \"standardRodNames\": " + ser.Serialize(stdNames) + ",");
+            sb.AppendLine("  \"profiles\": [");
+            for (int i = 0; i < profiles.Count; i++)
+            {
+                var r = profiles[i];
+                var dto = new Dictionary<string, object>
+                {
+                    { "Name", r.Name },
+                    { "Category", r.Category },
+                    { "ControlStat", r.ControlStat },
+                    { "HasCustomUi", r.HasCustomUi },
+                    { "HasWikiColors", r.HasWikiColors },
+                    { "Description", r.Description ?? "" },
+                    { "TrackColor", r.TrackColor },
+                    { "TrackHex", RodProfile.ToHex(r.TrackColor, false) },
+                    { "TargetLineColor", r.TargetLineColor },
+                    { "TargetLineHex", RodProfile.ToHex(r.TargetLineColor, false) },
+                    { "BoxColor1", r.BoxColor1 },
+                    { "BoxColor1Hex", RodProfile.ToHex(r.BoxColor1, false) },
+                    { "BoxColor2", r.BoxColor2 },
+                    { "BoxColor2Hex", RodProfile.ToHex(r.BoxColor2, true) },
+                    { "BoxColor3", r.BoxColor3 },
+                    { "BoxColor3Hex", RodProfile.ToHex(r.BoxColor3, true) },
+                    { "ArrowColor", r.ArrowColor },
+                    { "TargetLineTolerance", r.TargetLineTolerance },
+                    { "BoxColorTolerance", r.BoxColorTolerance },
+                    { "ArrowTolerance", r.ArrowTolerance },
+                    { "DetectionFps", r.DetectionFps },
+                    { "AdaptiveDimming", r.AdaptiveDimming },
+                    { "SkipShake", r.SkipShake },
+                    { "UseContrastFallback", r.UseContrastFallback }
+                };
+                sb.Append("    ");
+                sb.Append(ser.Serialize(dto));
+                sb.AppendLine(i + 1 < profiles.Count ? "," : "");
+            }
+            sb.AppendLine("  ]");
+            sb.AppendLine("}");
+
+            string json = sb.ToString();
+            if (!string.IsNullOrWhiteSpace(outputPath))
+            {
+                string dir = Path.GetDirectoryName(outputPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(outputPath, json, new UTF8Encoding(false));
+            }
+            return json;
         }
     }
 }

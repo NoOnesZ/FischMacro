@@ -65,6 +65,11 @@ namespace FischMacro
                 drive = barSpeed = targetSpeed = lastEscape = calmSince = 0;
             }
 
+            public void ClearTargetSpeed()
+            {
+                targetSpeed = 0;
+            }
+
             // Track recent input pressure and measured velocities. The short filters
             // suppress render quantization, without estimating latency across catches.
             public void Observe(double dt, bool holding, double bar, double fish)
@@ -92,9 +97,10 @@ namespace FischMacro
                     return;
                 }
 
-                // Close a widening gap immediately. Once the bar is gaining on
-                // the fish, budget for its momentum so it can brake before crossing.
-                if (Math.Abs(error) > half && error * (barSpeed - targetSpeed) <= 0)
+                // Close a widening gap immediately — and when the fish is still outside and fleeing
+                // away, never brake backward unless closing speed is strong (>= 90*scale px/s).
+                double closingSpeed = Math.Sign(error) * (barSpeed - targetSpeed);
+                if (Math.Abs(error) > half && (closingSpeed <= 0 || (error * targetSpeed > 0 && closingSpeed < 90 * scale)))
                 {
                     next = error > 0;
                     label = "Recover";
@@ -113,6 +119,7 @@ namespace FischMacro
         }
 
         private double _lastControlObservationSec;
+        private bool _inNarrowBarMode;
         private double _lastError;
         private bool _hasLastError;
         private double _filteredErrorRate;
@@ -204,12 +211,14 @@ namespace FischMacro
         internal void ResetControlMotion()
         {
             _recovery.Clear();
+            _inNarrowBarMode = false;
             _lastControlObservationSec = 0;
             _hasLastError = false;
             _hasLastBoxCenterForVel = false;
             _sameHoldStartSec = 0.0;
             _accelVelCount = 0;
             _pendingDwellFlip = false;
+            _pendingModeLabel = null;
             _hasLastTargetXForVel = false;
             _filteredErrorRate = 0;
             _filteredBoxVel = 0;
@@ -255,6 +264,7 @@ namespace FischMacro
                 }
                 // A real displacement should not be extrapolated as sustained velocity.
                 _filteredTargetVel = 0;
+                _recovery.ClearTargetSpeed();
                 _hasLastTargetXForVel = _hasLastError = false;
                 _filteredErrorRate = 0;
             }
@@ -547,13 +557,20 @@ namespace FischMacro
                 }
 
                 // Fallback: if thin vertical border was slightly dimmed/anti-aliased, accept >= minColHeight
-                if (b1Min < 0 || b2Min < 0)
+                // Gate each border color independently so a speck never clobbers an already-found opposite border.
+                bool needB1 = b1Min < 0;
+                bool needB2 = b2Min < 0;
+                if (needB1 || needB2)
                 {
                     for (int x = 0; x < w; x++)
                     {
-                        if (b1Min < 0 && box1ColHits[x] >= minColHeight) { b1Min = x; b1Max = x; b1Px += box1ColHits[x]; }
-                        else if (box1ColHits[x] >= minColHeight && b1Px < 60) { b1Max = x; b1Px += box1ColHits[x]; }
-                        if (box2ColHits[x] >= minColHeight)
+                        if (needB1 && box1ColHits[x] >= minColHeight)
+                        {
+                            if (b1Min < 0) b1Min = x;
+                            b1Max = x;
+                            b1Px += box1ColHits[x];
+                        }
+                        if (needB2 && box2ColHits[x] >= minColHeight)
                         {
                             if (b2Min < 0) b2Min = x;
                             b2Max = x;
@@ -742,20 +759,20 @@ namespace FischMacro
                 {
                     // A narrow fish just outside a dim bar can be bridged into its end.
                     // Trim only if separated by a real gap of background columns.
-                    if (!rod.HasCustomUi && cr - cl > 50)
+                    if (!rod.HasCustomUi && cr - cl > 64)
                     {
                         int l = cl, r = cr;
-                        while (l < cl + 16 && targetColHits[l] >= minColHeight) l++;
-                        while (r > cr - 16 && targetColHits[r] >= minColHeight) r--;
-                        if (l > cl && trackColHits[l] >= minColHeight)
+                        while (l < cl + 16 && l < r && targetColHits[l] >= minColHeight) l++;
+                        while (r > cr - 16 && r > l && targetColHits[r] >= minColHeight) r--;
+                        if (l > cl && l < r && trackColHits[l] >= minColHeight)
                         {
-                            while (l < cl + 32 && trackColHits[l] >= minColHeight) l++;
-                            if (l < cl + 32) cl = l;
+                            while (l < cl + 32 && l < r && trackColHits[l] >= minColHeight) l++;
+                            if (l < cl + 32 && l < r) cl = l;
                         }
-                        if (r < cr && trackColHits[r] >= minColHeight)
+                        if (r < cr && r > l && trackColHits[r] >= minColHeight)
                         {
-                            while (r > cr - 32 && trackColHits[r] >= minColHeight) r--;
-                            if (r > cr - 32) cr = r;
+                            while (r > cr - 32 && r > l && trackColHits[r] >= minColHeight) r--;
+                            if (r > cr - 32 && r > l) cr = r;
                         }
                     }
                     int len = cr - cl + 1;
@@ -765,8 +782,11 @@ namespace FischMacro
                         : HasSmoothUiBoxInterior(buf, w, h, stride, bpp, cl, cr, 18.0);
                     if (len >= minContrastLen && len <= (int)(w * 0.90) && contrastInteriorOk)
                     {
-                        double candCenter = (cl + cr) * 0.5;
-                        // Anti-teleport guard during active FISHING: reject 1-2 frame slash/flash jumps > 16% width!
+                        double cLeft = cl;
+                        double cRight = cr;
+                        bool cClipped = TryCompensateBoxEdges(w, nowSec, enhancedTracking, vfxColHits, vfxColThreshold, ref cLeft, ref cRight);
+                        double candCenter = (cLeft + cRight) * 0.5;
+                        // Anti-teleport guard during active FISHING (after edge/slash compensation!): reject 1-2 frame jumps > 16% width!
                         bool acceptContrastBox = true;
                         if (allowContrastFallback && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.12)
                         {
@@ -792,14 +812,11 @@ namespace FischMacro
 
                         if (acceptContrastBox)
                         {
-                            double cLeft = cl;
-                            double cRight = cr;
-                            bool cClipped = TryCompensateBoxEdges(w, nowSec, enhancedTracking, vfxColHits, vfxColThreshold, ref cLeft, ref cRight);
                             res.BoxFound = true;
                             res.BoxLeftX = cLeft;
                             res.BoxRightX = cRight;
                             res.BoxLengthPx = cRight - cLeft + 1.0;
-                            res.BoxCenterX = (cLeft + cRight) * 0.5;
+                            res.BoxCenterX = candCenter;
                             res.BoxPixelCount = Math.Max(res.BoxPixelCount, len * Math.Max(2, h / 4));
                             res.TrackingMode = allowContrastFallback ? "ContrastFallback" : "TrackAnchoredContrast";
                             if (!cClipped)
@@ -1040,8 +1057,8 @@ namespace FischMacro
                 if (b > 85 && b > g + 42 && b > r + 20) solidViolet++;
             }
             f.TrackCoverage = (double)track / w;
-            if (f.TrackCoverage < 0.55) return true;
             if (solidGold > w / 18) return false;
+            if (f.TrackCoverage < 0.55) return true;
 
             int gap = Math.Max(4, (int)Math.Round(w * 0.0116));
             bool recentTarget = active && _hasKnownTarget && now - _lastTargetTimestampSec < 0.16;
@@ -1099,7 +1116,8 @@ namespace FischMacro
                 return !(marker >= 2 && (solidGold >= 2 || solidViolet >= 2) &&
                     ((left >= 0 && right - left >= w * 0.18) || (recent && (left >= 0 || right >= 0))));
             }
-            if (left < -offset * 2 || right >= w + offset * 2 || right - left < w * 0.18 ||
+            int maxClipPad = inferred ? Math.Max(offset * 2, (int)Math.Round(_estimatedBoxLength * 0.45)) : (offset * 2);
+            if (left < -maxClipPad || right >= w + maxClipPad || right - left < w * 0.18 ||
                 right - left > w * 0.94 || (!inferred && left < 0)) return true;
             f.BoxFound = true;
             f.BoxLeftX = left;
@@ -1110,9 +1128,9 @@ namespace FischMacro
             f.TrackingMode = inferred ? "AstraeusInferred" : "AstraeusRails";
             if (!inferred)
             {
-                if (_estimatedBoxLength <= 1.0 || Math.Abs(f.BoxLengthPx - _estimatedBoxLength) > _estimatedBoxLength * 0.25)
+                if (_estimatedBoxLength <= 1.0)
                     _estimatedBoxLength = f.BoxLengthPx;
-                else
+                else if (Math.Abs(f.BoxLengthPx - _estimatedBoxLength) <= _estimatedBoxLength * 0.28)
                     _estimatedBoxLength = _estimatedBoxLength * 0.85 + f.BoxLengthPx * 0.15;
             }
             _hasKnownBoxCenter = true;
@@ -1229,7 +1247,7 @@ namespace FischMacro
             bool clipped = recentWidth && span < _estimatedBoxLength * 0.97 && (leftClipped || rightClipped);
             bool fullGradient = lightCount >= Math.Max(5, span * 0.20) && shadeCount >= Math.Max(4, span * 0.12)
                 && shadeSum / shadeCount - lightSum / lightCount >= span * 0.28;
-            if (!fullGradient && !(clipped && lightCount >= span * 0.28 && rightClipped)) return;
+            if (!fullGradient && !(clipped && ((rightClipped && lightCount >= span * 0.28) || (leftClipped && shadeCount >= span * 0.20)))) return;
             if (!clipped && recentWidth && Math.Abs(span - _estimatedBoxLength) > _estimatedBoxLength * 0.24)
                 return;
 
@@ -1332,8 +1350,18 @@ namespace FischMacro
                 outp.ShouldHold = false;
                 return outp;
             }
-            bool narrowBar = frame.BoxLengthPx > 10 && frame.BoxLengthPx <= frame.FrameWidth * 0.25
-                && frame.TrackingMode != "DualEdgeInferred" && frame.TrackingMode != "AstraeusInferred";
+            // Synthesize monotonic timestamp when caller omits nowSec (nowSec <= 0.0)
+            if (nowSec <= 0.0)
+                nowSec = _lastControlObservationSec > 0.0 ? _lastControlObservationSec + Math.Max(0.01, deltaTimeSec) : (1.0 + Math.Max(0.01, deltaTimeSec));
+
+            // Hysteresis around 25% track width prevents +/-1px width jitter from wiping NarrowRecovery state
+            double smoothBoxLen = (_estimatedBoxLength > 10.0 && Math.Abs(_estimatedBoxLength - frame.BoxLengthPx) <= frame.FrameWidth * 0.06)
+                ? _estimatedBoxLength
+                : frame.BoxLengthPx;
+            bool inferredGeom = frame.TrackingMode == "DualEdgeInferred" || frame.TrackingMode == "AstraeusInferred";
+            bool narrowBar = !inferredGeom && smoothBoxLen > 10 &&
+                (_inNarrowBarMode ? smoothBoxLen <= frame.FrameWidth * 0.27 : smoothBoxLen <= frame.FrameWidth * 0.25);
+            _inNarrowBarMode = narrowBar;
             if (!narrowBar || _learnedAccelWidth != frame.FrameWidth ||
                 !string.Equals(_learnedAccelRodName, rod == null ? "" : rod.Name ?? "", StringComparison.OrdinalIgnoreCase))
             {
@@ -1347,6 +1375,7 @@ namespace FischMacro
                 {
                     deltaTimeSec = elapsedObs;
                     ResetControlMotion();
+                    _inNarrowBarMode = narrowBar;
                     _lastControlObservationSec = nowSec;
                 }
                 // A fast scan (90 FPS) can see one rendered Roblox frame (60 FPS) twice.
@@ -1382,8 +1411,6 @@ namespace FischMacro
             }
             _pendingDwellFlip = false;
 
-            if (nowSec <= 0.0)
-                nowSec = _hasSwitchedOnce ? _lastSwitchTimestampSec + Math.Max(0.01, deltaTimeSec) : Math.Max(0.01, deltaTimeSec);
             if (!_hasSwitchedOnce)
             {
                 _lastSwitchTimestampSec = nowSec - 1.0;
@@ -1493,8 +1520,6 @@ namespace FischMacro
             double clampedBoxVel = Math.Max(-1200.0, Math.Min(1200.0, _filteredBoxVel));
             double clampedTgtVel = Math.Max(-900.0, Math.Min(900.0, _filteredTargetVel));
 
-            if (narrowBar) _recovery.Observe(deltaTimeSec, currentHolding, clampedBoxVel, clampedTgtVel);
-
             // Boundary override ONLY when fish is genuinely pinned in the extreme wall zone (~6-8.5% edge)
             // and the bar's actual edge isn't already resting against that wall — with wall-slam bounce cushioning
             // ONLY when hurtling very fast into the wall while the fish is already safely inside & not fleeing toward that wall!
@@ -1502,6 +1527,7 @@ namespace FischMacro
             double wallSafeInset = Math.Max(18.0, halfBox * 0.26);
             if (frame.TargetLineX < wallZone && boxLeftEdge > 6.0)
             {
+                _recovery.Clear();
                 double leftStopDist = clampedBoxVel < 0.0 ? (clampedBoxVel * clampedBoxVel) / (2.0 * _estAccelRight * 0.85) : 0.0;
                 bool cushionWall = clampedBoxVel < -260.0 && clampedTgtVel >= -30.0 &&
                     leftStopDist > boxLeftEdge + 12.0 && frame.TargetLineX >= boxLeftEdge + wallSafeInset;
@@ -1515,6 +1541,7 @@ namespace FischMacro
             }
             if (frame.TargetLineX > frame.FrameWidth - wallZone && boxRightEdge < frame.FrameWidth - 6.0)
             {
+                _recovery.Clear();
                 double rightStopDist = clampedBoxVel > 0.0 ? (clampedBoxVel * clampedBoxVel) / (2.0 * _estAccelLeft * 0.85) : 0.0;
                 bool cushionWall = clampedBoxVel > 260.0 && clampedTgtVel <= 30.0 &&
                     rightStopDist > (frame.FrameWidth - boxRightEdge) + 12.0 && frame.TargetLineX <= boxRightEdge - wallSafeInset;
@@ -1526,6 +1553,10 @@ namespace FischMacro
                 _hasLastError = true;
                 return outp;
             }
+
+            // Observe narrow-bar recovery ONLY outside wall overrides & when not pinned into a solid rail
+            bool pinnedIntoWall = (boxLeftEdge <= 6.0 && !currentHolding) || (boxRightEdge >= frame.FrameWidth - 6.0 && currentHolding);
+            if (narrowBar && !pinnedIntoWall) _recovery.Observe(deltaTimeSec, currentHolding, clampedBoxVel, clampedTgtVel);
 
             // Kinetic-Energy-Budgeted Switching Curve + Predictive PD Controller:
             //  - Uses the bar's TRUE physical stopping distance (v_box * |v_box| / (2 * 0.85 * learnedAccel))
@@ -1611,20 +1642,20 @@ namespace FischMacro
             // immediately (0ms!) and never brake away from an actively escaping fish!
             double projErr75 = (frame.TargetLineX + clampedTgtVel * 0.075) - (frame.BoxCenterX + clampedBoxVel * 0.075);
             bool edgeDanger = Math.Abs(error) > halfBox * 0.48 || Math.Abs(projErr75) > halfBox * 0.64;
-            if (Math.Abs(error) > halfBox * 0.72 && error * (clampedTgtVel - clampedBoxVel) > -60.0)
+            if (Math.Abs(error) > halfBox * 0.72 && Math.Sign(error) * (clampedTgtVel - clampedBoxVel) > -60.0)
             {
                 desiredHold = error > 0.0;
                 modeLabel = "EdgeSave";
             }
 
-            // Wall handling above and the standard dwell limits below still apply.
+            // Wall handling above still applies; Recover/Recenter manage their own 40ms band so outer dwell never double-delays them.
             if (narrowBar)
                 _recovery.Recover(nowSec, error, halfBox, frame.FrameWidth / 776.0,
                     clampedBoxVel - clampedTgtVel, sinceSwitchMs, currentHolding,
                     ref desiredHold, ref modeLabel);
 
             // Smart Commitment Dwell:
-            //  - Edge danger -> 0ms (instant reaction to protect Perfect Catch!)
+            //  - Edge danger / active NarrowRecovery -> 0ms (instant reaction / internal 40ms Recenter band)
             //  - Braking reversal or sudden fish dart -> <= 10ms crisp response
             //  - Outside tight calm band -> <= 20ms
             //  - Truly calm & centered -> smooth natural dwell (baseMinSwitchMs, zero robotic 90Hz spam!)
@@ -1636,7 +1667,7 @@ namespace FischMacro
             bool outsideCalmCenter = Math.Abs(error) > calmCenterBand;
 
             double requiredDwellMs;
-            if (edgeDanger)
+            if (edgeDanger || modeLabel == "Recover" || modeLabel == "Recenter")
             {
                 requiredDwellMs = 0.0;
             }

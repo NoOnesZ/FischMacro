@@ -9,18 +9,22 @@ Purely external Roblox **Fisch** fishing macro for Windows x64 (WPF, `.NET Frame
 - **Kinetic-Energy Center-Lock Physics (`FishingTracker.cs`):**
   - Online asymmetric acceleration estimation (learns real rightward thrust and leftward gravity per rod and display resolution).
   - Pure box-inertia stopping curve + soft **Kinetic-Energy Speed Governor (`SpeedBrake`)** to keep the bar nimble on sudden Mythic/Exotic reversals without overshooting or slamming walls.
-  - **Perfect-Catch Edge Shield (`EdgeSave`):** Projects 75ms ahead and drops artificial dwell to `0ms` when the fish threatens the bar edge, while maintaining calm human-like cadence when centered.
+  - **Perfect-Catch Edge Shield (`EdgeSave`) & Narrow-Bar Center Recovery (`NarrowRecovery`):** Projects 75ms ahead and drops artificial dwell to `0ms` when the fish threatens the bar edge, automatically recovers escaping fish outside narrow bars (`Recover` -> `Recenter`), and keeps a calm human-like cadence when centered.
 - **Dim-Proof, Aura-Proof & Slash-VFX-Proof Tracking:**
   - Filters vivid foreign-hue slash VFX (Rage/Peppermint **RED**, Piercing/Trident **DARK BLUE**, Spooky **GREEN**) and bridges slash gaps up to `42px`.
   - Self-calibrating per-column median contrast box tracks semi-transparent dimmed bars and 3-slash buff halos without `ArrowFallback` teleports.
   - Full support for **Hollow Dual-Edge** bars (e.g., `Astraeus Serenade` and single-color bordered bars) plus a dedicated gradient & slash-proof tracker for **`Onirifalx`**.
-- **Auto-Cast Charge Meter, Bar-Clear Recast & Watchdog (`MacroEngine.cs`):**
-  - Live cast charge meter reader (`CastMeter`), instant bar-clear recast (`IsBarPresent`), color-agnostic catch progress strip, brief-occlusion hold grace (`<36ms`), and no-bite recast watchdog.
-- **Default UI + 80+ Built-In Custom UI Rods + Visibility Filter:**
+- **Auto-Cast Charge Meter, Bar-Clear Recast & Camera/Rod Safeguards (`MacroEngine.cs`):**
+  - Live cast charge meter reader (`CastMeter`), instant bar-clear recast (`IsBarPresent`), color-agnostic catch progress strip, brief-occlusion hold grace (`<36ms`), causal static-scene liveness guard, and no-bite recast watchdog.
+  - **Camera & Session Safeguards (Optional, Tab 3 `Advanced`):**
+    - **Auto Zoom-In (1 Step Before FPP):** Optional startup & recovery zoom using Roblox's `I` / `O` keys (configurable `O` steps, default `1`, plus live `Test Zoom` button) so other players' avatars and environment VFX stay out of the bar.
+    - **Safe Rod Re-Equip Safeguard (Nuke / Stuck Recovery):** Automatically re-equips your configured `RodHotbarSlot` (`1–9`, default `1`) after repeated failed casts (~18–25s, e.g. post-Nuke unequip) with anti-flip-flop cadence — never presses hardcoded Slot `2`.
+- **Default UI + 80+ Built-In Custom UI Rods + Portable JSON Catalog:**
   - Click **`Choose UIs...`** in **Quick Fish** to pick only the Custom UI rods you own/use (`Default UI` and `[Mine]` rods always remain visible; OCR/Color Lab automatically unhides matched rods).
   - Built-in Windows WinRT OCR (`Auto-Detect Rod (OCR)`) identifies your equipped rod from the Roblox hotbar.
-- **Supercharged Color Lab (`F9`):**
-  - Capture via **`Freeze & Crop (F9)`**, **`Snap Red Box`** (1-click capture of your `F8` Red Fish Box), **`Paste (Ctrl+V)`**, or **`Open PNG...`**.
+  - Shared catalog automatically exported to [`data/rod_catalog.json`](data/rod_catalog.json) on build for cross-platform/mobile sync.
+- **Supercharged Color Lab (`F7`):**
+  - Capture via **`Freeze & Crop (F7)`**, **`Snap Red Box`** (1-click capture of your `F8` Red Fish Box), **`Paste (Ctrl+V)`**, or **`Open PNG...`**.
   - Unquantized median RGB extraction, solid & hollow dual-edge detection, full-height + vertical-protrusion Fish Line detection, and an 11×11 magnifier screen eyedropper.
   - **Burst · Auto** samples the visible red box nine times. Five frames nominate colors and tolerances. Four separate frames check line position, bar geometry and movement. Keep the bar visible and moving. Use **Save New** for a separate copy or **Apply to Active** to replace active colors. An unverified burst cannot overwrite a profile.
   - Single images support manual editing and a dimmed preview. Only a moving burst can earn a green verification badge. Agreement measures visual consistency, not the probability of catching a fish.
@@ -33,7 +37,7 @@ Purely external Roblox **Fisch** fishing macro for Windows x64 (WPF, `.NET Frame
 2. Select your rod in **Quick Fish** (or use **Auto-Detect Rod (OCR)** / **Choose UIs...**).
 3. Press **`F8`** to align the Red Fish Box over the Fisch fishing bar.
 4. For custom colors, select **Color Lab → Burst · Auto** while the fish moves and the red box area remains unobstructed. Check the preview and save.
-5. Focus Roblox and press **`F6`** to start/stop (`F12` emergency stop).
+5. Focus Roblox and press **`F6`** to start/stop (`End` emergency stop, `F7` freeze & grab bar — chosen to avoid Roblox's built-in `F9` Dev Console and `F12` Video Record).
 
 ### As a RoMulti Extension
 1. Open **RoMulti v1.5.0+** → **Extensions** tab → **+ Add**.
@@ -51,6 +55,7 @@ Outputs generated in `build/`:
 - `build\FischMacro.exe` — Standalone Windows x64 executable
 - `build\FischMacro.dll` — RoMulti Extension assembly
 - `build\FischMacro-Extension-<version>.zip` — Ready-to-install RoMulti Extension package
-- Runs the automated tests and reports unavailable optional fixtures as skips (`FischMacroTests.exe`) with `/warn:4 /warnaserror`.
+- `data\rod_catalog.json` — Exported shared catalog (`Default UI` + 80+ Custom UI rods + standard rod names)
+- Runs the automated test suite (`FischMacroTests.exe`) with `/warn:4 /warnaserror`.
 
 See [tests/VIDEO-REPLAY.md](tests/VIDEO-REPLAY.md) for optional 30fps video regression testing.

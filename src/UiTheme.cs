@@ -91,7 +91,12 @@ namespace FischMacro
 
         public static WpfBrush FromRgbInt(int rgb)
         {
-            if (rgb <= 0) return B(48, 58, 76);
+            return FromRgbInt(rgb, true);
+        }
+
+        public static WpfBrush FromRgbInt(int rgb, bool allowNone)
+        {
+            if (allowNone && rgb <= 0) return B(48, 58, 76);
             byte r, g, b;
             RodProfile.SplitRgb(rgb, out r, out g, out b);
             return B(r, g, b);
@@ -186,7 +191,9 @@ namespace FischMacro
 
             var tpl = new ControlTemplate(typeof(CheckBox));
             var root = new FrameworkElementFactory(typeof(StackPanel));
+            root.Name = "root";
             root.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+            root.SetValue(Panel.BackgroundProperty, Brushes.Transparent);
             root.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
 
             // Modern pill switch track
@@ -223,6 +230,10 @@ namespace FischMacro
             checkedTr.Setters.Add(new Setter(Border.BackgroundProperty, t.Accent, "thumb"));
             checkedTr.Setters.Add(new Setter(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right, "thumb"));
             tpl.Triggers.Add(checkedTr);
+
+            var disabledTr = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+            disabledTr.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45, "root"));
+            tpl.Triggers.Add(disabledTr);
 
             style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
             return style;
@@ -703,7 +714,7 @@ namespace FischMacro
         }
 
         /// <summary>
-        /// Clean 2-column setting row: left side = Title + plain-Indonesian explanation of what the option
+        /// Clean 2-column setting row: left side = Title + plain-English explanation of what the option
         /// and its numbers do; right side = modern control.
         /// </summary>
         public static Grid MakeSettingRow(MacroTheme t, string title, string explanation, UIElement control)
