@@ -1216,8 +1216,14 @@ public static class FischMacroTests
         var oni = cat.First(r => r.Name == "Onirifalx");
         var mine = new RodProfile { Name = "My Own Rod", HasCustomUi = true, IsUserCreated = true };
 
-        // Default: FilterCustomUiRods = false -> all Custom UIs visible
-        Assert(!cfg.FilterCustomUiRods, "FilterCustomUiRods must default to false");
+        // Fresh install default: FilterCustomUiRods = true with empty VisibleCustomRodNames -> ONLY Default UI & [Mine] visible!
+        Assert(cfg.FilterCustomUiRods, "FilterCustomUiRods must default to true so fresh installs start clean with Default UI only");
+        Assert(cfg.IsCustomUiRodVisible(defUi), "Default UI must ALWAYS be visible on fresh install");
+        Assert(cfg.IsCustomUiRodVisible(mine), "User-created [Mine] rods must ALWAYS be visible");
+        Assert(!cfg.IsCustomUiRodVisible(fab) && !cfg.IsCustomUiRodVisible(ast), "Built-in Custom UI rods should start hidden until added");
+
+        // Disabling filter shows all Custom UIs
+        cfg.FilterCustomUiRods = false;
         Assert(cfg.IsCustomUiRodVisible(fab) && cfg.IsCustomUiRodVisible(ast), "All Custom UIs should be visible when filter disabled");
 
         // Enable filter with only 2 rods

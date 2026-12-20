@@ -2520,7 +2520,7 @@ namespace FischMacro
             if (_cfg.FilterCustomUiRods)
             {
                 int shown = _catalog.Count(r => r.HasCustomUi && !r.IsUserCreated && !string.Equals(r.Name, RodProfile.DefaultUiName, StringComparison.OrdinalIgnoreCase) && _cfg.IsCustomUiRodVisible(r));
-                _manageRodsBtn.Content = string.Format("Shown {0}/{1}", shown, totalCustom);
+                _manageRodsBtn.Content = shown == 0 ? "+ Add Rods..." : string.Format("Shown {0}/{1}", shown, totalCustom);
                 _manageRodsBtn.Background = _theme.AccentBg;
                 _manageRodsBtn.Foreground = _theme.Accent;
                 _manageRodsBtn.BorderBrush = _theme.Accent;

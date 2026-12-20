@@ -53,7 +53,7 @@ namespace FischMacro
 
     public sealed class MacroConfig
     {
-        public const string AppVersion = "1.0.10";
+        public const string AppVersion = "1.0.11";
 
         public int ConfigVersion { get; set; }
 
@@ -119,7 +119,7 @@ namespace FischMacro
         // User-created/edited custom rod profiles
         public List<RodProfile> CustomRods { get; set; }
 
-        // Optional visibility filter for built-in Custom UI rods (false = show all built-in Custom UIs)
+        // Optional visibility filter for built-in Custom UI rods (true by default so fresh installs show only Default UI until user adds rods)
         public bool FilterCustomUiRods { get; set; }
         public List<string> VisibleCustomRodNames { get; set; }
 
@@ -201,7 +201,7 @@ namespace FischMacro
             TargetLostCooldownSeconds = 1.15;
 
             if (CustomRods == null) CustomRods = new List<RodProfile>();
-            FilterCustomUiRods = false;
+            FilterCustomUiRods = true;
             if (VisibleCustomRodNames == null) VisibleCustomRodNames = new List<string>();
         }
 

@@ -20,7 +20,7 @@ Purely external Roblox **Fisch** fishing macro for Windows x64 (WPF, `.NET Frame
     - **Auto Zoom-In (1 Step Before FPP):** Optional startup & recovery zoom using Roblox's `I` / `O` keys (configurable `O` steps, default `1`, plus live `Test Zoom` button) so other players' avatars and environment VFX stay out of the bar.
     - **Safe Rod Re-Equip Safeguard (Nuke / Stuck Recovery):** Automatically re-equips your configured `RodHotbarSlot` (`1–9`, default `1`) after repeated failed casts (~18–25s, e.g. post-Nuke unequip) with anti-flip-flop cadence — never presses hardcoded Slot `2`.
 - **Default UI + 80+ Built-In Custom UI Rods + Portable JSON Catalog:**
-  - Click **`Choose UIs...`** in **Quick Fish** to pick only the Custom UI rods you own/use (`Default UI` and `[Mine]` rods always remain visible; OCR/Color Lab automatically unhides matched rods).
+  - Starts clean on fresh installs with **`Default UI`** only so new players aren't overwhelmed; click **`+ Add Rods...`** in **Quick Fish** to pick any of the 80+ built-in Custom UI rods you own (`Default UI` and `[Mine]` rods always remain visible; OCR/Color Lab automatically unhides matched rods).
   - Built-in Windows WinRT OCR (`Auto-Detect Rod (OCR)`) identifies your equipped rod from the Roblox hotbar.
   - Shared catalog automatically exported to [`data/rod_catalog.json`](data/rod_catalog.json) on build for cross-platform/mobile sync.
 - **Supercharged Color Lab (`F7`):**
@@ -34,7 +34,7 @@ Purely external Roblox **Fisch** fishing macro for Windows x64 (WPF, `.NET Frame
 
 ### Standalone
 1. Download `FischMacro.exe` (or build from source with `build.ps1`).
-2. Select your rod in **Quick Fish** (or use **Auto-Detect Rod (OCR)** / **Choose UIs...**).
+2. Start right away with **`Default UI`** (or click **`+ Add Rods...`** / **`Auto-Detect Rod (OCR)`** to add your Custom UI rods).
 3. Press **`F8`** to align the Red Fish Box over the Fisch fishing bar.
 4. For custom colors, select **Color Lab → Burst · Auto** while the fish moves and the red box area remains unobstructed. Check the preview and save.
 5. Focus Roblox and press **`F6`** to start/stop (`End` emergency stop, `F7` freeze & grab bar — chosen to avoid Roblox's built-in `F9` Dev Console and `F12` Video Record).
