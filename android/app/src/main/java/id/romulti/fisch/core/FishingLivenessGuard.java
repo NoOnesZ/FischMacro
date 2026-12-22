@@ -1,10 +1,11 @@
 package id.romulti.fisch.core;
 
 /**
- * Physics-based causal liveness watchdog (1-to-1 with Desktop v1.0.11 C3 fix):
- * - Exits static non-responsive scenery (snow/water/bait text) after stallSeconds (2.8s)
- * - Anchors progress baseline so slow Mythic/Exotic +1-3% creeps still trigger resets once delta >= 4%
- * - Spares wall-pinned bars and tight centered hover flips (|target - box| <= 8px)
+ * Physics-based causal liveness watchdog (1-to-1 with Desktop v1.0.13):
+ * - Exits unproven static scenery (snow/water/bait text) after stallSeconds (2.8s)
+ * - Grants 5.5s grace once live fight motion (>=24px*scale displacement or >=4% progress) is observed
+ *   so boss staggers/freezes (Elder Mossjaw, Frostwyrm, Kraken) never abort a real boss fight
+ * - Spares wall-pinned bars and tight centered hover flips (|target - box| <= 8px*scale)
  */
 public final class FishingLivenessGuard {
     private boolean anchored;
@@ -14,6 +15,10 @@ public final class FishingLivenessGuard {
     private boolean anchorHold;
     private int staticFrames;
     private double lastProgress = -1.0;
+    private boolean hasInitialPose;
+    private double initialBoxX;
+    private double initialTargetX;
+    private boolean sawLiveMotion;
 
     public void reset() {
         anchored = false;
@@ -23,6 +28,10 @@ public final class FishingLivenessGuard {
         anchorHold = false;
         staticFrames = 0;
         lastProgress = -1.0;
+        hasInitialPose = false;
+        initialBoxX = 0.0;
+        initialTargetX = 0.0;
+        sawLiveMotion = false;
     }
 
     public void notifyProgress(double progress) {
@@ -35,6 +44,7 @@ public final class FishingLivenessGuard {
             anchored = false;
             staticFrames = 0;
             lastProgress = progress;
+            sawLiveMotion = true;
         }
     }
 
@@ -43,6 +53,18 @@ public final class FishingLivenessGuard {
             anchored = false;
             staticFrames = 0;
             return false;
+        }
+
+        double motionScale = Math.max(0.58, frame.frameWidth / 776.0);
+        double liveMotionMinPx = 24.0 * motionScale;
+        if (!hasInitialPose) {
+            hasInitialPose = true;
+            initialBoxX = frame.boxCenterX;
+            initialTargetX = frame.targetLineX;
+        } else if (!sawLiveMotion
+                && (Math.abs(frame.boxCenterX - initialBoxX) >= liveMotionMinPx
+                || Math.abs(frame.targetLineX - initialTargetX) >= liveMotionMinPx)) {
+            sawLiveMotion = true;
         }
 
         double boxLeft = frame.boxRightX > frame.boxLeftX
@@ -83,6 +105,7 @@ public final class FishingLivenessGuard {
         }
 
         staticFrames++;
-        return staticFrames >= 15 && (nowSec - anchorSec) >= stallSeconds;
+        double effectiveStallSec = sawLiveMotion ? Math.max(stallSeconds, 5.5) : stallSeconds;
+        return staticFrames >= 15 && (nowSec - anchorSec) >= effectiveStallSec;
     }
 }

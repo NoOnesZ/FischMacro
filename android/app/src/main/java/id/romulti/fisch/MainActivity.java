@@ -293,7 +293,7 @@ public final class MainActivity extends Activity {
         left.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("v" + MacroConfig.APP_VERSION + " · Auto-Reel PD Engine (PC v1.0.11 Parity)");
+        sub.setText("v" + MacroConfig.APP_VERSION + " · Auto-Reel PD Engine (PC v1.0.13 Parity)");
         sub.setTextColor(Color.parseColor("#38BDF8"));
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         left.addView(sub);

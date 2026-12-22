@@ -7,11 +7,11 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Complete mobile configuration matching Desktop v1.0.11 defaults + Android touch/overlay settings.
+ * Complete mobile configuration matching Desktop v1.0.13 defaults + Android touch/overlay settings.
  * Fresh installs default to Default UI only (filterCustomUiRods = true, visibleCustomRodNames = []).
  */
 public final class MacroConfig {
-    public static final String APP_VERSION = "1.0.1";
+    public static final String APP_VERSION = "1.0.2";
 
     public enum RodSafeguardMode {
         OFF,
@@ -50,7 +50,7 @@ public final class MacroConfig {
     public int holdSliceMs = 30;
     public boolean showMiniTrackerOnPill = false;
 
-    // Global Tracking & PD Controller (1-to-1 with Desktop v1.0.11)
+    // Global Tracking & PD Controller (1-to-1 with Desktop v1.0.13)
     public boolean globalEnhancedTracking = true;
     public int globalToleranceBoost = 0;
 

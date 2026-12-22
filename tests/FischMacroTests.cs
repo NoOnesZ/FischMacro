@@ -2703,5 +2703,70 @@ public static class FischMacroTests
             Assert(FishingTracker.IsUsable(fbs, cfg) && Math.Abs(fbs.BoxCenterX - 384.5) <= 6.0,
                 string.Format("Audit #9: 28px red slash broke 110px cyan boss bar! box={0} cx={1:0.0} mode={2}", fbs.BoxFound, fbs.BoxCenterX, fbs.TrackingMode));
         }
+
+        // 9. Post-catch & fish-caught regression guards (real 23-37-10.mp4 + Astraeus post-catch video regressions):
+        // 9a: Warm reddish held fish (50,29,34) on left + bright cyan ocean (104,211,214) on right MUST reject in IDLE & post-catch ACTIVE!
+        using (var caughtOcean = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(caughtOcean))
+        {
+            g.Clear(Color.FromArgb(50, 29, 34));
+            using (var cy = new SolidBrush(Color.FromArgb(104, 211, 214))) g.FillRectangle(cy, 555, 0, 221, 36);
+            using (var ln = new SolidBrush(Color.FromArgb(67, 75, 91))) g.FillRectangle(ln, 255, 0, 6, 36);
+            var fIdle = new FishingTracker().AnalyzeFishFrame(caughtOcean, defRod, false, 1.0, false);
+            Assert(!fIdle.BoxFound && !FishingTracker.IsBarPresent(fIdle), "Reg 9a: Caught fish + cyan ocean triggered IDLE! mode=" + fIdle.TrackingMode);
+            var trPost = new FishingTracker();
+            using (var p = DefaultFrame(250, 260, 380, 241))
+                Assert(trPost.AnalyzeFishFrame(p, defRod, true, 1.00, true).BoxFound, "9a prime failed");
+            var fPost = trPost.AnalyzeFishFrame(caughtOcean, defRod, false, 1.05, true);
+            Assert(!fPost.BoxFound && !FishingTracker.IsBarPresent(fPost), "Reg 9a: Caught fish + cyan ocean stayed stuck post-catch! mode=" + fPost.TrackingMode);
+        }
+        // 9b: White multi-gap "You just caught a ..." / bait text over dark water MUST reject in IDLE & post-catch ACTIVE!
+        using (var caughtText = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(caughtText))
+        {
+            g.Clear(Color.FromArgb(20, 28, 38));
+            using (var wh = new SolidBrush(Color.FromArgb(235, 235, 235)))
+            {
+                for (int x = 220; x < 550; x += 8) g.FillRectangle(wh, x, 6, 5, 24);
+            }
+            using (var ln = new SolidBrush(Color.FromArgb(55, 60, 72))) g.FillRectangle(ln, 385, 0, 5, 36);
+            var fIdle = new FishingTracker().AnalyzeFishFrame(caughtText, defRod, false, 1.0, false);
+            Assert(!fIdle.BoxFound && !FishingTracker.IsBarPresent(fIdle), "Reg 9b: White caught-banner text triggered IDLE! mode=" + fIdle.TrackingMode);
+            var trPost = new FishingTracker();
+            using (var p = DefaultFrame(250, 260, 380, 241))
+                Assert(trPost.AnalyzeFishFrame(p, defRod, true, 1.00, true).BoxFound, "9b prime failed");
+            var fPost = trPost.AnalyzeFishFrame(caughtText, defRod, false, 1.05, true);
+            Assert(!fPost.BoxFound && !FishingTracker.IsBarPresent(fPost), "Reg 9b: White caught-banner text stayed stuck post-catch! mode=" + fPost.TrackingMode);
+        }
+        // 9c: Pink held fish over teal dark water (18,42,54) & black shadow on medium-gray dock (62,66,72) MUST clear post-catch!
+        using (var pinkFish = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(pinkFish))
+        {
+            g.Clear(Color.FromArgb(18, 42, 54));
+            using (var sh = new SolidBrush(Color.FromArgb(22, 24, 28))) g.FillRectangle(sh, 280, 0, 220, 36);
+            using (var pk = new SolidBrush(Color.FromArgb(210, 175, 185))) g.FillRectangle(pk, 315, 4, 150, 28);
+            using (var fn = new SolidBrush(Color.FromArgb(45, 35, 40))) g.FillRectangle(fn, 380, 0, 6, 36);
+            var trPost = new FishingTracker();
+            using (var p = DefaultFrame(250, 260, 380, 241))
+                Assert(trPost.AnalyzeFishFrame(p, defRod, true, 1.00, true).BoxFound, "9c prime failed");
+            var fPost = trPost.AnalyzeFishFrame(pinkFish, defRod, false, 1.05, true);
+            Assert(!fPost.BoxFound && !FishingTracker.IsBarPresent(fPost), "Reg 9c: Pink held fish over teal water stayed stuck post-catch! mode=" + fPost.TrackingMode);
+        }
+        // 9d: Snow border rows y=0..2, 34..35 (138..172 gray) above/below translucent track (59,59,59) MUST NOT bloat 286px bar to 602px!
+        using (var snowBorder = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(snowBorder))
+        {
+            g.Clear(Color.FromArgb(59, 59, 59));
+            using (var topB = new SolidBrush(Color.FromArgb(155, 155, 155)))
+            {
+                g.FillRectangle(topB, 85, 0, 602, 3);
+                g.FillRectangle(topB, 85, 34, 602, 2);
+            }
+            using (var bar = new SolidBrush(Color.FromArgb(241, 241, 241))) g.FillRectangle(bar, 244, 0, 286, 36);
+            using (var ln = new SolidBrush(Color.FromArgb(66, 74, 91))) g.FillRectangle(ln, 385, 0, 5, 36);
+            var f = new FishingTracker().AnalyzeFishFrame(snowBorder, defRod, true, 1.0, true);
+            Assert(FishingTracker.IsUsable(f, cfg) && Math.Abs(f.BoxLengthPx - 286.0) <= 10.0,
+                string.Format("Reg 9d: Snow top/bottom border bloated bar length to {0:0.0}px (expected 286px)!", f.BoxLengthPx));
+        }
     }
 }

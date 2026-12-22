@@ -5,67 +5,16 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * 1-to-1 pure-Java port of FischMacro Desktop v1.0.11 FishingTracker & CenterLab NarrowRecovery.
+ * 1-to-1 pure-Java port of FischMacro Desktop v1.0.13 FishingTracker:
+ * - Pure v1.0.9 PD Controller & EdgeSave (no NarrowRecovery override on narrow/boss-shrunk bars)
+ * - Exact v1.0.9 IDLE strictness + post-catch held-fish / caught-banner / snow-border immunity
+ * - Active-fight off-target dimming, Apex/Boss bar color overrides (incl. Dreadfin black), and -70% shrink adaptation
  * Supports both RGBA_8888 (Android ImageReader) and BGR (Desktop/test) buffers with zero per-frame
  * column-array GC allocations and full unsigned-byte (& 0xFF) channel fidelity.
  */
 public final class FishingTracker {
 
-    private final NarrowRecovery recovery = new NarrowRecovery();
-
-    private static final class NarrowRecovery {
-        private double drive, barSpeed, targetSpeed;
-        private double lastEscape, calmSince;
-
-        void clear() {
-            drive = barSpeed = targetSpeed = lastEscape = calmSince = 0.0;
-        }
-
-        void clearTargetSpeed() {
-            targetSpeed = 0.0;
-        }
-
-        void observe(double dt, boolean holding, double bar, double fish) {
-            if (dt <= 0.0 || dt > 0.085) { clear(); return; }
-            drive += ((holding ? 1.0 : -1.0) - drive) * (1.0 - Math.exp(-dt / 0.065));
-            barSpeed += (bar - barSpeed) * (1.0 - Math.exp(-dt / 0.014));
-            targetSpeed += (fish - targetSpeed) * (1.0 - Math.exp(-dt / 0.010));
-        }
-
-        boolean recover(double now, double error, double half, double scale,
-                double relativeSpeed, double dwellMs, boolean holding,
-                boolean[] nextOut, String[] labelOut) {
-            if (Math.abs(error) > half + 2.0 * scale) lastEscape = now;
-            if (lastEscape <= 0.0 || now - lastEscape >= 0.75) return false;
-            if (Math.abs(error) > half * 0.32 || Math.abs(relativeSpeed) > 125.0 * scale) {
-                calmSince = 0.0;
-            } else if (calmSince == 0.0) {
-                calmSince = now;
-            }
-            if (calmSince > 0.0 && now - calmSince > 0.08) {
-                lastEscape = calmSince = 0.0;
-                return false;
-            }
-
-            double closingSpeed = Math.signum(error) * (barSpeed - targetSpeed);
-            if (Math.abs(error) > half && (closingSpeed <= 0.0 || (error * targetSpeed > 0.0 && closingSpeed < 90.0 * scale))) {
-                nextOut[0] = error > 0.0;
-                labelOut[0] = "Recover";
-                return true;
-            }
-            double speed = barSpeed + drive * 120.0 * scale;
-            double stop = speed * Math.abs(speed) / (2.0 * 1250.0 * scale);
-            double lead = Math.max(-half * 0.60, Math.min(half * 0.60, 0.125 * targetSpeed));
-            double gap = error + lead - 0.11 * barSpeed - 0.055 * (speed - barSpeed) - stop;
-            double band = (dwellMs < 40.0 ? 12.0 : 2.0) * scale;
-            nextOut[0] = Math.abs(gap) < band ? holding : gap > 0.0;
-            labelOut[0] = "Recenter";
-            return true;
-        }
-    }
-
     private double lastControlObservationSec;
-    private boolean inNarrowBarMode;
     private double lastError;
     private boolean hasLastError;
     private double filteredErrorRate;
@@ -101,12 +50,16 @@ public final class FishingTracker {
     private final double[] clusterCenterOut = new double[1];
     private final int[] clusterMassOut = new int[1];
     private final double[] compEdges = new double[2];
-    private final int[] contrastBounds = new int[2];
+    private final int[] contrastBounds = new int[3]; // [0]=left, [1]=right, [2]=usedDarkBar (0/1)
     private final double[] contrastTargetXOut = new double[1];
-    private final boolean[] recNextOut = new boolean[1];
-    private final String[] recLabelOut = new String[1];
+    private final boolean[] oniGlitchOut = new boolean[1];
+    private final int[] edgeMedOut = new int[3];
+    private final int[] fvTrackHeights = new int[16];
+    private final int[] fvFills = new int[28];
 
     private double estimatedBoxLength;
+    private double pendingBoxLength;
+    private int pendingBoxLengthCount;
     private double lastKnownBoxCenterX;
     private boolean hasKnownBoxCenter;
     private double lastBoxTimestampSec;
@@ -128,10 +81,11 @@ public final class FishingTracker {
     // Reusable scratch arrays for contrast-fallback helpers (zero per-frame GC churn at 60 FPS)
     private double[] ctColR, ctColG, ctColB, ctTopR, ctTopG, ctTopB, ctBotR, ctBotG, ctBotB, ctLumaSum, ctLumaSq;
     private int[] ctColCnt, ctTopCnt, ctBotCnt;
-    private int[] acColR, acColG, acColB, acTmpR, acTmpG, acTmpB, acBgR, acBgG, acBgB, acBoxR, acBoxG, acBoxB;
+    private int[] acColR, acColG, acColB, acTmpR, acTmpG, acTmpB, acBgR, acBgG, acBgB, acHiR, acHiG, acHiB, acBoxR, acBoxG, acBoxB;
+    private int[] acEdgeR, acEdgeG, acEdgeB;
     private boolean[] acVfxCol;
     private long[] acPackedLuma;
-    private double[] acDistBg, acValidDists;
+    private double[] acDistBg, acValidDists, acColDevs;
 
     private static int[] rentZeroed(int[] buf, int length) {
         if (buf == null || buf.length != length) return new int[length];
@@ -174,6 +128,8 @@ public final class FishingTracker {
     public void resetCatchState() {
         resetControlMotion();
         estimatedBoxLength = 0.0;
+        pendingBoxLength = 0.0;
+        pendingBoxLengthCount = 0;
         lastKnownBoxCenterX = 0.0;
         hasKnownBoxCenter = false;
         lastBoxTimestampSec = 0.0;
@@ -188,9 +144,35 @@ public final class FishingTracker {
         pendingTargetJumpX = 0.0;
     }
 
+    private void updateEstimatedBoxLength(double observedLen, double emaAlpha) {
+        if (observedLen <= 10.0) return;
+        if (estimatedBoxLength <= 1.0) {
+            estimatedBoxLength = observedLen;
+            pendingBoxLength = 0.0;
+            pendingBoxLengthCount = 0;
+            return;
+        }
+        if (Math.abs(observedLen - estimatedBoxLength) <= estimatedBoxLength * 0.35) {
+            estimatedBoxLength = estimatedBoxLength * (1.0 - emaAlpha) + observedLen * emaAlpha;
+            pendingBoxLength = 0.0;
+            pendingBoxLengthCount = 0;
+            return;
+        }
+        if (pendingBoxLengthCount > 0 && Math.abs(observedLen - pendingBoxLength) <= Math.max(12.0, pendingBoxLength * 0.14)) {
+            pendingBoxLength = pendingBoxLength * 0.5 + observedLen * 0.5;
+            pendingBoxLengthCount++;
+            if (pendingBoxLengthCount >= 3) {
+                estimatedBoxLength = pendingBoxLength;
+                pendingBoxLength = 0.0;
+                pendingBoxLengthCount = 0;
+            }
+        } else {
+            pendingBoxLength = observedLen;
+            pendingBoxLengthCount = 1;
+        }
+    }
+
     public void resetControlMotion() {
-        recovery.clear();
-        inNarrowBarMode = false;
         lastControlObservationSec = 0.0;
         hasLastError = false;
         hasLastBoxCenterForVel = false;
@@ -240,7 +222,6 @@ public final class FishingTracker {
                 return false;
             }
             filteredTargetVel = 0.0;
-            recovery.clearTargetSpeed();
             hasLastTargetXForVel = false;
             hasLastError = false;
             filteredErrorRate = 0.0;
@@ -263,14 +244,26 @@ public final class FishingTracker {
         final int rOff = isRgba ? 0 : 2;
         final int bOff = isRgba ? 2 : 0;
 
-        if (usesAstraeusPalette(rod) && h >= 12 && w >= 100
-                && analyzeAstraeus(buf, stride, bpp, rOff, bOff, nowSec, allowContrastFallback, res)) {
-            return res;
+        if (usesAstraeusPalette(rod) && h >= 12 && w >= 100) {
+            if (analyzeAstraeus(buf, stride, bpp, rOff, bOff, nowSec, allowContrastFallback, res)) {
+                if (allowContrastFallback && !res.boxFound
+                        && (res.trackCoverage >= 0.12 || (hasKnownBoxCenter && (nowSec - lastBoxTimestampSec) < 0.22))) {
+                    tryRecoverBossTintedBarForSpecialRod(buf, w, h, stride, bpp, rOff, bOff, rod, nowSec,
+                            allowContrastFallback, enhancedTracking, false, 0, res);
+                }
+                return res;
+            }
         }
 
         if (usesOnirifalxPalette(rod)) {
             int blackLimit = Math.max(12, Math.min(42, 22 + rod.targetLineTolerance + (allowContrastFallback ? globalTolBoost : 0)));
-            analyzeOnirifalxGradient(buf, stride, bpp, rOff, bOff, nowSec, allowContrastFallback, res, blackLimit);
+            oniGlitchOut[0] = false;
+            analyzeOnirifalxGradient(buf, stride, bpp, rOff, bOff, nowSec, allowContrastFallback, res, blackLimit, oniGlitchOut);
+            if (allowContrastFallback && !res.boxFound && !oniGlitchOut[0]
+                    && (res.trackCoverage >= 0.12 || (hasKnownBoxCenter && (nowSec - lastBoxTimestampSec) < 0.22))) {
+                tryRecoverBossTintedBarForSpecialRod(buf, w, h, stride, bpp, rOff, bOff, rod, nowSec,
+                        allowContrastFallback, enhancedTracking, true, blackLimit, res);
+            }
             return res;
         }
 
@@ -357,6 +350,11 @@ public final class FishingTracker {
                 }
 
                 boolean isTrackLike = hasTrackColor && matchColorAdaptive(pr, pg, pb, kr, kg, kb, 16, allowDim, false, false, 0);
+                if (isTrackLike && !rod.hasCustomUi) {
+                    int pMax = Math.max(pr, Math.max(pg, pb));
+                    int pMin = Math.min(pr, Math.min(pg, pb));
+                    if ((pMax - pMin) > 22 || pr > pb + 8) isTrackLike = false;
+                }
                 if (isTrackLike) trackColHits[x]++;
 
                 boolean blockBoxByTrack = excludeTrackFromBox && isTrackLike;
@@ -433,7 +431,13 @@ public final class FishingTracker {
         boolean boxFromColor = false;
         boolean isDualEdgeBar = false;
 
-        if (findLargestHorizontalRun(boxColHits, minColHeight, centerGapBridge, vfxColHits, vfxColThreshold, vfxGapBridge, runOut)) {
+        final double wScale = Math.max(0.55, Math.min(2.2, w / 776.0));
+        final int minSpanScaled = Math.max(34, (int) Math.round(60.0 * wScale));
+        final int maxRunForDualScaled = Math.max(44, (int) Math.round(75.0 * wScale));
+        final int snapDistScaled = Math.max(22, (int) Math.round(34.0 * wScale));
+
+        int boxRunMinH = hasDistinctDualEdges ? minColHeight : Math.max(minColHeight, h / 4);
+        if (findLargestHorizontalRun(boxColHits, boxRunMinH, centerGapBridge, vfxColHits, vfxColThreshold, vfxGapBridge, runOut)) {
             int runLeft = runOut[0], runRight = runOut[1], runPixels = runOut[2];
             int candidateLen = runRight - runLeft + 1;
             int minRunPx = (hasTrackColor && res.trackCoverage < 0.12)
@@ -442,15 +446,35 @@ public final class FishingTracker {
             int minRunLen = (hasTrackColor && res.trackCoverage < 0.12) ? 40 : 14;
             double avgColFill = candidateLen > 0 ? (double) runPixels / candidateLen : 0.0;
             double minSolidFill = hasDistinctDualEdges ? (double) minColHeight : Math.max(4.0, h * 0.34);
+            boolean uniformOuter = !rod.hasCustomUi && hasUniformOuterTrack(buf, w, h, stride, bpp, rOff, bOff, runLeft, runRight, false, false);
             boolean defaultTrackOk = rod.hasCustomUi || !hasTrackColor
-                    || fullTrackCoverage >= 0.08 || (candidateLen >= (int) (w * 0.82) && res.trackCoverage >= 0.03)
-                    || hasUniformOuterTrack(buf, w, h, stride, bpp, rOff, bOff, runLeft, runRight, false);
+                    || uniformOuter || (candidateLen >= (int) (w * 0.82) && res.trackCoverage >= 0.03)
+                    || fullTrackCoverage >= 0.20;
+            boolean solidContinuityOk = true;
+            if (!hasDistinctDualEdges && candidateLen >= Math.max(24, (int) Math.round(40.0 * wScale))) {
+                int nonVfxCols = 0, nonVfxHitCols = 0, gapRuns = 0;
+                boolean inGap = false;
+                for (int x = runLeft; x <= runRight; x++) {
+                    if (vfxColHits[x] >= vfxColThreshold) { inGap = false; continue; }
+                    nonVfxCols++;
+                    if (boxColHits[x] >= boxRunMinH) {
+                        nonVfxHitCols++;
+                        inGap = false;
+                    } else if (!inGap) {
+                        gapRuns++;
+                        inGap = true;
+                    }
+                }
+                if (gapRuns > 3 || (nonVfxCols > 0 && (double) nonVfxHitCols / nonVfxCols < 0.72)) {
+                    solidContinuityOk = false;
+                }
+            }
             boolean interiorOk = rod.hasCustomUi
                     ? (res.trackCoverage >= 0.15 || hasDistinctDualEdges || hasSmoothUiBoxInterior(buf, w, h, stride, bpp, rOff, bOff, runLeft, runRight, 34.0))
                     : hasSmoothUiBoxInterior(buf, w, h, stride, bpp, rOff, bOff, runLeft, runRight, 18.0);
 
             if (candidateLen >= minRunLen && candidateLen <= (int) (w * 0.94) && runPixels >= minRunPx
-                    && avgColFill >= minSolidFill && defaultTrackOk && interiorOk) {
+                    && avgColFill >= minSolidFill && defaultTrackOk && solidContinuityOk && interiorOk) {
                 runLen = candidateLen;
                 res.boxFound = true;
                 boxFromColor = true;
@@ -462,11 +486,6 @@ public final class FishingTracker {
                 res.trackingMode = "ColorCluster";
             }
         }
-
-        final double wScale = Math.max(0.55, Math.min(2.2, w / 776.0));
-        final int minSpanScaled = Math.max(34, (int) Math.round(60.0 * wScale));
-        final int maxRunForDualScaled = Math.max(44, (int) Math.round(75.0 * wScale));
-        final int snapDistScaled = Math.max(22, (int) Math.round(34.0 * wScale));
 
         if (hasDistinctDualEdges) {
             int minEdgeH = Math.max(4, (int) (h * 0.45));
@@ -611,11 +630,7 @@ public final class FishingTracker {
 
             if (acceptColorBox) {
                 if (!clipped) {
-                    if (estimatedBoxLength <= 1.0) {
-                        estimatedBoxLength = res.boxLengthPx;
-                    } else if (Math.abs(res.boxLengthPx - estimatedBoxLength) <= estimatedBoxLength * 0.35) {
-                        estimatedBoxLength = estimatedBoxLength * 0.86 + res.boxLengthPx * 0.14;
-                    }
+                    updateEstimatedBoxLength(res.boxLengthPx, 0.14);
                 }
                 lastKnownBoxCenterX = res.boxCenterX;
                 hasKnownBoxCenter = true;
@@ -624,23 +639,48 @@ public final class FishingTracker {
             }
         }
 
-        // 1c. Self-calibrating median contrast box
+        // 1c. Self-calibrating median contrast box (strict IDLE + active off-target dimming & BossTintContrast)
+        boolean hasRecentKnownBox = allowContrastFallback && hasKnownBoxCenter && (nowSec - lastBoxTimestampSec) < 0.22;
         boolean dimDefaultStart = !allowContrastFallback && !rod.hasCustomUi && hasTrackColor
                 && fullTrackCoverage >= 0.28 && targetTotal >= h / 2 && rod.adaptiveDimming;
         boolean dimCustomStart = !allowContrastFallback && screenDimmed && rod.hasCustomUi && hasTrackColor
                 && fullTrackCoverage >= 0.30 && rod.adaptiveDimming;
         boolean canRunContrastBox = !res.boxFound && (
-                (allowContrastFallback && (rod.useContrastFallback || (hasTrackColor && res.trackCoverage >= 0.20)))
+                (allowContrastFallback && (rod.useContrastFallback || (hasTrackColor && res.trackCoverage >= 0.20) || hasRecentKnownBox))
                 || dimDefaultStart || dimCustomStart || (!allowContrastFallback && rod.useContrastFallback && res.trackCoverage >= 0.35));
+        boolean boxFromBossTint = false;
 
         if (canRunContrastBox) {
             boolean requireTrackLikeBg = !allowContrastFallback || res.trackCoverage < 0.30;
             int rodMaxBoxSat = computeMaxBoxSaturation(rod);
-            if (findAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rOff, bOff, rod.trackColor,
-                    rodHasRed, rodHasGreen, rodHasBlue, rodMaxBoxSat, requireTrackLikeBg, !allowContrastFallback, contrastBounds)) {
+            boolean allowWideBarBg = allowContrastFallback
+                    && ((hasRecentKnownBox && estimatedBoxLength >= w * 0.58)
+                    || (hasTrackColor && res.trackCoverage >= 0.08 && res.trackCoverage <= 0.34));
+            int minBossFloor = Math.max(26, (int) Math.round(42.0 * wScale));
+            int minBossDefault = Math.max(30, (int) Math.round(48.0 * wScale));
+            int minBossSpan = hasRecentKnownBox
+                    ? Math.max(minBossFloor, (int) Math.round(estimatedBoxLength * 0.26))
+                    : minBossDefault;
+            boolean requireFullHeightPass1 = !allowContrastFallback || (!rod.hasCustomUi && res.trackCoverage < 0.20);
+            boolean strictNeutralBg = !rod.hasCustomUi && res.trackCoverage < 0.15;
+            boolean foundContrast = findAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rOff, bOff, rod.trackColor,
+                    rodHasRed, rodHasGreen, rodHasBlue, rodMaxBoxSat, requireTrackLikeBg, !allowContrastFallback,
+                    false, hasRecentKnownBox, requireFullHeightPass1, minBossDefault, allowWideBarBg, strictNeutralBg, contrastBounds);
+            boolean allowBossPass = enhancedTracking && (dimDefaultStart
+                    || (allowContrastFallback && (hasRecentKnownBox || (hasTrackColor && res.trackCoverage >= 0.20))));
+            if (!foundContrast && allowBossPass) {
+                if (findAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rOff, bOff, rod.trackColor,
+                        rodHasRed, rodHasGreen, rodHasBlue, rodMaxBoxSat, true, !allowContrastFallback,
+                        true, hasRecentKnownBox, true, minBossSpan, allowWideBarBg, strictNeutralBg, contrastBounds)) {
+                    foundContrast = true;
+                    boxFromBossTint = true;
+                }
+            }
+            if (foundContrast) {
                 int cl = contrastBounds[0];
                 int cr = contrastBounds[1];
-                if (!rod.hasCustomUi && cr - cl > 64) {
+                boolean usedDarkBar = contrastBounds[2] != 0;
+                if (!rod.hasCustomUi && !usedDarkBar && cr - cl > Math.max(40, (int) Math.round(64.0 * wScale))) {
                     int l = cl, r = cr;
                     while (l < cl + 16 && l < r && targetColHits[l] >= minColHeight) l++;
                     while (r > cr - 16 && r > l && targetColHits[r] >= minColHeight) r--;
@@ -654,14 +694,31 @@ public final class FishingTracker {
                     }
                 }
                 int len = cr - cl + 1;
-                int minContrastLen = allowContrastFallback ? 24 : 40;
-                boolean contrastInteriorOk = rod.hasCustomUi
+                int minActiveDimLen = Math.max(12, (int) Math.round(16.0 * wScale));
+                int minActiveNormLen = Math.max(16, (int) Math.round(24.0 * wScale));
+                int minIdleLen = Math.max(24, (int) Math.round(40.0 * wScale));
+                int minContrastLen = boxFromBossTint
+                        ? minBossSpan
+                        : (hasRecentKnownBox ? minActiveDimLen : (allowContrastFallback ? minActiveNormLen : minIdleLen));
+                int edgeGuard = Math.max(5, (int) Math.round(8.0 * wScale));
+                boolean requireBothOuterSides = !usedDarkBar && boxFromBossTint && (!allowContrastFallback || res.trackCoverage < 0.15);
+                boolean idleBossEdgeReject = !allowContrastFallback && boxFromBossTint && (cl <= edgeGuard || cr >= w - 1 - edgeGuard);
+                boolean allowColoredOuter = rod.hasCustomUi;
+                boolean contrastTrackOk = !idleBossEdgeReject && ((!boxFromBossTint && res.trackCoverage >= 0.20)
+                        || hasUniformOuterTrack(buf, w, h, stride, bpp, rOff, bOff, cl, cr, allowColoredOuter, requireBothOuterSides));
+                boolean darkBarOnNonTrackOk = !usedDarkBar || res.trackCoverage >= 0.12
+                        || (estimatedBoxLength <= 1.0 || len >= estimatedBoxLength * 0.65);
+                boolean suddenOceanExplosion = boxFromBossTint && hasRecentKnownBox && estimatedBoxLength > 20.0
+                        && res.trackCoverage < 0.12 && len > estimatedBoxLength * 1.45 && (cl <= edgeGuard || cr >= w - 1 - edgeGuard);
+                boolean contrastInteriorOk = (rod.hasCustomUi && !boxFromBossTint)
                         ? (res.trackCoverage >= 0.15 || hasSmoothUiBoxInterior(buf, w, h, stride, bpp, rOff, bOff, cl, cr, 30.0))
                         : hasSmoothUiBoxInterior(buf, w, h, stride, bpp, rOff, bOff, cl, cr, 18.0);
-                if (len >= minContrastLen && len <= (int) (w * 0.90) && contrastInteriorOk) {
+                if (len >= minContrastLen && len <= (int) (w * 0.90) && contrastTrackOk && darkBarOnNonTrackOk
+                        && contrastInteriorOk && !suddenOceanExplosion) {
                     compEdges[0] = cl;
                     compEdges[1] = cr;
-                    boolean cClipped = tryCompensateBoxEdges(w, nowSec, enhancedTracking, vfxColHits, vfxColThreshold, compEdges);
+                    boolean cClipped = tryCompensateBoxEdges(w, nowSec, enhancedTracking,
+                            boxFromBossTint ? null : vfxColHits, vfxColThreshold, compEdges);
                     double cLeft = compEdges[0];
                     double cRight = compEdges[1];
                     double candCenter = (cLeft + cRight) * 0.5;
@@ -669,9 +726,9 @@ public final class FishingTracker {
                     boolean acceptContrastBox = true;
                     if (allowContrastFallback && hasKnownBoxCenter && (nowSec - lastBoxTimestampSec) < 0.12) {
                         double jumpPx = Math.abs(candCenter - lastKnownBoxCenterX);
-                        double maxJump = Math.max(95.0, w * 0.16);
+                        double maxJump = Math.max(95.0 * wScale, w * 0.16);
                         if (jumpPx > maxJump) {
-                            if (boxJumpConfirmCount > 0 && Math.abs(candCenter - pendingBoxJumpX) <= 35.0) {
+                            if (boxJumpConfirmCount > 0 && Math.abs(candCenter - pendingBoxJumpX) <= 35.0 * wScale) {
                                 boxJumpConfirmCount++;
                             } else {
                                 boxJumpConfirmCount = 1;
@@ -690,13 +747,11 @@ public final class FishingTracker {
                         res.boxLengthPx = cRight - cLeft + 1.0;
                         res.boxCenterX = candCenter;
                         res.boxPixelCount = Math.max(res.boxPixelCount, len * Math.max(2, h / 4));
-                        res.trackingMode = allowContrastFallback ? "ContrastFallback" : "TrackAnchoredContrast";
+                        res.trackingMode = boxFromBossTint
+                                ? "BossTintContrast"
+                                : (allowContrastFallback ? "ContrastFallback" : "TrackAnchoredContrast");
                         if (!cClipped) {
-                            if (estimatedBoxLength <= 1.0) {
-                                estimatedBoxLength = res.boxLengthPx;
-                            } else if (Math.abs(res.boxLengthPx - estimatedBoxLength) <= estimatedBoxLength * 0.35) {
-                                estimatedBoxLength = estimatedBoxLength * 0.7 + res.boxLengthPx * 0.3;
-                            }
+                            updateEstimatedBoxLength(res.boxLengthPx, 0.30);
                         }
                         lastKnownBoxCenterX = res.boxCenterX;
                         hasKnownBoxCenter = true;
@@ -705,6 +760,7 @@ public final class FishingTracker {
                     }
                 }
             }
+            if (!res.boxFound) boxFromBossTint = false;
         }
 
         // 1d. Dimmed hollow dual-edge contrast fallback
@@ -831,7 +887,7 @@ public final class FishingTracker {
         } else if (!foundColorTarget && barContextExists) {
             boolean outerTrackOk = res.boxFound
                     && hasUniformOuterTrack(buf, w, h, stride, bpp, rOff, bOff,
-                    (int) Math.round(res.boxLeftX), (int) Math.round(res.boxRightX), rod.hasCustomUi);
+                    (int) Math.round(res.boxLeftX), (int) Math.round(res.boxRightX), rod.hasCustomUi || boxFromBossTint, false);
             boolean customTrackOk = res.trackCoverage >= 0.10
                     || (rod.hasCustomUi && (res.boxLengthPx >= w * 0.78 || outerTrackOk));
             boolean defaultContrastTrackOk = res.trackCoverage >= 0.12 || outerTrackOk;
@@ -840,13 +896,13 @@ public final class FishingTracker {
                     || res.trackCoverage >= 0.20 || (!rod.hasCustomUi && outerTrackOk));
             boolean trackAnchored = res.trackCoverage >= 0.32 && rod.useContrastFallback;
             if (boxAnchored || trackAnchored || (allowContrastFallback && rod.useContrastFallback && customTrackOk)) {
-                double minContrast = (boxAnchored || trackAnchored) ? (res.trackCoverage >= 0.12 ? 20.0 : 26.0) : 38.0;
+                double minContrast = (boxAnchored || trackAnchored) ? ((res.trackCoverage >= 0.12 || outerTrackOk) ? 20.0 : 26.0) : 38.0;
                 int skipEdge1 = res.boxFound ? (int) Math.round(res.boxLeftX) : -999;
                 int skipEdge2 = res.boxFound ? (int) Math.round(res.boxRightX) : -999;
                 double preferX = (allowContrastFallback && hasKnownTarget && (nowSec - lastTargetTimestampSec) < 0.30)
                         ? lastKnownTargetX : -1.0;
                 if (findContrastTargetLine(buf, w, h, stride, bpp, rOff, bOff, minContrast, skipEdge1, skipEdge2,
-                        isDualEdgeBar, box1ColHits, box2ColHits, rodHasRed, rodHasGreen, rodHasBlue, preferX, contrastTargetXOut)) {
+                        isDualEdgeBar, box1ColHits, box2ColHits, rodHasRed, rodHasGreen, rodHasBlue, preferX, !boxFromBossTint, contrastTargetXOut)) {
                     double contrastX = contrastTargetXOut[0];
                     if (acceptTarget(contrastX, nowSec, w, allowContrastFallback)) {
                         res.targetFound = true;
@@ -940,7 +996,10 @@ public final class FishingTracker {
             double half = (estimatedBoxLength - 1.0) / 2.0;
             double dl = left < 0 ? w : Math.abs(left + half - lastKnownBoxCenterX);
             double dr = right < 0 ? w : Math.abs(right - half - lastKnownBoxCenterX);
-            if (Math.min(dl, dr) <= w * 0.11) {
+            double astraScale = Math.max(0.55, Math.min(2.2, w / 776.0));
+            boolean symmetricBossShrink = left >= 0 && right >= 0 && (right - left) >= w * 0.14
+                    && Math.abs((left + right) * 0.5 - lastKnownBoxCenterX) + 8.0 * astraScale < Math.min(dl, dr);
+            if (!symmetricBossShrink && Math.min(dl, dr) <= w * 0.11) {
                 if (dl < dr) right = left + (int) Math.round(2.0 * half);
                 else left = right - (int) Math.round(2.0 * half);
                 inferred = true;
@@ -951,7 +1010,7 @@ public final class FishingTracker {
                     && ((left >= 0 && right - left >= w * 0.18) || (recent && (left >= 0 || right >= 0))));
         }
         int maxClipPad = inferred ? Math.max(offset * 2, (int) Math.round(estimatedBoxLength * 0.45)) : (offset * 2);
-        if (left < -maxClipPad || right >= w + maxClipPad || right - left < w * 0.18
+        if (left < -maxClipPad || right >= w + maxClipPad || right - left < w * 0.14
                 || right - left > w * 0.94 || (!inferred && left < 0)) {
             return true;
         }
@@ -963,11 +1022,7 @@ public final class FishingTracker {
         f.boxPixelCount = 2 * h;
         f.trackingMode = inferred ? "AstraeusInferred" : "AstraeusRails";
         if (!inferred) {
-            if (estimatedBoxLength <= 1.0) {
-                estimatedBoxLength = f.boxLengthPx;
-            } else if (Math.abs(f.boxLengthPx - estimatedBoxLength) <= estimatedBoxLength * 0.28) {
-                estimatedBoxLength = estimatedBoxLength * 0.85 + f.boxLengthPx * 0.15;
-            }
+            updateEstimatedBoxLength(f.boxLengthPx, 0.15);
         }
         hasKnownBoxCenter = true;
         lastKnownBoxCenterX = f.boxCenterX;
@@ -984,7 +1039,9 @@ public final class FishingTracker {
     }
 
     private void analyzeOnirifalxGradient(byte[] buffer, int stride, int bpp, int rOff, int bOff,
-            double nowSec, boolean allowDimRecovery, TrackingModels.TrackingFrameResult frame, int blackLimit) {
+            double nowSec, boolean allowDimRecovery, TrackingModels.TrackingFrameResult frame, int blackLimit,
+            boolean[] rejectedWidthGlitchOut) {
+        rejectedWidthGlitchOut[0] = false;
         int width = frame.frameWidth;
         int height = frame.frameHeight;
         oniBody = rentZeroed(oniBody, width);
@@ -1072,13 +1129,31 @@ public final class FishingTracker {
         boolean leftClipped = left <= edgeMargin;
         boolean rightClipped = right >= width - 1 - edgeMargin;
         boolean recentWidth = estimatedBoxLength > 0.0 && nowSec - lastBoxTimestampSec < 0.28;
-        boolean clipped = recentWidth && span < estimatedBoxLength * 0.97 && (leftClipped || rightClipped);
+        boolean clipped = recentWidth && span < estimatedBoxLength * 0.97 && span >= estimatedBoxLength * 0.42 && (leftClipped || rightClipped);
         boolean fullGradient = lightCount >= Math.max(5, span * 0.20) && shadeCount >= Math.max(4, span * 0.12)
                 && (shadeSum / shadeCount) - (lightSum / lightCount) >= span * 0.28;
         if (!fullGradient && !(clipped && ((rightClipped && lightCount >= span * 0.28) || (leftClipped && shadeCount >= span * 0.20)))) {
             return;
         }
-        if (!clipped && recentWidth && Math.abs(span - estimatedBoxLength) > estimatedBoxLength * 0.24) return;
+        if (!clipped && recentWidth && Math.abs(span - estimatedBoxLength) > estimatedBoxLength * 0.24) {
+            if (pendingBoxLengthCount > 0 && Math.abs(span - pendingBoxLength) <= Math.max(12.0, pendingBoxLength * 0.14)) {
+                pendingBoxLength = pendingBoxLength * 0.5 + span * 0.5;
+                pendingBoxLengthCount++;
+            } else {
+                pendingBoxLength = span;
+                pendingBoxLengthCount = 1;
+            }
+            if (pendingBoxLengthCount < 3) {
+                rejectedWidthGlitchOut[0] = true;
+                return;
+            }
+            estimatedBoxLength = pendingBoxLength;
+            pendingBoxLength = 0.0;
+            pendingBoxLengthCount = 0;
+        } else if (!clipped) {
+            pendingBoxLength = 0.0;
+            pendingBoxLengthCount = 0;
+        }
 
         frame.boxFound = true;
         frame.boxLeftX = clipped && leftClipped ? right - estimatedBoxLength + 1 : left;
@@ -1159,6 +1234,169 @@ public final class FishingTracker {
         }
     }
 
+    private void tryRecoverBossTintedBarForSpecialRod(byte[] buf, int w, int h, int stride, int bpp, int rOff, int bOff,
+            RodProfile rod, double nowSec, boolean allowContrastFallback, boolean enhancedTracking,
+            boolean useBlackOnirifalxTarget, int blackLimit, TrackingModels.TrackingFrameResult res) {
+        int hueMask = computeRodHueEnvelopeMask(rod);
+        boolean rodHasRed = (hueMask & 1) != 0;
+        boolean rodHasGreen = (hueMask & 2) != 0;
+        boolean rodHasBlue = (hueMask & 4) != 0;
+        int rodMaxBoxSat = computeMaxBoxSaturation(rod);
+        double wScale = Math.max(0.55, Math.min(2.2, w / 776.0));
+        boolean hasRecentKnownBox = allowContrastFallback && hasKnownBoxCenter && (nowSec - lastBoxTimestampSec) < 0.22;
+        int minBossFloor = Math.max(26, (int) Math.round(42.0 * wScale));
+        int minBossDefault = Math.max(30, (int) Math.round(48.0 * wScale));
+        int minBossSpan = hasRecentKnownBox ? Math.max(minBossFloor, (int) Math.round(estimatedBoxLength * 0.26)) : minBossDefault;
+        boolean bossTint = false;
+        boolean found = findAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rOff, bOff, rod.trackColor,
+                rodHasRed, rodHasGreen, rodHasBlue, rodMaxBoxSat, true, !allowContrastFallback,
+                false, hasRecentKnownBox, true, minBossDefault, true, false, contrastBounds);
+        if (!found && enhancedTracking) {
+            found = findAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rOff, bOff, rod.trackColor,
+                    rodHasRed, rodHasGreen, rodHasBlue, rodMaxBoxSat, true, !allowContrastFallback,
+                    true, hasRecentKnownBox, true, minBossSpan, true, false, contrastBounds);
+            bossTint = found;
+        }
+        if (!found) return;
+
+        int cl = contrastBounds[0];
+        int cr = contrastBounds[1];
+        boolean usedDarkBar = contrastBounds[2] != 0;
+        int len = cr - cl + 1;
+        int minLen = bossTint ? minBossSpan : (hasRecentKnownBox ? Math.max(12, (int) Math.round(16.0 * wScale)) : minBossDefault);
+        if (len < minLen || len > (int) (w * 0.90)) return;
+        boolean requireBothSides = !usedDarkBar && res.trackCoverage < 0.15;
+        if (!hasUniformOuterTrack(buf, w, h, stride, bpp, rOff, bOff, cl, cr, true, requireBothSides)) return;
+        if (!hasSmoothUiBoxInterior(buf, w, h, stride, bpp, rOff, bOff, cl, cr, 18.0)) return;
+        int edgeGuard = Math.max(5, (int) Math.round(8.0 * wScale));
+        if (bossTint && hasRecentKnownBox && estimatedBoxLength > 20.0 && res.trackCoverage < 0.12
+                && len > estimatedBoxLength * 1.45 && (cl <= edgeGuard || cr >= w - 1 - edgeGuard)) return;
+
+        compEdges[0] = cl;
+        compEdges[1] = cr;
+        boolean clipped = tryCompensateBoxEdges(w, nowSec, enhancedTracking, null, 0, compEdges);
+        double cLeft = compEdges[0];
+        double cRight = compEdges[1];
+        if (cLeft < -24.0 * wScale || cRight > w + 24.0 * wScale) return;
+        double candCenter = (cLeft + cRight) * 0.5;
+        if (allowContrastFallback && hasKnownBoxCenter && (nowSec - lastBoxTimestampSec) < 0.25) {
+            double jumpPx = Math.abs(candCenter - lastKnownBoxCenterX);
+            double maxJump = Math.max(95.0 * wScale, w * 0.16);
+            if (jumpPx > maxJump) return;
+        }
+
+        res.boxFound = true;
+        res.boxLeftX = cLeft;
+        res.boxRightX = cRight;
+        res.boxCenterX = candCenter;
+        res.boxLengthPx = cRight - cLeft + 1.0;
+        res.boxPixelCount = Math.max(res.boxPixelCount, len * Math.max(2, h / 4));
+        res.trackingMode = bossTint ? "BossTintContrast" : "ContrastFallback";
+        if (!clipped) updateEstimatedBoxLength(res.boxLengthPx, 0.25);
+        lastKnownBoxCenterX = res.boxCenterX;
+        hasKnownBoxCenter = true;
+        lastBoxTimestampSec = nowSec;
+        boxJumpConfirmCount = 0;
+
+        double preferX = (allowContrastFallback && hasKnownTarget && (nowSec - lastTargetTimestampSec) < 0.30)
+                ? lastKnownTargetX : -1.0;
+        if (useBlackOnirifalxTarget) {
+            int[] targetHits = colTarget = rentZeroed(colTarget, w);
+            int[] targetTop = colTargetTop = rentZeroed(colTargetTop, w);
+            int[] targetBot = colTargetBot = rentZeroed(colTargetBot, w);
+            int topEnd = Math.max(2, h / 3);
+            int botStart = Math.min(h - 2, (h * 2) / 3);
+            int scanL = Math.max(0, cl + 3);
+            int scanR = Math.min(w - 1, cr - 3);
+            for (int y = 0; y < h; y++) {
+                int rowOff = y * stride;
+                for (int x = scanL; x <= scanR; x++) {
+                    int idx = rowOff + x * bpp;
+                    int pr = buf[idx + rOff] & 0xFF;
+                    int pg = buf[idx + 1] & 0xFF;
+                    int pb = buf[idx + bOff] & 0xFF;
+                    if (Math.max(pr, Math.max(pg, pb)) < blackLimit) {
+                        targetHits[x]++;
+                        if (y < topEnd) targetTop[x]++;
+                        else if (y >= botStart) targetBot[x]++;
+                    }
+                }
+            }
+            int targetMin = Math.max(4, h * 36 / 100);
+            int bandMin = Math.max(1, h / 10);
+            int[] straight = colStraight = rentZeroed(colStraight, w);
+            for (int x = scanL; x <= scanR; x++) {
+                if (targetHits[x] >= targetMin && targetTop[x] >= bandMin && targetBot[x] >= bandMin) {
+                    straight[x] = targetHits[x];
+                }
+            }
+            if (findBestColumnCluster(straight, targetMin, Math.max(8, w / 45), clusterCenterOut, clusterMassOut, Math.max(14, w / 42), preferX)
+                    && acceptTarget(clusterCenterOut[0], nowSec, w, allowContrastFallback)) {
+                res.targetFound = true;
+                res.targetLineX = clusterCenterOut[0];
+                res.targetPixelCount = clusterMassOut[0];
+                hasKnownTarget = true;
+                lastKnownTargetX = res.targetLineX;
+                lastTargetTimestampSec = nowSec;
+                return;
+            }
+        } else if (rod.targetLineColor > 0) {
+            int tr = RodProfile.r(rod.targetLineColor), tg = RodProfile.g(rod.targetLineColor), tb = RodProfile.b(rod.targetLineColor);
+            int tTol = Math.min(42, Math.max(14, rod.targetLineTolerance));
+            int[] targetHits = colTarget = rentZeroed(colTarget, w);
+            int[] targetTop = colTargetTop = rentZeroed(colTargetTop, w);
+            int[] targetBot = colTargetBot = rentZeroed(colTargetBot, w);
+            int topEnd = Math.max(2, h / 3);
+            int botStart = Math.min(h - 2, (h * 2) / 3);
+            int skipEdge = Math.max(4, (int) Math.round(5.0 * wScale));
+            for (int y = 0; y < h; y++) {
+                int rowOff = y * stride;
+                for (int x = 0; x < w; x++) {
+                    if (Math.abs(x - cl) <= skipEdge || Math.abs(x - cr) <= skipEdge) continue;
+                    int idx = rowOff + x * bpp;
+                    int pr = buf[idx + rOff] & 0xFF;
+                    int pg = buf[idx + 1] & 0xFF;
+                    int pb = buf[idx + bOff] & 0xFF;
+                    if (matchColorAdaptive(pr, pg, pb, tr, tg, tb, tTol, rod.adaptiveDimming, false, false, 0)) {
+                        targetHits[x]++;
+                        if (y < topEnd) targetTop[x]++;
+                        else if (y >= botStart) targetBot[x]++;
+                    }
+                }
+            }
+            int targetMin = Math.max(4, h * 36 / 100);
+            int bandMin = Math.max(1, h / 10);
+            int[] straight = colStraight = rentZeroed(colStraight, w);
+            for (int x = 0; x < w; x++) {
+                if (targetHits[x] >= targetMin && targetTop[x] >= bandMin && targetBot[x] >= bandMin) {
+                    straight[x] = targetHits[x];
+                }
+            }
+            if (findBestColumnCluster(straight, targetMin, Math.max(10, (int) Math.round(14.0 * wScale)),
+                    clusterCenterOut, clusterMassOut, Math.max(18, (int) Math.round(26.0 * wScale)), preferX)
+                    && acceptTarget(clusterCenterOut[0], nowSec, w, allowContrastFallback)) {
+                res.targetFound = true;
+                res.targetLineX = clusterCenterOut[0];
+                res.targetPixelCount = clusterMassOut[0];
+                hasKnownTarget = true;
+                lastKnownTargetX = res.targetLineX;
+                lastTargetTimestampSec = nowSec;
+                return;
+            }
+        }
+
+        if (findContrastTargetLine(buf, w, h, stride, bpp, rOff, bOff, 20.0, (int) Math.round(cLeft), (int) Math.round(cRight),
+                false, null, null, rodHasRed, rodHasGreen, rodHasBlue, preferX, !bossTint, contrastTargetXOut)
+                && acceptTarget(contrastTargetXOut[0], nowSec, w, allowContrastFallback)) {
+            res.targetFound = true;
+            res.targetLineX = contrastTargetXOut[0];
+            res.targetPixelCount = Math.max(8, h / 2);
+            hasKnownTarget = true;
+            lastKnownTargetX = res.targetLineX;
+            lastTargetTimestampSec = nowSec;
+        }
+    }
+
     public TrackingModels.PdControlOutput computePdControl(TrackingModels.TrackingFrameResult frame,
             RodProfile rod, MacroConfig cfg, double deltaTimeSec, boolean currentHolding, double nowSec) {
         TrackingModels.PdControlOutput outp = new TrackingModels.PdControlOutput();
@@ -1176,27 +1414,12 @@ public final class FishingTracker {
                     : (1.0 + Math.max(0.01, deltaTimeSec));
         }
 
-        double smoothBoxLen = (estimatedBoxLength > 10.0 && Math.abs(estimatedBoxLength - frame.boxLengthPx) <= frame.frameWidth * 0.06)
-                ? estimatedBoxLength : frame.boxLengthPx;
-        boolean inferredGeom = "DualEdgeInferred".equals(frame.trackingMode) || "AstraeusInferred".equals(frame.trackingMode);
-        boolean narrowBar = !inferredGeom && smoothBoxLen > 10.0
-                && (inNarrowBarMode ? smoothBoxLen <= frame.frameWidth * 0.27 : smoothBoxLen <= frame.frameWidth * 0.25);
-        inNarrowBarMode = narrowBar;
         String rodKey = rod != null && rod.name != null ? rod.name : "";
-        if (!narrowBar || learnedAccelWidth != frame.frameWidth
-                || learnedAccelRodName == null || !learnedAccelRodName.equalsIgnoreCase(rodKey)) {
-            recovery.clear();
-            if ("Recover".equals(pendingModeLabel) || "Recenter".equals(pendingModeLabel)) {
-                pendingDwellFlip = false;
-            }
-        }
-
         if (lastControlObservationSec > 0.0 && nowSec > 0.0) {
             double elapsedObs = nowSec - lastControlObservationSec;
             if (elapsedObs > 0.085 || elapsedObs <= 0.0) {
                 deltaTimeSec = elapsedObs;
                 resetControlMotion();
-                inNarrowBarMode = narrowBar;
                 lastControlObservationSec = nowSec;
             } else if (elapsedObs < 0.024 && hasLastBoxCenterForVel && hasLastTargetXForVel
                     && frame.boxCenterX == lastBoxCenterForVel && frame.targetLineX == lastTargetXForVel) {
@@ -1333,7 +1556,6 @@ public final class FishingTracker {
         double wallSafeInset = Math.max(18.0 * scale, halfBox * 0.26);
         double edgeEps = 6.0 * scale;
         if (frame.targetLineX < wallZone && boxLeftEdge > edgeEps) {
-            recovery.clear();
             double leftStopDist = clampedBoxVel < 0.0 ? (clampedBoxVel * clampedBoxVel) / (2.0 * estAccelRight * 0.85) : 0.0;
             boolean cushionWall = clampedBoxVel < -260.0 * scale && clampedTgtVel >= -30.0 * scale
                     && leftStopDist > boxLeftEdge + 12.0 * scale && frame.targetLineX >= boxLeftEdge + wallSafeInset;
@@ -1346,7 +1568,6 @@ public final class FishingTracker {
             return outp;
         }
         if (frame.targetLineX > frame.frameWidth - wallZone && boxRightEdge < frame.frameWidth - edgeEps) {
-            recovery.clear();
             double rightStopDist = clampedBoxVel > 0.0
                     ? ((clampedBoxVel * clampedBoxVel) / (2.0 * estAccelLeft * 0.85) + clampedBoxVel * releaseLagSec * 0.5)
                     : 0.0;
@@ -1360,9 +1581,6 @@ public final class FishingTracker {
             hasLastError = true;
             return outp;
         }
-
-        boolean pinnedIntoWall = (boxLeftEdge <= edgeEps && !currentHolding) || (boxRightEdge >= frame.frameWidth - edgeEps && currentHolding);
-        if (narrowBar && !pinnedIntoWall) recovery.observe(deltaTimeSec, currentHolding, clampedBoxVel, clampedTgtVel);
 
         boolean fishFleeing = (error * clampedTgtVel) > 0.0;
         double brakeAccel = (clampedBoxVel >= 0.0 ? estAccelLeft : estAccelRight) * 0.85;
@@ -1433,19 +1651,9 @@ public final class FishingTracker {
 
         double projErr75 = (frame.targetLineX + clampedTgtVel * 0.075) - (frame.boxCenterX + clampedBoxVel * 0.075);
         boolean edgeDanger = Math.abs(error) > halfBox * 0.48 || Math.abs(projErr75) > halfBox * 0.64;
-        if (Math.abs(error) > halfBox * 0.72 && Math.signum(error) * (clampedTgtVel - clampedBoxVel) > -60.0 * scale) {
+        if (Math.abs(error) > halfBox * 0.72 && error * (clampedTgtVel - clampedBoxVel) > -60.0 * scale * scale) {
             desiredHold = error > 0.0;
             modeLabel = "EdgeSave";
-        }
-
-        if (narrowBar) {
-            recNextOut[0] = desiredHold;
-            recLabelOut[0] = modeLabel;
-            if (recovery.recover(nowSec, error, halfBox, frame.frameWidth / 776.0,
-                    clampedBoxVel - clampedTgtVel, sinceSwitchMs, currentHolding, recNextOut, recLabelOut)) {
-                desiredHold = recNextOut[0];
-                modeLabel = recLabelOut[0];
-            }
         }
 
         double calmCenterBand = Math.max(9.0 * scale, boxLen * 0.10);
@@ -1456,7 +1664,7 @@ public final class FishingTracker {
         boolean outsideCalmCenter = Math.abs(error) > calmCenterBand;
 
         double requiredDwellMs;
-        if (edgeDanger || "Recover".equals(modeLabel) || "Recenter".equals(modeLabel)) {
+        if (edgeDanger) {
             requiredDwellMs = 0.0;
         } else if (urgentOrBraking) {
             requiredDwellMs = Math.min(10.0, baseMinSwitchMs * 0.18);
@@ -1712,7 +1920,8 @@ public final class FishingTracker {
     private boolean findContrastTargetLine(byte[] buf, int w, int h, int stride, int bpp, int rOff, int bOff,
             double minContrast, int skipEdgeLeft, int skipEdgeRight,
             boolean isDualEdgeBar, int[] box1ColHits, int[] box2ColHits,
-            boolean rodHasRed, boolean rodHasGreen, boolean rodHasBlue, double preferTargetX, double[] bestXOut) {
+            boolean rodHasRed, boolean rodHasGreen, boolean rodHasBlue, double preferTargetX,
+            boolean ignoreForeignVfx, double[] bestXOut) {
         bestXOut[0] = 0.0;
         if (w < 30 || h < 6) return false;
 
@@ -1744,7 +1953,7 @@ public final class FishingTracker {
                 int pr = buf[idx + rOff] & 0xFF;
                 int pg = buf[idx + 1] & 0xFF;
                 int pb = buf[idx + bOff] & 0xFF;
-                if (isForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue)) continue;
+                if (ignoreForeignVfx && isForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue)) continue;
                 colB[x] += pb; colG[x] += pg; colR[x] += pr; colCnt[x]++;
                 if (isTop) { topB[x] += pb; topG[x] += pg; topR[x] += pr; topCnt[x]++; }
                 else { botB[x] += pb; botG[x] += pg; botR[x] += pr; botCnt[x]++; }
@@ -2026,7 +2235,7 @@ public final class FishingTracker {
     }
 
     private static boolean hasUniformOuterTrack(byte[] buf, int w, int h, int stride, int bpp, int rOff, int bOff,
-            int boxLeft, int boxRight, boolean allowColoredTrack) {
+            int boxLeft, int boxRight, boolean allowColoredTrack, boolean requireBothSides) {
         if (w < 60 || h < 8) return false;
         int leftEnd = Math.max(-1, boxLeft - 8);
         int rightStart = Math.min(w, boxRight + 8);
@@ -2036,9 +2245,10 @@ public final class FishingTracker {
         if (!hasLeft && !hasRight) return false;
 
         double maxLuma = allowColoredTrack ? 125.0 : 108.0;
-        double maxSat = allowColoredTrack ? 90.0 : 48.0;
+        double maxSat = allowColoredTrack ? 90.0 : 28.0;
         boolean leftClean = hasLeft && lStats[0] <= maxLuma && lStats[1] <= maxSat && lStats[2] <= 16.0 && lStats[3] <= 24.0;
         boolean rightClean = hasRight && rStats[0] <= maxLuma && rStats[1] <= maxSat && rStats[2] <= 16.0 && rStats[3] <= 24.0;
+        if (requireBothSides) return leftClean && rightClean;
         if (!leftClean && !rightClean) return false;
 
         boolean bigLeft = (leftEnd + 1) >= 36;
@@ -2092,10 +2302,89 @@ public final class FishingTracker {
         return maxSat;
     }
 
+    private boolean hasFullVerticalUiBarHeight(byte[] buf, int w, int h, int stride, int bpp, int rOff, int bOff,
+            int left, int right, int bgR, int bgG, int bgB, double minDist, boolean darkerThanBg, double bgLuma, double minHeightRatio) {
+        if (h < 10 || right - left < 12) return true;
+        int effectiveBandH = h;
+        int[] trackHeights = fvTrackHeights;
+        int tCnt = 0;
+        int outerLeftEnd = left - 6;
+        int outerRightStart = right + 6;
+        for (int side = 0; side < 2; side++) {
+            int sx0 = side == 0 ? 2 : outerRightStart;
+            int sx1 = side == 0 ? outerLeftEnd : (w - 3);
+            if (sx1 - sx0 < 6) continue;
+            int sStep = Math.max(1, (sx1 - sx0) / 8);
+            for (int x = sx0; x <= sx1 && tCnt < 16; x += sStep) {
+                int bgRows = 0;
+                for (int y = 0; y < h; y++) {
+                    int idx = y * stride + x * bpp;
+                    int pr = buf[idx + rOff] & 0xFF, pg = buf[idx + 1] & 0xFF, pb = buf[idx + bOff] & 0xFF;
+                    int dr = pr - bgR, dg = pg - bgG, db = pb - bgB;
+                    if (dr * dr + dg * dg + db * db <= 28 * 28) bgRows++;
+                }
+                if (bgRows >= h / 3) trackHeights[tCnt++] = bgRows;
+            }
+        }
+        if (tCnt >= 3) {
+            Arrays.sort(trackHeights, 0, tCnt);
+            effectiveBandH = Math.max(Math.max(10, h / 2), Math.min(h, trackHeights[tCnt / 2]));
+        }
+
+        int x0 = Math.max(0, left + 4);
+        int x1 = Math.min(w - 1, right - 4);
+        if (x1 <= x0) return true;
+        int step = Math.max(1, (x1 - x0) / 24);
+        int[] fills = fvFills;
+        int count = 0;
+        double minDistSq = minDist * minDist;
+        for (int x = x0; x <= x1 && count < 28; x += step) {
+            int hitRows = 0;
+            for (int y = 0; y < h; y++) {
+                int idx = y * stride + x * bpp;
+                int pr = buf[idx + rOff] & 0xFF, pg = buf[idx + 1] & 0xFF, pb = buf[idx + bOff] & 0xFF;
+                double dr = pr - bgR, dg = pg - bgG, db = pb - bgB;
+                if (dr * dr + dg * dg + db * db >= minDistSq) {
+                    if (!darkerThanBg || (0.299 * pr + 0.587 * pg + 0.114 * pb) < bgLuma - 10.0) {
+                        hitRows++;
+                    }
+                }
+            }
+            fills[count++] = hitRows;
+        }
+        if (count == 0) return true;
+        Arrays.sort(fills, 0, count);
+        return fills[count / 2] >= (int) Math.ceil(effectiveBandH * minHeightRatio);
+    }
+
+    private boolean tryComputeEdgeMedian(int[] colR, int[] colG, int[] colB, boolean[] vfxCol,
+            int startX, int endX, int[] rgbOut) {
+        rgbOut[0] = 0; rgbOut[1] = 0; rgbOut[2] = 0;
+        int span = endX - startX + 1;
+        if (span < 4) return false;
+        int[] rs = acEdgeR = rentInt(acEdgeR, span);
+        int[] gs = acEdgeG = rentInt(acEdgeG, span);
+        int[] bs = acEdgeB = rentInt(acEdgeB, span);
+        int n = 0;
+        for (int x = startX; x <= endX; x++) {
+            if (vfxCol[x]) continue;
+            rs[n] = colR[x]; gs[n] = colG[x]; bs[n] = colB[x];
+            n++;
+        }
+        if (n < 4) return false;
+        Arrays.sort(rs, 0, n);
+        Arrays.sort(gs, 0, n);
+        Arrays.sort(bs, 0, n);
+        rgbOut[0] = rs[n / 2]; rgbOut[1] = gs[n / 2]; rgbOut[2] = bs[n / 2];
+        return true;
+    }
+
     private boolean findAdaptiveContrastSliderBox(byte[] buf, int w, int h, int stride, int bpp, int rOff, int bOff,
             int rodTrackRgb, boolean rodHasRed, boolean rodHasGreen, boolean rodHasBlue,
-            int rodMaxBoxSat, boolean requireTrackLikeBg, boolean strictColdStart, int[] outBounds) {
-        outBounds[0] = 0; outBounds[1] = 0;
+            int rodMaxBoxSat, boolean requireTrackLikeBg, boolean strictColdStart,
+            boolean allowBossHue, boolean allowDeepDim, boolean requireFullHeight, int minBossSpan,
+            boolean allowWideBarBg, boolean strictNeutralBg, int[] outBounds) {
+        outBounds[0] = 0; outBounds[1] = 0; outBounds[2] = 0;
         if (w < 40 || h < 6) return false;
 
         int y0 = h / 4;
@@ -2121,7 +2410,7 @@ public final class FishingTracker {
                 int pr = buf[idx + rOff] & 0xFF;
                 int pg = buf[idx + 1] & 0xFF;
                 int pb = buf[idx + bOff] & 0xFF;
-                if (isForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue)) continue;
+                if (!allowBossHue && isForeignSlashVfx(pr, pg, pb, rodHasRed, rodHasGreen, rodHasBlue)) continue;
                 tmpR[n] = pr; tmpG[n] = pg; tmpB[n] = pb;
                 n++;
             }
@@ -2139,7 +2428,9 @@ public final class FishingTracker {
         if (validCount < (w * 35) / 100) return false;
 
         Arrays.sort(packedLumaIdx, 0, validCount);
-        int bgCount = Math.max(10, (validCount * 35) / 100);
+        int bgPct = allowWideBarBg ? 15 : 35;
+        int bgCount = Math.max(10, (validCount * bgPct) / 100);
+        if (bgCount > validCount) bgCount = validCount;
 
         int[] bgRs = acBgR = rentInt(acBgR, bgCount);
         int[] bgGs = acBgG = rentInt(acBgG, bgCount);
@@ -2150,36 +2441,97 @@ public final class FishingTracker {
         }
         Arrays.sort(bgRs, 0, bgCount); Arrays.sort(bgGs, 0, bgCount); Arrays.sort(bgBs, 0, bgCount);
         int bgR = bgRs[bgCount / 2], bgG = bgGs[bgCount / 2], bgB = bgBs[bgCount / 2];
+        double bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+
+        // Darker-than-track boss control bar check (e.g. Dreadfin BLACK bar) with strict outer-track safety
+        boolean useDarkBarOnTrack = false;
+        if (bgLuma <= 22.0 && validCount >= (w * 60) / 100) {
+            int hiStart = (validCount * 85) / 100;
+            int hiEnd = Math.min(validCount, (validCount * 97) / 100);
+            int hiCount = hiEnd - hiStart;
+            if (hiCount >= 10) {
+                int[] hiRs = acHiR = rentInt(acHiR, hiCount);
+                int[] hiGs = acHiG = rentInt(acHiG, hiCount);
+                int[] hiBs = acHiB = rentInt(acHiB, hiCount);
+                for (int i = 0; i < hiCount; i++) {
+                    int cx = (int) (packedLumaIdx[hiStart + i] & 0xFFFFFL);
+                    hiRs[i] = colR[cx]; hiGs[i] = colG[cx]; hiBs[i] = colB[cx];
+                }
+                Arrays.sort(hiRs, 0, hiCount); Arrays.sort(hiGs, 0, hiCount); Arrays.sort(hiBs, 0, hiCount);
+                int hiR = hiRs[hiCount / 2], hiG = hiGs[hiCount / 2], hiB = hiBs[hiCount / 2];
+                double hiLuma = 0.299 * hiR + 0.587 * hiG + 0.114 * hiB;
+                int hiSat = Math.max(hiR, Math.max(hiG, hiB)) - Math.min(hiR, Math.min(hiG, hiB));
+                double darkToHiDist = dist3(hiR - bgR, hiG - bgG, hiB - bgB);
+                double hiMaxLuma = strictNeutralBg ? 62.0 : 88.0;
+                int hiMaxSat = strictNeutralBg ? 22 : 38;
+                if (hiLuma >= 32.0 && hiLuma <= hiMaxLuma && hiSat <= hiMaxSat && darkToHiDist >= 18.0) {
+                    double hiSpreadSum = 0.0;
+                    for (int i = 0; i < hiCount; i++) {
+                        int cx = (int) (packedLumaIdx[hiStart + i] & 0xFFFFFL);
+                        hiSpreadSum += Math.abs(colR[cx] - hiR) + Math.abs(colG[cx] - hiG) + Math.abs(colB[cx] - hiB);
+                    }
+                    if ((hiSpreadSum / (hiCount * 3.0)) <= 12.0) {
+                        int edgeW = Math.max(8, w / 16);
+                        boolean hasL = tryComputeEdgeMedian(colR, colG, colB, vfxCol, 0, Math.min(w - 1, edgeW - 1), edgeMedOut);
+                        int lR = edgeMedOut[0], lG = edgeMedOut[1], lB = edgeMedOut[2];
+                        boolean hasR = tryComputeEdgeMedian(colR, colG, colB, vfxCol, Math.max(0, w - edgeW), w - 1, edgeMedOut);
+                        int rR = edgeMedOut[0], rG = edgeMedOut[1], rB = edgeMedOut[2];
+                        double dL = hasL ? dist3(lR - hiR, lG - hiG, lB - hiB) : 999.0;
+                        double dR = hasR ? dist3(rR - hiR, rG - hiG, rB - hiB) : 999.0;
+                        boolean bothEdgesMatchTrack = hasL && hasR && dL <= 16.0 && dR <= 16.0;
+                        boolean oneEdgeMatchesExactRodTrack = (dL <= 16.0 || dR <= 16.0) && rodTrackRgb > 0
+                                && RodProfile.colorDistance((hiR << 16) | (hiG << 8) | hiB, rodTrackRgb) <= 18.0
+                                && RodProfile.colorDistance((bgR << 16) | (bgG << 8) | bgB, rodTrackRgb) >= 30.0;
+                        if (bothEdgesMatchTrack || oneEdgeMatchesExactRodTrack) {
+                            bgR = hiR; bgG = hiG; bgB = hiB;
+                            bgLuma = hiLuma;
+                            useDarkBarOnTrack = true;
+                        }
+                    }
+                }
+            }
+        }
 
         if (requireTrackLikeBg) {
-            double bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
             int bgSat = Math.max(bgR, Math.max(bgG, bgB)) - Math.min(bgR, Math.min(bgG, bgB));
             double distToRodTrack = rodTrackRgb > 0
                     ? RodProfile.colorDistance((bgR << 16) | (bgG << 8) | bgB, rodTrackRgb) : 999.0;
+            int maxBgSat = strictNeutralBg ? 26 : ((allowBossHue && !strictColdStart) ? 58 : 52);
             if (bgLuma > 115.0 && distToRodTrack > 75.0) return false;
-            if (bgSat > 52 && distToRodTrack > 65.0) return false;
+            if (bgSat > maxBgSat && distToRodTrack > 65.0) return false;
 
-            double spreadSum = 0.0;
-            for (int i = 0; i < bgCount; i++) {
-                int cx = (int) (packedLumaIdx[i] & 0xFFFFFL);
-                spreadSum += Math.abs(colR[cx] - bgR) + Math.abs(colG[cx] - bgG) + Math.abs(colB[cx] - bgB);
+            if (!useDarkBarOnTrack) {
+                double spreadSum = 0.0;
+                for (int i = 0; i < bgCount; i++) {
+                    int cx = (int) (packedLumaIdx[i] & 0xFFFFFL);
+                    spreadSum += Math.abs(colR[cx] - bgR) + Math.abs(colG[cx] - bgG) + Math.abs(colB[cx] - bgB);
+                }
+                if ((spreadSum / (bgCount * 3.0)) > 24.0) return false;
             }
-            if ((spreadSum / (bgCount * 3.0)) > 24.0) return false;
         }
 
         double[] distBg = acDistBg = rentZeroedDouble(acDistBg, w);
         double[] validDists = acValidDists = rentDouble(acValidDists, validCount);
         for (int i = 0; i < validCount; i++) {
             int cx = (int) (packedLumaIdx[i] & 0xFFFFFL);
-            double d = dist3(colR[cx] - bgR, colG[cx] - bgG, colB[cx] - bgB);
+            double colLuma = 0.299 * colR[cx] + 0.587 * colG[cx] + 0.114 * colB[cx];
+            double d = 0.0;
+            if (!useDarkBarOnTrack || colLuma < bgLuma - 10.0) {
+                d = dist3(colR[cx] - bgR, colG[cx] - bgG, colB[cx] - bgB);
+            }
             distBg[cx] = d;
             validDists[i] = d;
         }
         Arrays.sort(validDists, 0, validCount);
-        double p92 = validDists[(validCount * 92) / 100];
-        if (p92 < 26.0) return false;
+        int peakIdx = allowDeepDim
+                ? Math.min(validCount - 1, (validCount * 97) / 100)
+                : ((validCount * 92) / 100);
+        double peakDist = validDists[peakIdx];
+        double minPeakDist = allowDeepDim ? 16.5 : 26.0;
+        if (peakDist < minPeakDist) return false;
 
-        double thresh = Math.max(25.0, Math.min(72.0, p92 * 0.42));
+        double threshFloor = allowDeepDim ? 15.5 : 25.0;
+        double thresh = Math.max(threshFloor, Math.min(72.0, peakDist * 0.42));
         int bestSpan = 0, bestL = 0, bestR = 0;
         int vfxBridge = Math.max(42, w / 16);
 
@@ -2203,7 +2555,32 @@ public final class FishingTracker {
             if (span > bestSpan) { bestSpan = span; bestL = start; bestR = lastValid; }
         }
 
-        if (bestSpan >= 24 && bestSpan <= (int) (w * 0.90)) {
+        double wScale = Math.max(0.55, Math.min(2.2, w / 776.0));
+        int minBossFloor = Math.max(26, (int) Math.round(42.0 * wScale));
+        int minSpan = allowBossHue
+                ? Math.max(minBossFloor, minBossSpan)
+                : (allowDeepDim ? Math.max(12, (int) Math.round(16.0 * wScale)) : Math.max(16, (int) Math.round(24.0 * wScale)));
+        int maxSpan = useDarkBarOnTrack ? (int) (w * 0.86) : (int) (w * 0.90);
+        if (bestSpan >= minSpan && bestSpan <= maxSpan) {
+            if (bestSpan >= Math.max(24, (int) Math.round(40.0 * wScale))) {
+                int nonVfxSpanCols = 0, gapRuns = 0, solidHits = 0;
+                boolean inGap = false;
+                for (int x = bestL; x <= bestR; x++) {
+                    if (vfxCol[x]) { inGap = false; continue; }
+                    nonVfxSpanCols++;
+                    if (distBg[x] > thresh) {
+                        solidHits++;
+                        inGap = false;
+                    } else if (!inGap) {
+                        gapRuns++;
+                        inGap = true;
+                    }
+                }
+                if (gapRuns > 3 || (nonVfxSpanCols > 0 && (double) solidHits / nonVfxSpanCols < 0.72)) {
+                    return false;
+                }
+            }
+
             int boxValid = 0;
             int[] bRs = acBoxR = rentInt(acBoxR, bestSpan);
             int[] bGs = acBoxG = rentInt(acBoxG, bestSpan);
@@ -2213,26 +2590,58 @@ public final class FishingTracker {
                 bRs[boxValid] = colR[x]; bGs[boxValid] = colG[x]; bBs[boxValid] = colB[x];
                 boxValid++;
             }
-            if (boxValid < 12) return false;
+            int minBoxValid = allowDeepDim ? 10 : 12;
+            if (boxValid < minBoxValid) return false;
             Arrays.sort(bRs, 0, boxValid);
             Arrays.sort(bGs, 0, boxValid);
             Arrays.sort(bBs, 0, boxValid);
             int boxR = bRs[boxValid / 2], boxG = bGs[boxValid / 2], boxB = bBs[boxValid / 2];
             int boxSat = Math.max(boxR, Math.max(boxG, boxB)) - Math.min(boxR, Math.min(boxG, boxB));
 
-            if (!rodHasBlue && !rodHasGreen && (boxB - boxR) >= 48 && (boxG - boxR) >= 36) return false;
-            if (rodMaxBoxSat < 45 && boxSat > 60) return false;
+            if (!allowBossHue) {
+                if (!rodHasBlue && !rodHasGreen && (boxB - boxR) >= 48 && (boxG - boxR) >= 36) return false;
+                if (rodMaxBoxSat < 45 && boxSat > 60) return false;
+            }
 
-            if (strictColdStart || requireTrackLikeBg) {
-                double maxSpread = strictColdStart ? 22.0 : 28.0;
-                double boxSpread = 0.0;
-                for (int i = 0; i < boxValid; i++) {
-                    boxSpread += Math.abs(bRs[i] - boxR) + Math.abs(bGs[i] - boxG) + Math.abs(bBs[i] - boxB);
+            if (requireFullHeight || useDarkBarOnTrack) {
+                double minRatio = (strictColdStart || !allowDeepDim) ? 0.64 : 0.58;
+                if (!hasFullVerticalUiBarHeight(buf, w, h, stride, bpp, rOff, bOff, bestL, bestR,
+                        bgR, bgG, bgB, Math.max(14.0, thresh * 0.65), useDarkBarOnTrack, bgLuma, minRatio)) {
+                    return false;
                 }
-                if ((boxSpread / (boxValid * 3.0)) > maxSpread) return false;
+            }
+
+            if (strictColdStart || requireTrackLikeBg || allowBossHue) {
+                if (allowBossHue) {
+                    double[] colDevs = acColDevs = rentDouble(acColDevs, boxValid);
+                    int farChannelCols = 0;
+                    int ci = 0;
+                    for (int x = bestL; x <= bestR; x++) {
+                        if (vfxCol[x] || distBg[x] <= thresh) continue;
+                        int dr = Math.abs(colR[x] - boxR);
+                        int dg = Math.abs(colG[x] - boxG);
+                        int db = Math.abs(colB[x] - boxB);
+                        colDevs[ci++] = (dr + dg + db) / 3.0;
+                        if (Math.max(dr, Math.max(dg, db)) > 48) farChannelCols++;
+                    }
+                    if (farChannelCols > (boxValid * 34) / 100) return false;
+                    Arrays.sort(colDevs, 0, ci);
+                    int trimCount = Math.max(1, (ci * 72) / 100);
+                    double trimSum = 0.0;
+                    for (int i = 0; i < trimCount; i++) trimSum += colDevs[i];
+                    if ((trimSum / trimCount) > (strictColdStart ? 18.0 : 20.0)) return false;
+                } else {
+                    double maxSpread = strictColdStart ? 22.0 : 28.0;
+                    double boxSpread = 0.0;
+                    for (int i = 0; i < boxValid; i++) {
+                        boxSpread += Math.abs(bRs[i] - boxR) + Math.abs(bGs[i] - boxG) + Math.abs(bBs[i] - boxB);
+                    }
+                    if ((boxSpread / (boxValid * 3.0)) > maxSpread) return false;
+                }
             }
             outBounds[0] = bestL;
             outBounds[1] = bestR;
+            outBounds[2] = useDarkBarOnTrack ? 1 : 0;
             return true;
         }
         return false;

@@ -284,7 +284,7 @@ namespace FischMacro
                     // Active-fishing only: if Astraeus rails are overridden by a solid Boss/Apex bar mid-fight
                     // (even a 60-85% wide bar leaving only 12-40% track), recover with strict full-height check.
                     if (allowContrastFallback && !res.BoxFound &&
-                        (res.TrackCoverage >= 0.12 || (_hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.65)))
+                        (res.TrackCoverage >= 0.12 || (_hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.22)))
                     {
                         TryRecoverBossTintedBarForSpecialRod(buf, w, h, stride, bpp, rod, nowSec, allowContrastFallback, enhancedTracking, false, 0, res);
                     }
@@ -300,7 +300,7 @@ namespace FischMacro
                 bool rejectedWidthGlitch;
                 AnalyzeOnirifalxGradient(buf, stride, bpp, nowSec, allowContrastFallback, res, blackLimit, out rejectedWidthGlitch);
                 if (allowContrastFallback && !res.BoxFound && !rejectedWidthGlitch &&
-                    (res.TrackCoverage >= 0.12 || (_hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.65)))
+                    (res.TrackCoverage >= 0.12 || (_hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.22)))
                 {
                     TryRecoverBossTintedBarForSpecialRod(buf, w, h, stride, bpp, rod, nowSec, allowContrastFallback, enhancedTracking, true, blackLimit, res);
                 }
@@ -377,9 +377,6 @@ namespace FischMacro
 
             int targetTotal = 0;
             int boxTotal = 0;
-            // On Default UI during active FISHING, allow direct ColorCluster matching down to 0.42x brightness
-            // (Default UI has no buff glow halo, so off-target dimmed bars ~100-154 gray stay locked at 0 fallback latency!)
-            bool allowDeepDefaultColorDim = allowContrastFallback && !rod.HasCustomUi;
 
             for (int y = 0; y < h; y++)
             {
@@ -398,12 +395,20 @@ namespace FischMacro
                     }
 
                     bool isTrackLike = hasTrackColor && MatchColorAdaptive(pr, pg, pb, kr, kg, kb, 16, allowDim, false, false, 0);
+                    if (isTrackLike && !rod.HasCustomUi)
+                    {
+                        // Default UI track is cool neutral slate (#26282E): reject warm reddish/brownish held fish
+                        // or saturated teal water from inflating TrackCoverage / fullTrackCoverage after catching!
+                        int pMax = pr > pg ? (pr > pb ? pr : pb) : (pg > pb ? pg : pb);
+                        int pMin = pr < pg ? (pr < pb ? pr : pb) : (pg < pb ? pg : pb);
+                        if ((pMax - pMin) > 22 || pr > pb + 8) isTrackLike = false;
+                    }
                     if (isTrackLike) trackColHits[x]++;
 
                     bool blockBoxByTrack = excludeTrackFromBox && isTrackLike;
-                    bool hitB1 = !blockBoxByTrack && MatchColorAdaptive(pr, pg, pb, b1r, b1g, b1b, bTol, allowDim, true, b1Bright, trackSum, allowDeepDefaultColorDim);
-                    bool hitB2 = useB2 && !blockBoxByTrack && MatchColorAdaptive(pr, pg, pb, b2r, b2g, b2b, bTol, allowDim, true, b2Bright, trackSum, allowDeepDefaultColorDim);
-                    bool hitB3 = useB3 && !blockBoxByTrack && MatchColorAdaptive(pr, pg, pb, b3r, b3g, b3b, bTol, allowDim, true, b3Bright, trackSum, allowDeepDefaultColorDim);
+                    bool hitB1 = !blockBoxByTrack && MatchColorAdaptive(pr, pg, pb, b1r, b1g, b1b, bTol, allowDim, true, b1Bright, trackSum);
+                    bool hitB2 = useB2 && !blockBoxByTrack && MatchColorAdaptive(pr, pg, pb, b2r, b2g, b2b, bTol, allowDim, true, b2Bright, trackSum);
+                    bool hitB3 = useB3 && !blockBoxByTrack && MatchColorAdaptive(pr, pg, pb, b3r, b3g, b3b, bTol, allowDim, true, b3Bright, trackSum);
                     bool hitGrad = false;
                     if (!blockBoxByTrack && !hitB1 && !hitB2 && !hitB3)
                     {
@@ -492,7 +497,8 @@ namespace FischMacro
             bool boxFromColor = false;
             bool isDualEdgeBar = false;
 
-            if (FindLargestHorizontalRun(boxColHits, minColHeight, centerGapBridge, vfxColHits, vfxColThreshold, vfxGapBridge, out runLeft, out runRight, out runPixels))
+            int boxRunMinH = hasDistinctDualEdges ? minColHeight : Math.Max(minColHeight, h / 4);
+            if (FindLargestHorizontalRun(boxColHits, boxRunMinH, centerGapBridge, vfxColHits, vfxColThreshold, vfxGapBridge, out runLeft, out runRight, out runPixels))
             {
                 int candidateLen = runRight - runLeft + 1;
                 // Require genuine bar density AND solid vertical fill (>=34% of strip height) so thin diagonal
@@ -506,14 +512,41 @@ namespace FischMacro
                 // Default UI always renders inside its translucent dark gray track (#26282E on dark scenes,
                 // ~#3A3A3A-#494949 over bright snow/water). Require either direct dark-track hits OR a smooth,
                 // dark low-saturation outer UI track so plain white snow / sea foam can NEVER spoof a slider box!
+                bool uniformOuter = !rod.HasCustomUi && HasUniformOuterTrack(buf, w, h, stride, bpp, runLeft, runRight, false);
                 bool defaultTrackOk = rod.HasCustomUi || !hasTrackColor ||
-                    fullTrackCoverage >= 0.08 || (candidateLen >= (int)(w * 0.82) && res.TrackCoverage >= 0.03) ||
-                    HasUniformOuterTrack(buf, w, h, stride, bpp, runLeft, runRight, false);
+                    uniformOuter || (candidateLen >= (int)(w * 0.82) && res.TrackCoverage >= 0.03) ||
+                    fullTrackCoverage >= 0.20;
+                // Solid-bar horizontal continuity guard: a real solid control bar split by the Fish Line has at most
+                // 1-2 dark gaps (>=72% solid non-VFX columns), whereas white post-catch/bait text ("You just caught...",
+                // "Luminous Larva") has 6-40 alternating letter gaps!
+                bool solidContinuityOk = true;
+                if (!hasDistinctDualEdges && candidateLen >= 40)
+                {
+                    int nonVfxCols = 0, nonVfxHitCols = 0, gapRuns = 0;
+                    bool inGap = false;
+                    for (int x = runLeft; x <= runRight; x++)
+                    {
+                        if (vfxColHits[x] >= vfxColThreshold) { inGap = false; continue; }
+                        nonVfxCols++;
+                        if (boxColHits[x] >= boxRunMinH)
+                        {
+                            nonVfxHitCols++;
+                            inGap = false;
+                        }
+                        else if (!inGap)
+                        {
+                            gapRuns++;
+                            inGap = true;
+                        }
+                    }
+                    if (gapRuns > 3 || (nonVfxCols > 0 && (double)nonVfxHitCols / nonVfxCols < 0.72))
+                        solidContinuityOk = false;
+                }
                 bool interiorOk = rod.HasCustomUi
                     ? (res.TrackCoverage >= 0.15 || hasDistinctDualEdges || HasSmoothUiBoxInterior(buf, w, h, stride, bpp, runLeft, runRight, 34.0))
                     : HasSmoothUiBoxInterior(buf, w, h, stride, bpp, runLeft, runRight, 18.0);
                 if (candidateLen >= minRunLen && candidateLen <= (int)(w * 0.94) && runPixels >= minRunPx && avgColFill >= minSolidFill
-                    && defaultTrackOk && interiorOk)
+                    && defaultTrackOk && solidContinuityOk && interiorOk)
                 {
                     runLen = candidateLen;
                     res.BoxFound = true;
@@ -723,9 +756,9 @@ namespace FischMacro
             }
 
             // 1c. SELF-CALIBRATING MEDIAN CONTRAST BOX (runs BEFORE TargetLine!):
-            //     Preserves exact v1.0.11 IDLE strictness (zero background false-locks before Auto-Cast!) while
+            //     Preserves exact v1.0.11 IDLE strictness (zero background / caught-fish false-locks before Auto-Cast!) while
             //     upgrading active FISHING for off-target dimming, wide high-Control rods, boss attacks/tints, and shrinks.
-            bool hasRecentKnownBox = allowContrastFallback && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.65;
+            bool hasRecentKnownBox = allowContrastFallback && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.22;
             bool dimDefaultStart = !allowContrastFallback && !rod.HasCustomUi && hasTrackColor &&
                 fullTrackCoverage >= 0.28 && targetTotal >= h / 2 && rod.AdaptiveDimming;
             bool dimCustomStart = !allowContrastFallback && screenDimmed && rod.HasCustomUi && hasTrackColor &&
@@ -746,19 +779,21 @@ namespace FischMacro
                 int minBossSpan = hasRecentKnownBox
                     ? Math.Max(42, (int)Math.Round(_estimatedBoxLength * 0.26))
                     : 48;
+                bool requireFullHeightPass1 = !allowContrastFallback || (!rod.HasCustomUi && res.TrackCoverage < 0.20);
+                bool strictNeutralBg = !rod.HasCustomUi && res.TrackCoverage < 0.15;
                 bool foundContrast = FindAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rod.TrackColor,
                     rodHasRed, rodHasGreen, rodHasBlue, rodMaxBoxSat, requireTrackLikeBg, !allowContrastFallback,
-                    false, hasRecentKnownBox, false, 48, allowWideBarBg, out cl, out cr, out usedDarkBar);
-                // Pass 2 (Boss / Apex Hue-Override Recovery): runs ONLY when Pass 1 (VFX-masked) found no bar AND
-                // either we are actively fighting (hasRecentKnownBox or verified track >= 0.20) OR IDLE dimDefaultStart
-                // ALREADY verified both >=28% #26282E track AND a real #434B5B target line!
-                bool allowBossPass = enhancedTracking && (hasRecentKnownBox || dimDefaultStart ||
-                    (allowContrastFallback && hasTrackColor && res.TrackCoverage >= 0.20));
+                    false, hasRecentKnownBox, requireFullHeightPass1, 48, allowWideBarBg, strictNeutralBg, out cl, out cr, out usedDarkBar);
+                // Pass 2 (Boss / Apex Hue-Override Recovery): active-fishing OR verified IDLE Apex cold-start
+                // (where neutral #26282E track + target line exist AND the boss bar is cleanly framed inside BOTH outer track sides,
+                // never touching the screen edge like caught-fish + cyan ocean water!).
+                bool allowBossPass = enhancedTracking && (dimDefaultStart ||
+                    (allowContrastFallback && (hasRecentKnownBox || (hasTrackColor && res.TrackCoverage >= 0.20))));
                 if (!foundContrast && allowBossPass)
                 {
                     if (FindAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rod.TrackColor,
                         rodHasRed, rodHasGreen, rodHasBlue, rodMaxBoxSat, true, !allowContrastFallback,
-                        true, hasRecentKnownBox, true, minBossSpan, allowWideBarBg, out cl, out cr, out usedDarkBar))
+                        true, hasRecentKnownBox, true, minBossSpan, allowWideBarBg, strictNeutralBg, out cl, out cr, out usedDarkBar))
                     {
                         foundContrast = true;
                         boxFromBossTint = true;
@@ -788,16 +823,22 @@ namespace FischMacro
                     int minContrastLen = boxFromBossTint
                         ? minBossSpan
                         : (hasRecentKnownBox ? 16 : (allowContrastFallback ? 24 : 40));
-                    bool requireBothOuterSides = !usedDarkBar && boxFromBossTint && res.TrackCoverage < 0.15;
-                    bool contrastTrackOk = (!boxFromBossTint && res.TrackCoverage >= 0.20) ||
-                        HasUniformOuterTrack(buf, w, h, stride, bpp, cl, cr, rod.HasCustomUi || (boxFromBossTint && hasRecentKnownBox), requireBothOuterSides);
+                    bool requireBothOuterSides = !usedDarkBar && boxFromBossTint && (!allowContrastFallback || res.TrackCoverage < 0.15);
+                    bool idleBossEdgeReject = !allowContrastFallback && boxFromBossTint && (cl <= 8 || cr >= w - 9);
+                    bool allowColoredOuter = rod.HasCustomUi;
+                    bool contrastTrackOk = !idleBossEdgeReject && ((!boxFromBossTint && res.TrackCoverage >= 0.20) ||
+                        HasUniformOuterTrack(buf, w, h, stride, bpp, cl, cr, allowColoredOuter, requireBothOuterSides));
+                    // On Default UI with no direct #26282E track visible (translucent snow or post-catch water),
+                    // also reject a dark-bar candidate that shrunk abruptly on non-track gray ground/dock!
+                    bool darkBarOnNonTrackOk = !usedDarkBar || res.TrackCoverage >= 0.12 ||
+                        (_estimatedBoxLength <= 1.0 || len >= _estimatedBoxLength * 0.65);
                     // Guard against sudden post-catch ocean-slab explosion on low-track frames
                     bool suddenOceanExplosion = boxFromBossTint && hasRecentKnownBox && _estimatedBoxLength > 20.0 &&
                         res.TrackCoverage < 0.12 && len > _estimatedBoxLength * 1.45 && (cl <= 8 || cr >= w - 9);
                     bool contrastInteriorOk = rod.HasCustomUi && !boxFromBossTint
                         ? (res.TrackCoverage >= 0.15 || HasSmoothUiBoxInterior(buf, w, h, stride, bpp, cl, cr, 30.0))
                         : HasSmoothUiBoxInterior(buf, w, h, stride, bpp, cl, cr, 18.0);
-                    if (len >= minContrastLen && len <= (int)(w * 0.90) && contrastTrackOk && contrastInteriorOk && !suddenOceanExplosion)
+                    if (len >= minContrastLen && len <= (int)(w * 0.90) && contrastTrackOk && darkBarOnNonTrackOk && contrastInteriorOk && !suddenOceanExplosion)
                     {
                         double cLeft = cl;
                         double cRight = cr;
@@ -1385,7 +1426,7 @@ namespace FischMacro
             bool rodHasRed, rodHasGreen, rodHasBlue;
             ComputeRodHueEnvelope(rod, out rodHasRed, out rodHasGreen, out rodHasBlue);
             int rodMaxBoxSat = ComputeMaxBoxSaturation(rod);
-            bool hasRecentKnownBox = allowContrastFallback && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.65;
+            bool hasRecentKnownBox = allowContrastFallback && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.22;
             int minBossSpan = hasRecentKnownBox ? Math.Max(42, (int)Math.Round(_estimatedBoxLength * 0.26)) : 48;
             int cl = 0, cr = 0;
             bool bossTint = false;
@@ -1394,12 +1435,12 @@ namespace FischMacro
             // so thin 20px purple Power bars on dark track-like backgrounds can NEVER cold-start FISHING!
             bool found = FindAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rod.TrackColor,
                 rodHasRed, rodHasGreen, rodHasBlue, rodMaxBoxSat, true, !allowContrastFallback,
-                false, hasRecentKnownBox, true, 48, true, out cl, out cr, out usedDarkBar);
+                false, hasRecentKnownBox, true, 48, true, false, out cl, out cr, out usedDarkBar);
             if (!found && enhancedTracking)
             {
                 found = FindAdaptiveContrastSliderBox(buf, w, h, stride, bpp, rod.TrackColor,
                     rodHasRed, rodHasGreen, rodHasBlue, rodMaxBoxSat, true, !allowContrastFallback,
-                    true, hasRecentKnownBox, true, minBossSpan, true, out cl, out cr, out usedDarkBar);
+                    true, hasRecentKnownBox, true, minBossSpan, true, false, out cl, out cr, out usedDarkBar);
                 bossTint = found;
             }
             if (!found) return;
@@ -1415,26 +1456,16 @@ namespace FischMacro
 
             double cLeft = cl, cRight = cr;
             bool clipped = TryCompensateBoxEdges(w, nowSec, enhancedTracking, null, 0, ref cLeft, ref cRight);
+            // Reject off-screen edge extrapolations (e.g. fading post-catch Astraeus left water smudge pushing cLeft=-238!)
+            if (cLeft < -24.0 || cRight > w + 24.0) return;
             double candCenter = (cLeft + cRight) * 0.5;
-            if (allowContrastFallback && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.12)
+            // A real mid-fight boss tint override stays continuous with the previous bar center — never confirm
+            // a >16% teleport onto fading post-catch background after special-rod rails/gradient vanish!
+            if (allowContrastFallback && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.25)
             {
                 double jumpPx = Math.Abs(candCenter - _lastKnownBoxCenterX);
                 double maxJump = Math.Max(95.0, w * 0.16);
-                if (jumpPx > maxJump)
-                {
-                    if (_boxJumpConfirmCount > 0 && Math.Abs(candCenter - _pendingBoxJumpX) <= 35.0)
-                        _boxJumpConfirmCount++;
-                    else
-                    {
-                        _boxJumpConfirmCount = 1;
-                        _pendingBoxJumpX = candCenter;
-                    }
-                    if (_boxJumpConfirmCount < 3) return;
-                }
-                else
-                {
-                    _boxJumpConfirmCount = 0;
-                }
+                if (jumpPx > maxJump) return;
             }
 
             res.BoxFound = true;
@@ -2100,7 +2131,7 @@ namespace FischMacro
         /// so darker target lines NEVER scale upward to falsely match brighter pastel control bars!
         /// </summary>
         private static bool MatchColorAdaptive(byte r, byte g, byte b, byte tr, byte tg, byte tb, int tol, bool allowDimming,
-            bool isBoxColor, bool isSolidBrightBox, int trackSum, bool allowDeepDefaultDim = false)
+            bool isBoxColor, bool isSolidBrightBox, int trackSum)
         {
             if (Math.Abs(r - tr) <= tol && Math.Abs(g - tg) <= tol && Math.Abs(b - tb) <= tol)
                 return true;
@@ -2115,11 +2146,12 @@ namespace FischMacro
             double maxScale;
             if (isSolidBrightBox)
             {
-                // Solid bright pastel/white box on dark track: match down to 0.64x directly on Custom UIs & IDLE
-                // (avoids swallowing soft 0.30-0.60x buff glow halos on rods like Fabulous Rod!), and down to 0.42x
-                // on Default UI during active FISHING so off-target dimmed bars stay locked at 0 fallback latency!
+                // Solid bright pastel/white box on dark track: keep strict 0.64x in ColorCluster
+                // (avoids swallowing soft 0.30-0.60x buff glow halos AND y=0..2 snow borders above the track!).
+                // Deeper dimming & semi-transparent background bleed are handled cleanly by
+                // FindAdaptiveContrastSliderBox inside the interior vertical band (h/4..3h/4)!
                 if (trackSum > 0 && trackSum < 210 && pSum < trackSum + 52) return false;
-                minScale = allowDeepDefaultDim ? 0.42 : 0.64;
+                minScale = 0.64;
                 maxScale = 1.24;
             }
             else
@@ -2850,7 +2882,7 @@ namespace FischMacro
             if (!hasLeft && !hasRight) return false;
 
             double maxLuma = allowColoredTrack ? 125.0 : 108.0;
-            double maxSat = allowColoredTrack ? 90.0 : 48.0;
+            double maxSat = allowColoredTrack ? 90.0 : 28.0;
 
             bool leftClean = hasLeft && lL <= maxLuma && lSat <= maxSat && lStd <= 16.0 && lSpr <= 24.0;
             bool rightClean = hasRight && rL <= maxLuma && rSat <= maxSat && rStd <= 16.0 && rSpr <= 24.0;
@@ -3010,7 +3042,7 @@ namespace FischMacro
             int rodTrackRgb, bool rodHasRed, bool rodHasGreen, bool rodHasBlue,
             int rodMaxBoxSat, bool requireTrackLikeBg, bool strictColdStart,
             bool allowBossHue, bool allowDeepDim, bool requireFullHeight, int minBossSpan, bool allowWideBarBg,
-            out int left, out int right, out bool usedDarkBar)
+            bool strictNeutralBg, out int left, out int right, out bool usedDarkBar)
         {
             left = 0; right = 0; usedDarkBar = false;
             if (w < 40 || h < 6) return false;
@@ -3120,7 +3152,9 @@ namespace FischMacro
                     double hiLuma = 0.299 * hiR + 0.587 * hiG + 0.114 * hiB;
                     int hiSat = Math.Max(hiR, Math.Max(hiG, hiB)) - Math.Min(hiR, Math.Min(hiG, hiB));
                     double darkToHiDist = Math.Sqrt((hiR - bgR) * (hiR - bgR) + (hiG - bgG) * (hiG - bgG) + (hiB - bgB) * (hiB - bgB));
-                    if (hiLuma >= 32.0 && hiLuma <= 88.0 && hiSat <= 38 && darkToHiDist >= 18.0)
+                    double hiMaxLuma = strictNeutralBg ? 62.0 : 88.0;
+                    int hiMaxSat = strictNeutralBg ? 22 : 38;
+                    if (hiLuma >= 32.0 && hiLuma <= hiMaxLuma && hiSat <= hiMaxSat && darkToHiDist >= 18.0)
                     {
                         double hiSpreadSum = 0.0;
                         for (int i = 0; i < hiCount; i++)
@@ -3160,7 +3194,7 @@ namespace FischMacro
                 double distToRodTrack = rodTrackRgb > 0
                     ? RodProfile.ColorDistance((bgR << 16) | (bgG << 8) | bgB, rodTrackRgb)
                     : 999.0;
-                int maxBgSat = (allowBossHue && !strictColdStart) ? 58 : 52;
+                int maxBgSat = strictNeutralBg ? 26 : ((allowBossHue && !strictColdStart) ? 58 : 52);
                 if (bgLuma > 115.0 && distToRodTrack > 75.0) return false;
                 if (bgSat > maxBgSat && distToRodTrack > 65.0) return false;
 
@@ -3252,6 +3286,30 @@ namespace FischMacro
             int maxSpan = useDarkBarOnTrack ? (int)(w * 0.86) : (int)(w * 0.90);
             if (bestSpan >= minSpan && bestSpan <= maxSpan)
             {
+                // Solid-bar horizontal continuity guard: a real solid control bar split by the Fish Line has at most
+                // 1-2 dark gaps (>=72% solid non-VFX columns), whereas white caught-banner / bait text ("You just caught...",
+                // "Luminous Larva") bridged across 3px letter spaces has 6-40 separate alternating gaps!
+                if (bestSpan >= 40)
+                {
+                    int nonVfxSpanCols = 0, gapRuns = 0;
+                    bool inGap = false;
+                    for (int x = bestL; x <= bestR; x++)
+                    {
+                        if (vfxCol[x]) { inGap = false; continue; }
+                        nonVfxSpanCols++;
+                        if (distBg[x] > thresh) inGap = false;
+                        else if (!inGap) { gapRuns++; inGap = true; }
+                    }
+                    if (gapRuns > 3) return false;
+                    // Also count solid ratio against boxValid below
+                    if (nonVfxSpanCols > 0)
+                    {
+                        int solidHits = 0;
+                        for (int x = bestL; x <= bestR; x++)
+                            if (!vfxCol[x] && distBg[x] > thresh) solidHits++;
+                        if ((double)solidHits / nonVfxSpanCols < 0.72) return false;
+                    }
+                }
                 // Reject non-UI 3D ocean water / neon ability power bars masquerading as a dimmed control bar:
                 // measure the candidate bar's median RGB & interior horizontal flatness.
                 int boxValid = 0;

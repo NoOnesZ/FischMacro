@@ -64,13 +64,14 @@ public final class FischMobileChecks {
         run("Shared rod_catalog.json, strict hex parsing, JSON escapes & merge deduplication", FischMobileChecks::testRodCatalogAndHex);
         run("Fresh MacroConfig starts with Default UI only, valid PD invariant & safe clamping", FischMobileChecks::testMacroConfigDefaults);
         run("Default UI geometry across widths, edges, dimming & BOTH RGBA/BGR buffers", FischMobileChecks::testDefaultUiRgbaAndBgr);
-        run("Outer-track & snow/ocean/held-fish rejection matches Desktop v1.0.11", FischMobileChecks::testSnowOceanAndOuterTrack);
+        run("Outer-track & snow/ocean/held-fish rejection matches Desktop v1.0.13", FischMobileChecks::testSnowOceanAndOuterTrack);
         run("Astraeus solid+rails (incl. 720p gap=4) & Onirifalx slash/gradient tracking", FischMobileChecks::testAstraeusAndOnirifalx);
         run("Multi-resolution vision: 1440p 11px contrast target line & 720p narrow hollow bar", FischMobileChecks::testMultiResolutionVision);
         run("Fabulous Rod red/blue slash VFX & outer-edge slash occlusion immunity", FischMobileChecks::testFabulousSlashImmunity);
-        run("EdgeSave (C1), NarrowRecovery (C2/C4/C5/M1), WallBrake & continuous release-lag", FischMobileChecks::testPdAndNarrowRecovery);
+        run("Pure v1.0.9 PD, EdgeSave, WallBrake & continuous mobile release-lag (no NarrowRecovery)", FischMobileChecks::testPureV109PdAndMobileLag);
         run("Closed-loop Fisch physics with real TouchChainPlanner lag at 30/45/60 FPS & 720p/1080p/1440p", FischMobileChecks::testClosedLoopMobileFps);
-        run("Causal FishingLivenessGuard (C3 slow creep, centered hover, 1440p scale, static exit)", FischMobileChecks::testLivenessGuard);
+        run("Causal FishingLivenessGuard (2.8s static exit, 5.5s boss-stagger grace, 1440p hover)", FischMobileChecks::testLivenessGuard);
+        run("Boss gimmicks, off-target dimming, -70% shrink & post-catch caught-fish/text immunity", FischMobileChecks::testBossGimmicksOffTargetAndPostCatch);
         run("CastMeter (720p/1080p odd-height guard) + CatchProgressReader (720p/1080p/1440p + luma)", FischMobileChecks::testCastMeterAndProgress);
         run("ModalDismissDetector across 16:9, 20:9, 21:9 & tablet with bold text & tapNormY check", FischMobileChecks::testModalDismissDetector);
         run("RodSafeguardCadence anti-flip-flop & HudSafeZones portrait/mini-bar clamping", FischMobileChecks::testSafeguardAndHudZones);
@@ -368,55 +369,38 @@ public final class FischMobileChecks {
                 "Fabulous outer-edge RED slash skewed BoxCenterX to " + f1.boxCenterX);
     }
 
-    private static void testPdAndNarrowRecovery() {
+    private static void testPureV109PdAndMobileLag() {
         MacroConfig cfg = new MacroConfig();
         RodProfile def = RodProfile.createDefaultUi();
 
-        // C1: EdgeSave slow-closing edge threat
+        // 1. Pure v1.0.9 PD on narrow/boss-shrunk 140px bar: NEVER emits NarrowRecovery ("Recover"/"Recenter")!
         {
             FishingTracker tr = new FishingTracker();
-            TrackingModels.TrackingFrameResult f1 = mkFrame(776, 350, 220, 435);
-            TrackingModels.TrackingFrameResult f2 = mkFrame(776, 350.5, 220, 435);
-            tr.computePdControl(f1, def, cfg, 0.02, false, 1.00);
-            TrackingModels.PdControlOutput o = tr.computePdControl(f2, def, cfg, 0.02, false, 1.02);
-            check(o.shouldHold && "EdgeSave".equals(o.modeLabel), "C1 EdgeSave failed: " + o.modeLabel);
+            TrackingModels.PdControlOutput a = tr.computePdControl(mkFrame(776, 280, 140, 390), def, cfg, 0.02, false, 1.00);
+            check(a.shouldHold && !"Recover".equals(a.modeLabel) && !"Recenter".equals(a.modeLabel),
+                    "NarrowRecovery leaked onto narrow bar: " + a.modeLabel);
+            TrackingModels.PdControlOutput b = tr.computePdControl(mkFrame(776, 305, 140, 390), def, cfg, 0.02, true, 1.02);
+            check(!"Recover".equals(b.modeLabel) && !"Recenter".equals(b.modeLabel),
+                    "NarrowRecovery leaked on chase frame: " + b.modeLabel);
         }
 
-        // C2 & M1: NarrowRecovery keeps chasing fast-fleeing fish & Recenter flips with 0ms dwell
+        // 2. Exact v1.0.9 EdgeSave fires when fish sits/flees near edge, and preserves predictive braking when closing fast
         {
             FishingTracker tr = new FishingTracker();
-            MacroConfig cfgDwell = new MacroConfig();
-            cfgDwell.minSwitchIntervalMs = 90;
-            TrackingModels.PdControlOutput a = tr.computePdControl(mkFrame(776, 280, 140, 390), def, cfgDwell, 0.02, false, 1.00);
-            check("Recover".equals(a.modeLabel) && a.shouldHold, "C2 initial Recover failed");
-            TrackingModels.PdControlOutput b = tr.computePdControl(mkFrame(776, 289, 140, 398), def, cfgDwell, 0.02, true, 1.02);
-            check("Recover".equals(b.modeLabel) && b.shouldHold, "C2 braked away from fast-fleeing fish: " + b.modeLabel);
-            TrackingModels.PdControlOutput c = tr.computePdControl(mkFrame(776, 313, 140, 398), def, cfgDwell, 0.02, true, 1.04);
-            check("Recenter".equals(c.modeLabel) && !c.shouldHold, "M1 Recenter blocked by dwell: " + c.modeLabel);
+            tr.computePdControl(mkFrame(776, 350, 220, 442), def, cfg, 0.02, false, 1.00);
+            TrackingModels.PdControlOutput flee = tr.computePdControl(mkFrame(776, 349, 220, 444), def, cfg, 0.02, false, 1.02);
+            check(flee.shouldHold && "EdgeSave".equals(flee.modeLabel), "v1.0.9 EdgeSave failed on fleeing edge fish: " + flee.modeLabel);
         }
 
-        // C4: BoundaryLeft clears NarrowRecovery cleanly
-        {
-            FishingTracker tr = new FishingTracker();
-            tr.computePdControl(mkFrame(776, 388, 140, 260), def, cfg, 0.02, true, 1.00);
-            TrackingModels.PdControlOutput w = tr.computePdControl(mkFrame(776, 120, 140, 10), def, cfg, 0.02, false, 1.02);
-            check("BoundaryLeft".equals(w.modeLabel) && !w.shouldHold, "C4 expected BoundaryLeft");
-            TrackingModels.PdControlOutput next = tr.computePdControl(mkFrame(776, 120, 140, 125), def, cfg, 0.02, false, 1.04);
-            check(!next.modeLabel.startsWith("Rec"), "C4 stale NarrowRecovery survived BoundaryLeft: " + next.modeLabel);
-        }
-
-        // C5: Synthetic clock when nowSec == 0.0
+        // 3. Synthetic clock when nowSec == 0.0 stays monotonic and responsive
         {
             FishingTracker tr = new FishingTracker();
             TrackingModels.TrackingFrameResult f = mkFrame(776, 388, 140, 508);
             TrackingModels.PdControlOutput a = tr.computePdControl(f, def, cfg, 0.02, false, 0.0);
-            check("Recover".equals(a.modeLabel) && a.shouldHold, "C5 Recover failed with nowSec=0");
-            f.boxCenterX += 42;
-            TrackingModels.PdControlOutput b = tr.computePdControl(f, def, cfg, 0.04, true, 0.0);
-            check("Recenter".equals(b.modeLabel) && !b.shouldHold, "C5 Recenter failed with nowSec=0");
+            check(a.shouldHold, "Expected HOLD chasing right with nowSec=0");
         }
 
-        // WallBrake cushion on fast left-wall slam
+        // 4. WallBrake cushion on fast left-wall slam
         {
             FishingTracker tr = new FishingTracker();
             tr.computePdControl(mkFrame(776, 170, 220, 55), def, cfg, 0.03, false, 1.00);
@@ -425,24 +409,21 @@ public final class FischMobileChecks {
             check(o.shouldHold && "WallBrake".equals(o.modeLabel), "Expected WallBrake, got " + o.modeLabel);
         }
 
-        // Continuous release-lag decay: commanding RELEASE at +400px/s with 60ms slice must NOT chatter back to HOLD next frame!
+        // 5. Continuous release-lag decay: commanding RELEASE at +400px/s with 60ms slice must NOT chatter back to HOLD next frame!
         {
             FishingTracker tr = new FishingTracker();
             MacroConfig cfg60 = new MacroConfig();
             cfg60.holdSliceMs = 60; // releaseLagSec = 0.035s
             double bx = 300.0;
-            // Build +400px/s rightward velocity while holding
             for (int i = 0; i < 6; i++) {
                 double t = 1.0 + i * 0.016;
                 bx += 400.0 * 0.016;
                 tr.computePdControl(mkFrame(776, bx, 180, 480), def, cfg60, 0.016, true, t);
             }
-            // Place target just right of braking stop so RELEASE triggers
             double tRel = 1.0 + 6 * 0.016;
             bx += 400.0 * 0.016;
             TrackingModels.PdControlOutput relOut = tr.computePdControl(mkFrame(776, bx, 180, bx + 112), def, cfg60, 0.016, true, tRel);
             check(!relOut.shouldHold, "Expected RELEASE before overshoot, got hold (" + relOut.modeLabel + ")");
-            // Next frame (16ms later) while physical finger is still finishing slice -> MUST stay released (zero chatter!)
             bx += 400.0 * 0.016;
             TrackingModels.PdControlOutput nextOut = tr.computePdControl(mkFrame(776, bx, 180, bx + 106), def, cfg60, 0.016, false, tRel + 0.016);
             check(!nextOut.shouldHold, "Chatter bug: bounced back to HOLD 16ms after commanding RELEASE!");
@@ -564,6 +545,177 @@ public final class FischMobileChecks {
             double t = 1.0 + i / 60.0;
             boolean hold = (i / 10) % 2 == 0;
             check(!qhdGuard.update(qhdHover, hold, t, 2.8), "1440p centered hover falsely tripped liveness guard!");
+        }
+
+        // Boss stagger / freeze grace: once live motion (>=24px) occurred, 3.6s freeze must NOT abort (still exits >=5.5s!)
+        FishingLivenessGuard bossGuard = new FishingLivenessGuard();
+        TrackingModels.TrackingFrameResult f0 = mkFrame(776, 356, 232, 420);
+        TrackingModels.TrackingFrameResult f1 = mkFrame(776, 396, 232, 420);
+        check(!bossGuard.update(f0, true, 1.00, 2.8), "Boss guard initial frame tripped");
+        check(!bossGuard.update(f1, true, 1.10, 2.8), "Boss guard moved frame tripped");
+        for (int i = 1; i <= 216; i++) { // 3.6s at 60 FPS
+            check(!bossGuard.update(f1, true, 1.10 + i / 60.0, 2.8), "Boss stagger falsely aborted live fight at i=" + i);
+        }
+        boolean eventualExit = false;
+        for (int i = 217; i <= 360; i++) {
+            if (bossGuard.update(f1, true, 1.10 + i / 60.0, 2.8)) { eventualExit = true; break; }
+        }
+        check(eventualExit, "Permanent dead freeze after live motion never exited after 5.5s cap!");
+    }
+
+    private static void testBossGimmicksOffTargetAndPostCatch() throws Exception {
+        MacroConfig cfg = new MacroConfig();
+        RodProfile def = RodProfile.createDefaultUi();
+        List<RodProfile> cat = loadRealCatalog();
+        RodProfile oni = RodCatalogLoader.resolveByName(cat, "Onirifalx");
+        RodProfile ast = RodCatalogLoader.resolveByName(cat, "Astraeus Serenade");
+
+        // 1. Apex/Boss bar color overrides (Apex Leviathan cyan, Mosslurker green, Helios gold, Terrosunder tan) in BOTH RGBA & BGR + IDLE & ACTIVE!
+        int[][] bossColors = {
+                {55, 220, 240},  // Apex Leviathan cyan
+                {105, 235, 115}, // Mosslurker green
+                {245, 200, 60},  // Helios gold
+                {222, 196, 152}  // Terrosunder tan
+        };
+        for (boolean rgba : new boolean[]{true, false}) {
+            for (int[] col : bossColors) {
+                for (boolean active : new boolean[]{false, true}) {
+                    FrameCanvas c = new FrameCanvas(776, 36, rgba);
+                    c.clear(38, 40, 46);
+                    c.fillRect(250, 4, 240, 28, col[0], col[1], col[2]);
+                    c.fillRect(368, 0, 5, 36, 67, 75, 91);
+                    TrackingModels.TrackingFrameResult f = new FishingTracker().analyzeFishBuffer(
+                            c.buf, c.w, c.h, c.stride, c.bpp, rgba, def, 1.0, active, 0, true, false);
+                    check(FishingTracker.isUsable(f, cfg) && Math.abs(f.boxCenterX - 369.5) <= 6.0 && Math.abs(f.targetLineX - 370.0) <= 6.0,
+                            "Boss bar rgb=" + Arrays.toString(col) + " rgba=" + rgba + " active=" + active + " failed: box=" + f.boxFound + " mode=" + f.trackingMode);
+                }
+            }
+        }
+
+        // 2. Dreadfin BLACK bar + Left-wall dark-biome dimmed white bar non-inversion!
+        {
+            FishingTracker trD = new FishingTracker();
+            FrameCanvas p = defaultFrame(260, 220, 370, 241, true);
+            check(trD.analyzeFishBuffer(p.buf, p.w, p.h, p.stride, p.bpp, true, def, 1.00, true, 0, true, false).boxFound, "Dreadfin prime");
+            FrameCanvas dread = new FrameCanvas(776, 36, true);
+            dread.clear(38, 40, 46);
+            dread.fillRect(260, 3, 220, 30, 14, 14, 18);
+            dread.fillRect(370, 0, 5, 36, 185, 195, 210);
+            TrackingModels.TrackingFrameResult fd = trD.analyzeFishBuffer(dread.buf, dread.w, dread.h, dread.stride, dread.bpp, true, def, 1.05, true, 0, true, false);
+            check(FishingTracker.isUsable(fd, cfg) && Math.abs(fd.boxCenterX - 369.5) <= 6.0, "Dreadfin black bar failed: mode=" + fd.trackingMode);
+
+            // Live-Reg A: Night/Atlantis dark track (19,20,23) + dimmed white bar (92,92,92) at LEFT WALL MUST NOT invert!
+            FishingTracker trW = new FishingTracker();
+            FrameCanvas wp = defaultFrame(20, 232, 380, 241, true);
+            check(trW.analyzeFishBuffer(wp.buf, wp.w, wp.h, wp.stride, wp.bpp, true, def, 1.00, true, 0, true, false).boxFound, "Dark-wall prime");
+            FrameCanvas dw = new FrameCanvas(776, 36, true);
+            dw.clear(19, 20, 23);
+            dw.fillRect(0, 4, 232, 28, 92, 92, 92);
+            dw.fillRect(378, 0, 5, 36, 67, 75, 91);
+            TrackingModels.TrackingFrameResult fw = trW.analyzeFishBuffer(dw.buf, dw.w, dw.h, dw.stride, dw.bpp, true, def, 1.04, true, 0, true, false);
+            check(FishingTracker.isUsable(fw, cfg) && Math.abs(fw.boxCenterX - 115.5) <= 6.0, "Dark-wall dimmed bar inverted! cx=" + fw.boxCenterX);
+        }
+
+        // 3. Off-target dimmed bar over translucent snow track (0% TrackCoverage) + 720p (450x24) scaling + -70% boss shrink!
+        {
+            FishingTracker tr = new FishingTracker();
+            FrameCanvas p = new FrameCanvas(776, 36, true);
+            p.clear(62, 62, 62);
+            p.fillRect(250, 4, 220, 28, 241, 241, 241);
+            p.fillRect(360, 0, 6, 36, 67, 75, 91);
+            check(tr.analyzeFishBuffer(p.buf, p.w, p.h, p.stride, p.bpp, true, def, 1.00, true, 0, true, false).boxFound, "Snow prime");
+
+            FrameCanvas dim = new FrameCanvas(776, 36, true);
+            dim.clear(62, 62, 62);
+            dim.fillRect(250, 4, 220, 28, 84, 94, 76); // real off-target dimmed green-tinted bar
+            dim.fillRect(140, 0, 6, 36, 67, 75, 91);
+            TrackingModels.TrackingFrameResult fd = tr.analyzeFishBuffer(dim.buf, dim.w, dim.h, dim.stride, dim.bpp, true, def, 1.12, true, 0, true, false);
+            check(FishingTracker.isUsable(fd, cfg) && Math.abs(fd.boxCenterX - 359.5) <= 6.0 && Math.abs(fd.targetLineX - 142.5) <= 6.0,
+                    "Off-target dimmed bar over snow lost! box=" + fd.boxFound + " mode=" + fd.trackingMode);
+
+            // 720p (450x24) shrunk 34px boss cyan bar stays locked!
+            FrameCanvas c720 = new FrameCanvas(450, 24, true);
+            c720.clear(38, 40, 46);
+            c720.fillRect(190, 2, 42, 20, 50, 220, 240);
+            c720.fillRect(110, 0, 4, 24, 67, 75, 91);
+            TrackingModels.TrackingFrameResult f720 = new FishingTracker().analyzeFishBuffer(
+                    c720.buf, c720.w, c720.h, c720.stride, c720.bpp, true, def, 1.0, true, 0, true, false);
+            check(f720.boxFound && f720.targetFound && Math.abs(f720.boxCenterX - 210.5) <= 5.0,
+                    "720p shrunk cyan boss bar failed: box=" + f720.boxFound + " mode=" + f720.trackingMode);
+        }
+
+        // 4. Onirifalx & Astraeus boss bar override + thin 20px Power bar reject
+        {
+            FrameCanvas oniBoss = new FrameCanvas(776, 36, true);
+            oniBoss.clear(18, 18, 20);
+            oniBoss.fillRect(210, 3, 340, 30, 105, 235, 115);
+            oniBoss.fillRect(320, 0, 6, 36, 6, 6, 6);
+            TrackingModels.TrackingFrameResult fo = new FishingTracker().analyzeFishBuffer(
+                    oniBoss.buf, oniBoss.w, oniBoss.h, oniBoss.stride, oniBoss.bpp, true, oni, 1.0, true, 0, true, false);
+            check(FishingTracker.isUsable(fo, cfg) && Math.abs(fo.boxCenterX - 379.5) <= 6.0 && Math.abs(fo.targetLineX - 322.5) <= 6.0,
+                    "Onirifalx boss green override failed: mode=" + fo.trackingMode);
+
+            FrameCanvas astBoss = new FrameCanvas(776, 36, true);
+            astBoss.clear(37, 30, 46);
+            astBoss.fillRect(200, 3, 320, 30, 40, 225, 240);
+            astBoss.fillRect(420, 0, 5, 36, 140, 122, 130);
+            TrackingModels.TrackingFrameResult fa = new FishingTracker().analyzeFishBuffer(
+                    astBoss.buf, astBoss.w, astBoss.h, astBoss.stride, astBoss.bpp, true, ast, 1.0, true, 0, true, false);
+            check(FishingTracker.isUsable(fa, cfg) && Math.abs(fa.boxCenterX - 359.5) <= 6.0 && Math.abs(fa.targetLineX - 422.0) <= 6.0,
+                    "Astraeus boss cyan override failed: mode=" + fa.trackingMode);
+        }
+
+        // 5. Post-catch & fish-caught regression guards (9a-9d parity with Desktop v1.0.13!)
+        {
+            // 9a: Warm reddish held fish (50,29,34) + right cyan ocean (104,211,214) MUST reject in IDLE & post-catch ACTIVE!
+            FrameCanvas caughtOcean = new FrameCanvas(776, 36, true);
+            caughtOcean.clear(50, 29, 34);
+            caughtOcean.fillRect(555, 0, 221, 36, 104, 211, 214);
+            caughtOcean.fillRect(255, 0, 6, 36, 67, 75, 91);
+            TrackingModels.TrackingFrameResult fIdle = new FishingTracker().analyzeFishBuffer(
+                    caughtOcean.buf, caughtOcean.w, caughtOcean.h, caughtOcean.stride, caughtOcean.bpp, true, def, 1.0, false, 0, true, false);
+            check(!fIdle.boxFound && !FishingTracker.isBarPresent(fIdle), "Reg 9a IDLE caught fish + cyan ocean triggered: " + fIdle.trackingMode);
+            FishingTracker trPost = new FishingTracker();
+            FrameCanvas pr = defaultFrame(250, 260, 380, 241, true);
+            check(trPost.analyzeFishBuffer(pr.buf, pr.w, pr.h, pr.stride, pr.bpp, true, def, 1.00, true, 0, true, false).boxFound, "9a prime");
+            TrackingModels.TrackingFrameResult fPost = trPost.analyzeFishBuffer(
+                    caughtOcean.buf, caughtOcean.w, caughtOcean.h, caughtOcean.stride, caughtOcean.bpp, true, def, 1.05, true, 0, true, false);
+            check(!fPost.boxFound && !FishingTracker.isBarPresent(fPost), "Reg 9a ACTIVE caught fish + cyan ocean stuck: " + fPost.trackingMode);
+
+            // 9b: White multi-gap "You just caught..." text banner over dark water MUST reject in IDLE & ACTIVE!
+            FrameCanvas caughtText = new FrameCanvas(776, 36, true);
+            caughtText.clear(20, 28, 38);
+            for (int x = 220; x < 550; x += 8) caughtText.fillRect(x, 6, 5, 24, 235, 235, 235);
+            caughtText.fillRect(385, 0, 5, 36, 55, 60, 72);
+            check(!new FishingTracker().analyzeFishBuffer(caughtText.buf, caughtText.w, caughtText.h, caughtText.stride, caughtText.bpp, true, def, 1.0, false, 0, true, false).boxFound,
+                    "Reg 9b IDLE caught-banner text triggered!");
+            FishingTracker trTxt = new FishingTracker();
+            trTxt.analyzeFishBuffer(pr.buf, pr.w, pr.h, pr.stride, pr.bpp, true, def, 1.00, true, 0, true, false);
+            check(!trTxt.analyzeFishBuffer(caughtText.buf, caughtText.w, caughtText.h, caughtText.stride, caughtText.bpp, true, def, 1.05, true, 0, true, false).boxFound,
+                    "Reg 9b ACTIVE caught-banner text stuck!");
+
+            // 9c: Pink held fish over teal dark water (18,42,54) MUST clear post-catch!
+            FrameCanvas pinkFish = new FrameCanvas(776, 36, true);
+            pinkFish.clear(18, 42, 54);
+            pinkFish.fillRect(280, 0, 220, 36, 22, 24, 28);
+            pinkFish.fillRect(315, 4, 150, 28, 210, 175, 185);
+            pinkFish.fillRect(380, 0, 6, 36, 45, 35, 40);
+            FishingTracker trPink = new FishingTracker();
+            trPink.analyzeFishBuffer(pr.buf, pr.w, pr.h, pr.stride, pr.bpp, true, def, 1.00, true, 0, true, false);
+            check(!trPink.analyzeFishBuffer(pinkFish.buf, pinkFish.w, pinkFish.h, pinkFish.stride, pinkFish.bpp, true, def, 1.05, true, 0, true, false).boxFound,
+                    "Reg 9c ACTIVE pink held fish over teal water stuck!");
+
+            // 9d: Snow top/bottom border rows (y=0..2, 34..35) MUST NOT bloat 286px bar to 602px!
+            FrameCanvas snowBorder = new FrameCanvas(776, 36, true);
+            snowBorder.clear(59, 59, 59);
+            snowBorder.fillRect(85, 0, 602, 3, 155, 155, 155);
+            snowBorder.fillRect(85, 34, 602, 2, 155, 155, 155);
+            snowBorder.fillRect(244, 0, 286, 36, 241, 241, 241);
+            snowBorder.fillRect(385, 0, 5, 36, 66, 74, 91);
+            TrackingModels.TrackingFrameResult fsb = new FishingTracker().analyzeFishBuffer(
+                    snowBorder.buf, snowBorder.w, snowBorder.h, snowBorder.stride, snowBorder.bpp, true, def, 1.0, true, 0, true, false);
+            check(FishingTracker.isUsable(fsb, cfg) && Math.abs(fsb.boxLengthPx - 286.0) <= 10.0,
+                    "Reg 9d snow border bloated bar length to " + fsb.boxLengthPx);
         }
     }
 

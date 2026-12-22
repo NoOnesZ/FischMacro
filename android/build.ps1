@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
 $OutBuildDir = Join-Path $RepoRoot 'build'
-$OutApkPath = Join-Path $OutBuildDir 'FischMacro-Android-1.0.1.apk'
+$OutApkPath = Join-Path $OutBuildDir 'FischMacro-Android-1.0.2.apk'
 
 function Resolve-ToolPath {
     param([string[]]$Candidates, [string]$EnvVar, [string]$Label)
@@ -82,7 +82,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Gradle build/lint failed with exit code $LASTEXITCODE" }
 
     Write-Host ""
-    Write-Host "=== 3/3 Exporting Signed Release APK to build\FischMacro-Android-1.0.1.apk ===" -ForegroundColor Cyan
+    Write-Host "=== 3/3 Exporting Signed Release APK to build\FischMacro-Android-1.0.2.apk ===" -ForegroundColor Cyan
     $builtApk = Join-Path $ScriptDir 'app\build\outputs\apk\release\app-release.apk'
     if (-not (Test-Path $builtApk)) { throw "Expected signed release APK not found at $builtApk" }
     New-Item -ItemType Directory -Force -Path $OutBuildDir | Out-Null
