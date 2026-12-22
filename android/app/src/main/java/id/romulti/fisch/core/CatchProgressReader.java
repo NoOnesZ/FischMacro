@@ -2,7 +2,7 @@ package id.romulti.fisch.core;
 
 /**
  * Color-agnostic catch progress strip reader & watchdog mean-luma sampler
- * (1-to-1 with Desktop MacroEngine.ReadCatchProgressFromBuffer & ComputeMeanLuma).
+ * with height-scaled vertical sampling for 720p–1440p mobile screens.
  */
 public final class CatchProgressReader {
     private CatchProgressReader() {}
@@ -16,13 +16,20 @@ public final class CatchProgressReader {
         int points = (right - left + 2) / 3;
         if (points <= 0) return -1.0;
 
-        for (int row = 2; row < height - 4; row++) {
+        int dyAbove = Math.max(2, Math.min(4, height / 10));
+        int dyBelow = Math.max(2, Math.min(6, height / 7));
+        if (dyAbove + dyBelow >= height) {
+            dyAbove = 2;
+            dyBelow = Math.min(3, height - 3);
+        }
+
+        for (int row = dyAbove; row < height - dyBelow; row++) {
             int border = 0;
             int filled = 0;
             for (int x = left; x < right; x += 3) {
                 int center = row * stride + x * bpp;
-                int above = center - 2 * stride;
-                int below = center + 3 * stride;
+                int above = center - dyAbove * stride;
+                int below = center + dyBelow * stride;
 
                 int a0 = buffer[above] & 0xFF, a1 = buffer[above + 1] & 0xFF, a2 = buffer[above + 2] & 0xFF;
                 int c0 = buffer[center] & 0xFF, c1 = buffer[center + 1] & 0xFF, c2 = buffer[center + 2] & 0xFF;
@@ -34,9 +41,7 @@ public final class CatchProgressReader {
                 int green = buffer[below + 1] & 0xFF;
                 int blue = (isRgba ? buffer[below + 2] : buffer[below]) & 0xFF;
                 int maxCh = Math.max(red, Math.max(green, blue));
-                boolean isCyanFill = green >= 150 && blue >= 155 && green - red >= 9 && green >= blue - 36;
-                boolean isBrightFill = maxCh >= 145 && (red + green + blue) >= 270;
-                if (isCyanFill || isBrightFill) filled++;
+                if (maxCh >= 145 && (red + green + blue) >= 270) filled++;
             }
             if (border >= points * 0.73) return (double) filled / points;
         }

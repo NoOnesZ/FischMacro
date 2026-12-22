@@ -3,4 +3,7 @@ build/
 app/build/
 app/src/main/assets/rod_catalog.json
 local.properties
+keystore.properties
+*.jks
+*.keystore
 *.iml

@@ -44,8 +44,8 @@ import id.romulti.fisch.core.TrackingModels;
 /**
  * Foreground MediaProjection service implementing the full Desktop v1.0.11 Auto-Reel loop
  * on Android 8.0–15 (API 26–35) with STANDBY retention (no consent re-prompt on Start/Stop),
- * cached-frame static-screen resilience, bounds-checked RGBA ROI copies, Rod Safeguard,
- * and optional Modal Auto-Dismiss.
+ * loop-generation isolation, bulk row-copy modal scanning, cached-frame static-screen resilience,
+ * Rod Safeguard, and optional Modal Auto-Dismiss.
  */
 public final class FischCaptureService extends Service {
     public static final String ACTION_START_STANDBY = "id.romulti.fisch.ACTION_START_STANDBY";
@@ -53,9 +53,14 @@ public final class FischCaptureService extends Service {
     public static final String ACTION_STOP_SERVICE = "id.romulti.fisch.ACTION_STOP_SERVICE";
     public static final String EXTRA_RESULT_CODE = "result_code";
     public static final String EXTRA_RESULT_DATA = "result_data";
+    public static final String EXTRA_USE_LAUNCHER_CHIP = "use_launcher_chip";
 
     private static final String CHANNEL_ID = "fisch_macro_channel";
     private static final int NOTIF_ID = 7101;
+
+    public interface StateListener {
+        void onServiceStateChanged();
+    }
 
     private enum EngineState {
         IDLE,
@@ -66,20 +71,24 @@ public final class FischCaptureService extends Service {
 
     private static volatile boolean serviceRunning;
     private static volatile boolean macroActive;
-    private static volatile String lastStatusText = "Stopped";
+    private static volatile StateListener stateListener;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object captureLock = new Object();
 
+    private Context displayCtx;
     private volatile MacroConfig liveConfig;
     private volatile RodProfile liveRod;
     private volatile boolean activeLoopRunning;
+    private volatile long loopGeneration;
     private volatile boolean screenOff;
     private volatile boolean calibrationOpen;
     private volatile boolean cancelResetRequested;
-    private volatile boolean surfaceResizePending;
-    private volatile int pendingWidth;
-    private volatile int pendingHeight;
+
+    // Protected by captureLock (prevents torn width/height pairs across rotations)
+    private boolean surfaceResizePending;
+    private int pendingWidth;
+    private int pendingHeight;
 
     private MediaProjection mediaProjection;
     private VirtualDisplay virtualDisplay;
@@ -98,6 +107,7 @@ public final class FischCaptureService extends Service {
     private byte[] lumaBuf;
     private byte[] castMeterBuf;
     private byte[] modalBuf;
+    private byte[] modalRowScratch;
 
     private final SharedPreferences.OnSharedPreferenceChangeListener prefsListener = (sp, key) -> {
         if (FischPrefs.KEY_CONFIG_REV.equals(key)) {
@@ -127,11 +137,15 @@ public final class FischCaptureService extends Service {
         @Override
         public void onDisplayChanged(int displayId) {
             if (displayId != Display.DEFAULT_DISPLAY) return;
-            int[] sz = FischTouchService.getRealDisplaySize(FischCaptureService.this);
-            if (sz[0] > 0 && sz[1] > 0 && (sz[0] != capWidth || sz[1] != capHeight)) {
-                pendingWidth = sz[0];
-                pendingHeight = sz[1];
-                surfaceResizePending = true;
+            Context ctx = displayCtx != null ? displayCtx : FischCaptureService.this;
+            int[] sz = FischTouchService.getRealDisplaySize(ctx);
+            synchronized (captureLock) {
+                capDensityDpi = readCurrentDensityDpi(ctx);
+                if (sz[0] > 100 && sz[1] > 100 && (sz[0] != capWidth || sz[1] != capHeight)) {
+                    pendingWidth = sz[0];
+                    pendingHeight = sz[1];
+                    surfaceResizePending = true;
+                }
             }
             if (overlayController != null) overlayController.onDisplayChanged();
             if (calibrationOverlay != null) calibrationOverlay.onDisplayChanged();
@@ -146,10 +160,12 @@ public final class FischCaptureService extends Service {
 
         @Override
         public void onCapturedContentResize(int width, int height) {
-            if (width > 100 && height > 100 && (width != capWidth || height != capHeight)) {
-                pendingWidth = width;
-                pendingHeight = height;
-                surfaceResizePending = true;
+            synchronized (captureLock) {
+                if (width > 100 && height > 100 && (width != capWidth || height != capHeight)) {
+                    pendingWidth = width;
+                    pendingHeight = height;
+                    surfaceResizePending = true;
+                }
             }
         }
 
@@ -169,8 +185,15 @@ public final class FischCaptureService extends Service {
         return macroActive;
     }
 
-    public static String getLastStatusText() {
-        return lastStatusText;
+    public static void setStateListener(StateListener listener) {
+        stateListener = listener;
+    }
+
+    private void notifyStateChanged() {
+        mainHandler.post(() -> {
+            StateListener l = stateListener;
+            if (l != null) l.onServiceStateChanged();
+        });
     }
 
     @Override
@@ -181,6 +204,7 @@ public final class FischCaptureService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        displayCtx = FischTouchService.createOverlayContext(this);
         createNotificationChannel();
         reloadConfigLive();
         FischPrefs.registerListener(this, prefsListener);
@@ -224,7 +248,7 @@ public final class FischCaptureService extends Service {
 
             @Override
             public void onOpenCalibration() {
-                openCalibrationOverlay();
+                openCalibrationOverlay(false);
             }
 
             @Override
@@ -247,7 +271,8 @@ public final class FischCaptureService extends Service {
         }
         if (ACTION_OPEN_CALIBRATION.equals(action)) {
             if (serviceRunning) {
-                openCalibrationOverlay();
+                boolean useChip = intent.getBooleanExtra(EXTRA_USE_LAUNCHER_CHIP, false);
+                openCalibrationOverlay(useChip);
             } else {
                 stopSelf();
             }
@@ -257,20 +282,24 @@ public final class FischCaptureService extends Service {
             int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED);
             Intent resultData = getParcelableExtraCompat(intent, EXTRA_RESULT_DATA);
 
-            // Always promote to foreground promptly when started via startForegroundService
-            Notification notif = buildNotification("Standby — tap Start on pill in Roblox");
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-            } else {
-                startForeground(NOTIF_ID, notif);
+            if (resultCode != Activity.RESULT_OK || resultData == null) {
+                stopSelf();
+                return START_NOT_STICKY;
             }
 
-            if (resultCode != Activity.RESULT_OK || resultData == null) {
+            // Android 14/15: promote to foreground with MEDIA_PROJECTION before getMediaProjection, guarded safely
+            Notification notif = buildNotification("Standby — tap Start on pill in Roblox");
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                } else {
+                    startForeground(NOTIF_ID, notif);
+                }
+            } catch (RuntimeException ex) {
                 teardownAndStopSelf();
                 return START_NOT_STICKY;
             }
 
-            // Stop any live worker cleanly before replacing MediaProjection
             if (activeLoopRunning) {
                 enterStandby();
             }
@@ -285,6 +314,7 @@ public final class FischCaptureService extends Service {
             reloadConfigLive();
             overlayController.show(liveConfig);
             updatePillStatus(false, "Standby", Color.parseColor("#94A3B8"));
+            notifyStateChanged();
         }
         return START_NOT_STICKY;
     }
@@ -295,6 +325,11 @@ public final class FischCaptureService extends Service {
             return intent.getParcelableExtra(key, Intent.class);
         }
         return intent.getParcelableExtra(key);
+    }
+
+    private static int readCurrentDensityDpi(Context ctx) {
+        DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+        return Math.max(120, dm != null ? dm.densityDpi : 320);
     }
 
     private boolean initMediaProjection(int resultCode, Intent resultData) {
@@ -308,24 +343,27 @@ public final class FischCaptureService extends Service {
             // Android 14/15 requirement: register Callback BEFORE createVirtualDisplay!
             mediaProjection.registerCallback(projectionCallback, mainHandler);
 
-            int[] sz = FischTouchService.getRealDisplaySize(this);
-            capWidth = Math.max(320, sz[0]);
-            capHeight = Math.max(240, sz[1]);
-            DisplayMetrics dm = getResources().getDisplayMetrics();
-            capDensityDpi = Math.max(120, dm.densityDpi);
+            Context ctx = displayCtx != null ? displayCtx : this;
+            int[] sz = FischTouchService.getRealDisplaySize(ctx);
+            synchronized (captureLock) {
+                capWidth = Math.max(320, sz[0]);
+                capHeight = Math.max(240, sz[1]);
+                capDensityDpi = readCurrentDensityDpi(ctx);
+                surfaceResizePending = false;
 
-            // Start in STANDBY with surface = null (zero frame drain until Start is tapped)
-            virtualDisplay = mediaProjection.createVirtualDisplay(
-                    "FischMacroCapture",
-                    capWidth,
-                    capHeight,
-                    capDensityDpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    null,
-                    null,
-                    mainHandler
-            );
-            return virtualDisplay != null;
+                // Start in STANDBY with surface = null (zero frame drain until Start is tapped)
+                virtualDisplay = mediaProjection.createVirtualDisplay(
+                        "FischMacroCapture",
+                        capWidth,
+                        capHeight,
+                        capDensityDpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        null,
+                        null,
+                        mainHandler
+                );
+                return virtualDisplay != null;
+            }
         } catch (Throwable ex) {
             releaseProjectionResources();
             return false;
@@ -334,7 +372,7 @@ public final class FischCaptureService extends Service {
 
     private void startActiveLoop() {
         if (activeLoopRunning || mediaProjection == null || virtualDisplay == null) return;
-        if (calibrationOpen && calibrationOverlay != null) {
+        if (calibrationOverlay != null) {
             calibrationOverlay.dismiss(false);
         }
         calibrationOpen = false;
@@ -343,7 +381,9 @@ public final class FischCaptureService extends Service {
         boolean readerOk;
         synchronized (captureLock) {
             surfaceResizePending = false;
-            int[] sz = FischTouchService.getRealDisplaySize(this);
+            Context ctx = displayCtx != null ? displayCtx : this;
+            int[] sz = FischTouchService.getRealDisplaySize(ctx);
+            capDensityDpi = readCurrentDensityDpi(ctx);
             if (sz[0] > 100 && sz[1] > 100) {
                 capWidth = sz[0];
                 capHeight = sz[1];
@@ -355,29 +395,28 @@ public final class FischCaptureService extends Service {
             return;
         }
 
+        final long myGen = ++loopGeneration;
         activeLoopRunning = true;
         macroActive = true;
         FischTouchService.requestForegroundPoll();
         updateNotification("Running Auto-Reel (" + (liveRod != null ? liveRod.name : RodProfile.DEFAULT_UI_NAME) + ")");
         updatePillStatus(true, "Watching", Color.parseColor("#38BDF8"));
+        notifyStateChanged();
 
-        workerThread = new Thread(this::runAutoReelLoop, "FischMobileEngine");
+        workerThread = new Thread(() -> runAutoReelLoop(myGen), "FischMobileEngine");
         workerThread.setPriority(Thread.NORM_PRIORITY + 1);
         workerThread.start();
     }
 
     private void enterStandby() {
+        loopGeneration++;
         activeLoopRunning = false;
         macroActive = false;
-        calibrationOpen = false;
-        Thread t = workerThread;
-        workerThread = null;
-        if (t != null && t != Thread.currentThread()) {
-            t.interrupt();
-            try {
-                t.join(350L);
-            } catch (InterruptedException ignored) {}
+        if (calibrationOverlay != null) {
+            calibrationOverlay.dismiss(false);
         }
+        calibrationOpen = false;
+        stopWorkerThread();
         forceTouchRelease();
 
         // Keep MediaProjection + VirtualDisplay alive with surface = null so Start never re-prompts
@@ -389,18 +428,38 @@ public final class FischCaptureService extends Service {
             }
             closeImageReaderLocked();
         }
-        updateNotification("Standby — tap Start on pill in Roblox");
-        updatePillStatus(false, "Standby", Color.parseColor("#94A3B8"));
+        if (serviceRunning) {
+            updateNotification("Standby — tap Start on pill in Roblox");
+            updatePillStatus(false, "Standby", Color.parseColor("#94A3B8"));
+        }
+        notifyStateChanged();
     }
 
-    private void openCalibrationOverlay() {
+    private void stopWorkerThread() {
+        Thread t = workerThread;
+        workerThread = null;
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+            try {
+                t.join(350L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void openCalibrationOverlay(boolean useLauncherChip) {
         calibrationOpen = true;
         forceTouchRelease();
         if (activeLoopRunning) {
             updatePillStatus(true, "Aligning", Color.parseColor("#F59E0B"));
         }
         if (calibrationOverlay != null) {
-            calibrationOverlay.show();
+            if (useLauncherChip) {
+                calibrationOverlay.showLauncherChip();
+            } else {
+                calibrationOverlay.show();
+            }
         }
     }
 
@@ -415,7 +474,7 @@ public final class FischCaptureService extends Service {
     }
 
     private boolean recreateImageReaderLocked(int w, int h) {
-        // CRITICAL: Detach VirtualDisplay surface BEFORE closing old ImageReader to prevent SurfaceFlinger freeze
+        // Detach VirtualDisplay surface BEFORE closing old ImageReader to prevent SurfaceFlinger freeze
         if (virtualDisplay != null) {
             try {
                 virtualDisplay.setSurface(null);
@@ -445,15 +504,19 @@ public final class FischCaptureService extends Service {
         }
     }
 
-    private void runAutoReelLoop() {
+    private boolean isLoopCurrent(long myGen) {
+        return activeLoopRunning && loopGeneration == myGen;
+    }
+
+    private void runAutoReelLoop(long myGen) {
         boolean unexpectedFailure = false;
         try {
-            runAutoReelLoopInner();
+            runAutoReelLoopInner(myGen);
         } catch (Throwable ex) {
             unexpectedFailure = true;
         } finally {
             forceTouchRelease();
-            if (unexpectedFailure && activeLoopRunning) {
+            if (unexpectedFailure && isLoopCurrent(myGen)) {
                 activeLoopRunning = false;
                 macroActive = false;
                 mainHandler.post(() -> {
@@ -467,18 +530,20 @@ public final class FischCaptureService extends Service {
                     }
                     updateNotification("Paused after capture error — tap Start to resume");
                     updatePillStatus(false, "Error", Color.parseColor("#EF4444"));
+                    notifyStateChanged();
                 });
             }
         }
     }
 
-    private void runAutoReelLoopInner() {
+    private void runAutoReelLoopInner(long myGen) {
         FishingTracker tracker = new FishingTracker();
         FishingLivenessGuard livenessGuard = new FishingLivenessGuard();
         CastMeter castMeter = new CastMeter();
 
         EngineState state = EngineState.IDLE;
         boolean isHoldingNow = false;
+        boolean lastPdIntendedHold = false;
         boolean waitForClearBar = false;
         int clearBarFrames = 0;
 
@@ -511,16 +576,16 @@ public final class FischCaptureService extends Service {
         double suppressedStaticTargetX = 0.0;
         int suppressedClearFrames = 0;
 
-        double lastModalScanSec = 0.0;
-        double lastModalCopySec = 0.0;
+        double lastModalScanSec = -10.0;
+        double lastModalCopySec = -10.0;
         int consecutiveModalHits = 0;
         double modalCooldownUntilSec = 0.0;
 
-        // Cached last valid landscape frame so static screens (e.g. frozen Disconnect modal or cast hold)
+        // Cached last valid landscape frame so static screens (frozen Disconnect modal or cast hold)
         // NEVER stall timers, cast release, watchdogs, or ModalDismissDetector!
         boolean hasCachedFrame = false;
         double lastFreshFrameSec = 0.0;
-        int cachedImgW = 0, cachedImgH = 0;
+        int cachedImgH = 0;
         int cachedFishW = 0, cachedFishH = 0;
         int cachedLumaW = 0, cachedLumaH = 0;
         int cachedModalW = 0, cachedModalH = 0;
@@ -531,7 +596,7 @@ public final class FischCaptureService extends Service {
         double lastPillUpdateSec = 0.0;
         String activeRodName = "";
 
-        while (activeLoopRunning) {
+        while (isLoopCurrent(myGen)) {
             long loopStartMs = SystemClock.uptimeMillis();
             double now = nowSec();
             double dt = now - lastFrameSec;
@@ -552,13 +617,34 @@ public final class FischCaptureService extends Service {
                 consecutiveDetectFrames = 0;
             }
 
-            // Handle pending orientation/content resize cleanly (release active hold first!)
-            if (surfaceResizePending) {
-                surfaceResizePending = false;
+            // Handle pending orientation/content resize atomically under captureLock (release hold & reset state!)
+            int resizeW = 0, resizeH = 0;
+            boolean doResize = false;
+            synchronized (captureLock) {
+                if (surfaceResizePending) {
+                    surfaceResizePending = false;
+                    resizeW = pendingWidth;
+                    resizeH = pendingHeight;
+                    doResize = true;
+                }
+            }
+            if (doResize) {
                 if (isHoldingNow) {
                     forceTouchRelease();
                     isHoldingNow = false;
                 }
+                state = EngineState.IDLE;
+                tracker.resetCatchState();
+                livenessGuard.reset();
+                waitForClearBar = false;
+                clearBarFrames = 0;
+                consecutiveDetectFrames = 0;
+                barGoneStartSec = 0.0;
+                barGoneFrames = 0;
+                suppressStaticUntilSec = 0.0;
+                screenDimmedDetected = false;
+                consecutiveDimSamples = 0;
+                dimBoostExtraUntilSec = 0.0;
                 hasCachedFrame = false;
                 cachedFishW = 0;
                 cachedFishH = 0;
@@ -569,13 +655,14 @@ public final class FischCaptureService extends Service {
                 cachedFrame = null;
                 boolean ok;
                 synchronized (captureLock) {
-                    ok = pendingWidth <= 100 || pendingHeight <= 100
-                            || recreateImageReaderLocked(pendingWidth, pendingHeight);
+                    ok = resizeW <= 100 || resizeH <= 100 || recreateImageReaderLocked(resizeW, resizeH);
                 }
                 if (!ok) {
-                    updatePillStatus(false, "Capture Err", Color.parseColor("#EF4444"));
                     activeLoopRunning = false;
                     macroActive = false;
+                    updateNotification("Capture resize failed — tap Start to resume");
+                    updatePillStatus(false, "Capture Err", Color.parseColor("#EF4444"));
+                    notifyStateChanged();
                     return;
                 }
                 sleepQuiet(80L);
@@ -600,7 +687,6 @@ public final class FischCaptureService extends Service {
                 continue;
             }
 
-            // Handle user/OS gesture cancellation cleanly (including aborting an interrupted CASTING hold!)
             if (cancelResetRequested) {
                 cancelResetRequested = false;
                 isHoldingNow = false;
@@ -678,12 +764,15 @@ public final class FischCaptureService extends Service {
                 continue;
             }
 
-            // Portrait orientation guard (checked against real display even when no new frame arrives)
+            // Portrait orientation guard (also resets state/tracker so no stale timers survive rotation)
             if (capWidth > 0 && capWidth <= capHeight) {
                 if (isHoldingNow) {
                     touch.forceRelease();
                     isHoldingNow = false;
                 }
+                state = EngineState.IDLE;
+                tracker.resetCatchState();
+                livenessGuard.reset();
                 hasCachedFrame = false;
                 cachedFishW = 0;
                 cachedLumaW = 0;
@@ -697,7 +786,7 @@ public final class FischCaptureService extends Service {
                 continue;
             }
 
-            // Decide which auxiliary ROIs we need on this tick (matching Desktop v1.0.11 exact cadence)
+            // Decide which auxiliary ROIs we need on this tick
             boolean wantProgress = (state == EngineState.FISHING) && !progressWasFull
                     && (now - lastProgressScanSec >= 0.20);
             boolean wantCastMeter = (state == EngineState.CASTING) && cfg.castHoldSeconds >= 0.85
@@ -705,12 +794,10 @@ public final class FischCaptureService extends Service {
             boolean wantLuma = ((state == EngineState.WATCHING) && cfg.enableScreenDimWatchdog
                     && (castBaselineLuma <= 14.0 || (now - lastLumaSampleSec >= 0.22)))
                     || (state == EngineState.CASTING && (wantCastMeter || now >= castReleaseAtSec - 0.08));
-            // Keep modalBuf continuously fresh (~3Hz on fresh frames, independent of state/cooldown)
-            // so a Disconnect modal arriving during FISHING/CASTING or before freeze is NEVER missed!
+            double modalCopyInterval = (state == EngineState.FISHING) ? 1.0 : 0.35;
             boolean wantModalCopy = cfg.autoDismissModal
-                    && (cachedModalW == 0 || (now - lastModalCopySec >= 0.35));
+                    && (cachedModalW == 0 || (now - lastModalCopySec >= modalCopyInterval));
 
-            // Acquire latest frame from ImageReader (returns null when screen is static!)
             int progW = 0, progH = 0;
             int castW = 0, castH = 0;
             boolean isFreshFrame = false;
@@ -744,7 +831,6 @@ public final class FischCaptureService extends Service {
                             int fh = clampPx(Math.round(cfg.fishArea.height * imgH), 8, imgH - fy);
                             fishBuf = ensureBuf(fishBuf, fw * fh * 4);
                             if (copyCropRgba(bb, rowStride, pixelStride, fx, fy, fw, fh, fishBuf)) {
-                                cachedImgW = imgW;
                                 cachedImgH = imgH;
                                 cachedFishW = fw;
                                 cachedFishH = fh;
@@ -753,11 +839,13 @@ public final class FischCaptureService extends Service {
                                 lastFreshFrameSec = now;
                             }
 
-                            // 2. Progress strip directly below FishArea (exact Desktop 1.5*H offset to skip bar bottom border!)
+                            // 2. Progress strip below FishArea: fixed viewport gap (~1.2% H) skips bar bottom border
+                            //    without jumping past the progress bar into the Roblox Mobile Hotbar!
                             if (isFreshFrame && wantProgress) {
-                                int py = clampPx(fy + (fh * 3) / 2, 0, imgH - 12);
+                                int gapPx = Math.max(4, Math.min(fh / 2, Math.round(imgH * 0.012f)));
+                                int py = clampPx(fy + fh + gapPx, 0, imgH - 12);
                                 int pw = fw;
-                                int ph = clampPx(Math.max(12, fh), 10, imgH - py);
+                                int ph = clampPx(Math.max(16, Math.round(imgH * 0.050f)), 10, imgH - py);
                                 if (pw >= 100 && ph >= 10) {
                                     progressBuf = ensureBuf(progressBuf, pw * ph * 4);
                                     if (copyCropRgba(bb, rowStride, pixelStride, fx, py, pw, ph, progressBuf)) {
@@ -767,7 +855,7 @@ public final class FischCaptureService extends Service {
                                 }
                             }
 
-                            // 3. Watchdog dimming luma strip (upper-center open area)
+                            // 3. Watchdog dimming luma strip
                             if (isFreshFrame && wantLuma) {
                                 int lx = imgW * 35 / 100;
                                 int ly = imgH * 20 / 100;
@@ -780,11 +868,11 @@ public final class FischCaptureService extends Service {
                                 }
                             }
 
-                            // 4. CastMeter ROI (Desktop exact ratio: x=34%, y=31%, w=32%, h=36%)
+                            // 4. CastMeter ROI (aspect-aware horizontal width centered on character: ~0.57 * imgH)
                             if (isFreshFrame && wantCastMeter) {
-                                int cx = imgW * 34 / 100;
+                                int cw = Math.min(imgW, Math.max(80, Math.round(imgH * 0.57f)));
+                                int cx = Math.max(0, (imgW - cw) / 2);
                                 int cy = imgH * 31 / 100;
-                                int cw = Math.min(imgW - cx, imgW * 32 / 100);
                                 int ch = Math.min(imgH - cy, imgH * 36 / 100);
                                 if (cw >= 24 && ch >= 24) {
                                     castMeterBuf = ensureBuf(castMeterBuf, cw * ch * 4);
@@ -795,13 +883,14 @@ public final class FischCaptureService extends Service {
                                 }
                             }
 
-                            // 5. Optional ModalDismissDetector (2x downsampled if wide to cut memory & copy 4x)
+                            // 5. Fast bulk-row copy of modal band (y: 0.28..0.76) for ModalDismissDetector
                             if (isFreshFrame && wantModalCopy) {
                                 int ds = imgW > 1280 ? 2 : 1;
                                 int mw = imgW / ds;
                                 int mh = imgH / ds;
                                 modalBuf = ensureBuf(modalBuf, mw * mh * 4);
-                                if (copyDownsampledRgba(bb, rowStride, pixelStride, imgW, imgH, ds, modalBuf)) {
+                                modalRowScratch = ensureBuf(modalRowScratch, rowStride);
+                                if (copyModalBandDownsampledRgba(bb, rowStride, pixelStride, imgW, imgH, ds, modalRowScratch, modalBuf)) {
                                     cachedModalW = mw;
                                     cachedModalH = mh;
                                     lastModalCopySec = now;
@@ -821,6 +910,9 @@ public final class FischCaptureService extends Service {
                     touch.forceRelease();
                     isHoldingNow = false;
                 }
+                state = EngineState.IDLE;
+                tracker.resetCatchState();
+                livenessGuard.reset();
                 hasCachedFrame = false;
                 cachedFishW = 0;
                 cachedLumaW = 0;
@@ -834,9 +926,7 @@ public final class FischCaptureService extends Service {
                 continue;
             }
 
-            // Wait until at least one valid landscape frame has been cached before running vision logic
             if (!hasCachedFrame || cachedFishW < 24 || cachedFishH < 8) {
-                // Still enforce CASTING timer release even before a fresh frame arrives!
                 if (state == EngineState.CASTING && now >= castReleaseAtSec) {
                     touch.setDesiredHold(false, cfg.holdPin.x, cfg.holdPin.y, cfg.holdSliceMs);
                     isHoldingNow = false;
@@ -850,7 +940,7 @@ public final class FischCaptureService extends Service {
                 continue;
             }
 
-            // Optional Modal Auto-Dismiss check (runs even when screen is static on a frozen Disconnect dialog!)
+            // Optional Modal Auto-Dismiss check (runs even on frozen Disconnect modal screens!)
             if (cfg.autoDismissModal
                     && (state == EngineState.IDLE || state == EngineState.WATCHING)
                     && now >= modalCooldownUntilSec
@@ -867,10 +957,9 @@ public final class FischCaptureService extends Service {
                             touch.forceRelease();
                             isHoldingNow = false;
                         }
-                        waitCancelCooldown(touch);
-                        if (!activeLoopRunning || !FischTouchService.isRobloxInForeground()) continue;
+                        waitCancelCooldown(touch, myGen);
+                        if (!isLoopCurrent(myGen) || !FischTouchService.isRobloxInForeground() || screenOff || calibrationOpen) continue;
                         touch.requestTap(mr.tapNormX, mr.tapNormY, 70L);
-                        // Invalidate modalBuf immediately so dismissed dialog is NEVER phantom-re-tapped after cooldown!
                         cachedModalW = 0;
                         cachedModalH = 0;
                         modalCooldownUntilSec = now + mr.cooldownSeconds;
@@ -888,15 +977,14 @@ public final class FischCaptureService extends Service {
                 }
             }
 
-            // Analyze FishArea ONLY on fresh frames (or when tracking mode flags changed) so static screens
-            // never waste 60Hz CPU or refresh tracker timestamps and break post-stutter anti-jump recovery!
+            // Analyze FishArea ONLY on fresh frames or tracking mode transitions
             boolean allowContrast = (state == EngineState.FISHING);
             TrackingModels.TrackingFrameResult frame;
             if (isFreshFrame || cachedFrame == null
                     || allowContrast != cachedAllowContrast || screenDimmedDetected != cachedDimmed) {
                 frame = tracker.analyzeFishBuffer(
                         fishBuf, cachedFishW, cachedFishH, cachedFishW * 4, 4, true,
-                        rod, isHoldingNow, now, allowContrast,
+                        rod, now, allowContrast,
                         cfg.globalToleranceBoost, cfg.globalEnhancedTracking, screenDimmedDetected);
                 cachedFrame = frame;
                 cachedAllowContrast = allowContrast;
@@ -912,10 +1000,9 @@ public final class FischCaptureService extends Service {
             boolean usableNow = FishingTracker.isUsable(frame, cfg);
             boolean barPresentNow = FishingTracker.isBarPresent(frame);
 
-            // Clear waitForClearBar once live bar disappears cleanly (3 frames matching Desktop)
             if (waitForClearBar) {
                 if (!barPresentNow) {
-                    clearBarFrames++;
+                    if (isFreshFrame) clearBarFrames++;
                     if (clearBarFrames >= 3) {
                         waitForClearBar = false;
                         clearBarFrames = 0;
@@ -925,7 +1012,6 @@ public final class FischCaptureService extends Service {
                 }
             }
 
-            // Static-scene suppression check (matches Desktop: <=10px, instant clear on move, >=3 on miss)
             boolean suppressedStatic = false;
             if (now < suppressStaticUntilSec && usableNow) {
                 boolean sameSpot = Math.abs(frame.boxCenterX - suppressedStaticBoxX) <= 10.0
@@ -937,13 +1023,13 @@ public final class FischCaptureService extends Service {
                     suppressStaticUntilSec = 0.0;
                 }
             } else if (!usableNow && now < suppressStaticUntilSec) {
-                suppressedClearFrames++;
+                if (isFreshFrame) suppressedClearFrames++;
                 if (suppressedClearFrames >= 3) {
                     suppressStaticUntilSec = 0.0;
                 }
             }
 
-            // Entry into FISHING from IDLE / WATCHING ONLY (never abort CASTING mid-swing! matches Desktop)
+            // Entry into FISHING from IDLE / WATCHING ONLY (never abort CASTING mid-swing!)
             if (isFreshFrame && state != EngineState.FISHING && state != EngineState.CASTING
                     && !waitForClearBar && usableNow && !suppressedStatic) {
                 consecutiveDetectFrames++;
@@ -952,6 +1038,7 @@ public final class FischCaptureService extends Service {
                     state = EngineState.FISHING;
                     tracker.resetCatchState();
                     livenessGuard.reset();
+                    lastPdIntendedHold = false;
                     screenDimmedDetected = false;
                     consecutiveDimSamples = 0;
                     dimBoostExtraUntilSec = 0.0;
@@ -988,8 +1075,9 @@ public final class FischCaptureService extends Service {
                     lastSafeguardRecoveredAtFailCount = 0;
                 }
 
-                // If display froze (no fresh frames for >= 85ms) during FISHING, release hold safely
-                if (!isFreshFrame && (now - lastFreshFrameSec) >= 0.085) {
+                // If display froze (no fresh frames for >= 85ms) during FISHING, lift physical hold safely
+                boolean staleFreeze = !isFreshFrame && (now - lastFreshFrameSec) >= 0.085;
+                if (staleFreeze) {
                     if (isHoldingNow) {
                         touch.setDesiredHold(false, cfg.holdPin.x, cfg.holdPin.y, cfg.holdSliceMs);
                         isHoldingNow = false;
@@ -1003,24 +1091,22 @@ public final class FischCaptureService extends Service {
                     barGoneFrames = 0;
 
                     if (isFreshFrame) {
-                        TrackingModels.PdControlOutput pd = tracker.computePdControl(
-                                frame, rod, cfg, dt, isHoldingNow, now);
-                        if (pd.shouldHold != isHoldingNow) {
-                            if (pd.shouldHold) {
-                                // Only flip isHoldingNow=true when NOT blocked by 450ms cancel cooldown!
-                                if (!touch.isInCancelCooldown()) {
-                                    isHoldingNow = true;
-                                    touch.setDesiredHold(true, cfg.holdPin.x, cfg.holdPin.y, cfg.holdSliceMs);
-                                }
-                            } else {
-                                isHoldingNow = false;
-                                touch.setDesiredHold(false, cfg.holdPin.x, cfg.holdPin.y, cfg.holdSliceMs);
+                        if (touch.isInCancelCooldown()) {
+                            tracker.resetControlMotion();
+                        } else {
+                            TrackingModels.PdControlOutput pd = tracker.computePdControl(
+                                    frame, rod, cfg, dt, isHoldingNow, now);
+                            lastPdIntendedHold = pd.shouldHold;
+                            if (pd.shouldHold != isHoldingNow) {
+                                isHoldingNow = pd.shouldHold;
+                                touch.setDesiredHold(isHoldingNow, cfg.holdPin.x, cfg.holdPin.y, cfg.holdSliceMs);
                             }
                         }
                     }
 
-                    // Causal static-scene watchdog (2.8s open-runway stall with no movement/progress)
-                    if (livenessGuard.update(frame, isHoldingNow, now, 2.8)) {
+                    // Pass PD-intended hold during staleFreeze so a static false lock at left edge still trips in 2.8s!
+                    boolean livenessHold = staleFreeze ? lastPdIntendedHold : isHoldingNow;
+                    if (livenessGuard.update(frame, livenessHold, now, 2.8)) {
                         if (isHoldingNow) {
                             touch.forceRelease();
                             isHoldingNow = false;
@@ -1105,19 +1191,18 @@ public final class FischCaptureService extends Service {
                 if (cfg.autoCast && !waitForClearBar && !usableNow
                         && now >= nextCastActionSec && now >= modalCooldownUntilSec
                         && !touch.isInCancelCooldown()) {
-                    // Rod Safeguard (BeforeEveryCast = 2 taps; OnStuckOrNuke = 1 tap via anti-flip-flop cadence)
                     if (cfg.rodSafeguard == MacroConfig.RodSafeguardMode.BEFORE_EVERY_CAST) {
-                        performRodSafeguardTaps(touch, cfg, true);
-                        if (!activeLoopRunning || !FischTouchService.isRobloxInForeground()) continue;
+                        performRodSafeguardTaps(touch, cfg, true, myGen);
+                        if (!canContinueAfterPause(myGen)) continue;
                     } else if (cfg.rodSafeguard == MacroConfig.RodSafeguardMode.ON_STUCK_OR_NUKE
                             && RodSafeguardCadence.shouldTrigger(consecutiveFailedCasts,
                             cfg.rodSafeguardFailedCasts, lastSafeguardRecoveredAtFailCount)) {
-                        waitCancelCooldown(touch);
-                        if (!activeLoopRunning || !FischTouchService.isRobloxInForeground()) continue;
+                        waitCancelCooldown(touch, myGen);
+                        if (!canContinueAfterPause(myGen)) continue;
                         lastSafeguardRecoveredAtFailCount = consecutiveFailedCasts;
                         updatePillStatus(true, "Equip Rod", Color.parseColor("#F59E0B"));
-                        performRodSafeguardTaps(touch, cfg, false);
-                        if (!activeLoopRunning || !FischTouchService.isRobloxInForeground()) continue;
+                        performRodSafeguardTaps(touch, cfg, false, myGen);
+                        if (!canContinueAfterPause(myGen)) continue;
                     }
 
                     castBaselineLuma = -1.0;
@@ -1163,7 +1248,6 @@ public final class FischCaptureService extends Service {
                     updatePillStatus(true, "Watching", Color.parseColor("#38BDF8"));
                 }
             } else if (state == EngineState.WATCHING) {
-                // Screen-Dimming Watchdog (exact Desktop v1.0.11: 2 consecutive >=12% drops arm dim-boost + 2.5s grace)
                 if (cfg.enableScreenDimWatchdog && cachedLumaW >= 40 && cachedLumaH >= 30 && lumaBuf != null) {
                     if (castBaselineLuma <= 14.0 && isFreshFrame) {
                         castBaselineLuma = CatchProgressReader.sampleMeanLuma(
@@ -1210,32 +1294,44 @@ public final class FischCaptureService extends Service {
         }
     }
 
-    private void waitCancelCooldown(FischTouchService touch) {
+    private boolean canContinueAfterPause(long myGen) {
+        boolean pendingResize;
+        synchronized (captureLock) {
+            pendingResize = surfaceResizePending;
+        }
+        return isLoopCurrent(myGen)
+                && !screenOff
+                && !calibrationOpen
+                && !pendingResize
+                && FischTouchService.isRobloxInForeground();
+    }
+
+    private void waitCancelCooldown(FischTouchService touch, long myGen) {
         long deadline = SystemClock.uptimeMillis() + 500L;
-        while (activeLoopRunning && touch.isInCancelCooldown() && SystemClock.uptimeMillis() < deadline) {
+        while (isLoopCurrent(myGen) && touch.isInCancelCooldown() && SystemClock.uptimeMillis() < deadline) {
             sleepQuiet(25L);
         }
     }
 
-    private void performRodSafeguardTaps(FischTouchService touch, MacroConfig cfg, boolean doubleTap) {
+    private void performRodSafeguardTaps(FischTouchService touch, MacroConfig cfg, boolean doubleTap, long myGen) {
         long settleMs = Math.max(150L, Math.min(3000L, Math.round(cfg.rodSafeguardSettleSeconds * 1000.0)));
         touch.forceRelease();
-        sleepInterruptible(70L);
-        waitCancelCooldown(touch);
-        if (!activeLoopRunning) return;
+        sleepInterruptible(70L, myGen);
+        waitCancelCooldown(touch, myGen);
+        if (!canContinueAfterPause(myGen)) return;
         touch.requestTap(cfg.rodPin.x, cfg.rodPin.y, 60L);
-        sleepInterruptible(settleMs);
-        if (doubleTap && activeLoopRunning) {
-            waitCancelCooldown(touch);
-            if (!activeLoopRunning) return;
+        sleepInterruptible(settleMs, myGen);
+        if (doubleTap && canContinueAfterPause(myGen)) {
+            waitCancelCooldown(touch, myGen);
+            if (!canContinueAfterPause(myGen)) return;
             touch.requestTap(cfg.rodPin.x, cfg.rodPin.y, 60L);
-            sleepInterruptible(settleMs);
+            sleepInterruptible(settleMs, myGen);
         }
     }
 
-    private void sleepInterruptible(long totalMs) {
+    private void sleepInterruptible(long totalMs, long myGen) {
         long deadline = SystemClock.uptimeMillis() + totalMs;
-        while (activeLoopRunning && SystemClock.uptimeMillis() < deadline) {
+        while (isLoopCurrent(myGen) && !screenOff && !calibrationOpen && SystemClock.uptimeMillis() < deadline) {
             long rem = deadline - SystemClock.uptimeMillis();
             sleepQuiet(Math.min(50L, Math.max(1L, rem)));
         }
@@ -1254,7 +1350,9 @@ public final class FischCaptureService extends Service {
     private static void sleepQuiet(long ms) {
         try {
             Thread.sleep(ms);
-        } catch (InterruptedException ignored) {}
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static double nowSec() {
@@ -1302,27 +1400,49 @@ public final class FischCaptureService extends Service {
         return true;
     }
 
-    private static boolean copyDownsampledRgba(ByteBuffer src, int rowStride, int pixelStride,
-            int srcW, int srcH, int step, byte[] dst) {
-        if (src == null || dst == null || step < 1 || pixelStride < 3 || rowStride <= 0) return false;
+    /**
+     * Bulk row-copies ONLY the vertical modal band (y: 0.28..0.76) via a heap row scratch buffer,
+     * eliminating ~2-3M per-pixel DirectByteBuffer JNI calls per second!
+     */
+    private static boolean copyModalBandDownsampledRgba(ByteBuffer src, int rowStride, int pixelStride,
+            int srcW, int srcH, int step, byte[] rowScratch, byte[] dst) {
+        if (src == null || dst == null || rowScratch == null || step < 1 || pixelStride < 3 || rowStride <= 0) {
+            return false;
+        }
         int dstW = srcW / step;
         int dstH = srcH / step;
         if (dstW <= 0 || dstH <= 0 || dst.length < dstW * dstH * 4) return false;
-        if (step == 1 && pixelStride == 4) {
-            return copyCropRgba(src, rowStride, pixelStride, 0, 0, dstW, dstH, dst);
-        }
-        long lastNeeded = (long) ((dstH - 1) * step) * rowStride + (long) ((dstW - 1) * step) * pixelStride + 3L;
+        int copyRowBytes = Math.min(rowStride, srcW * pixelStride);
+        if (rowScratch.length < copyRowBytes) return false;
+
+        int dyStart = Math.max(0, (dstH * 28) / 100);
+        int dyEnd = Math.min(dstH, (dstH * 77) / 100);
+        if (dyEnd <= dyStart) return false;
+
+        long lastNeeded = (long) ((dyEnd - 1) * step) * rowStride + copyRowBytes;
         if (lastNeeded > src.limit()) return false;
 
-        int out = 0;
-        for (int dy = 0; dy < dstH; dy++) {
-            int rowBase = (dy * step) * rowStride;
+        int dstRowStride = dstW * 4;
+        if (step == 1 && pixelStride == 4) {
+            for (int dy = dyStart; dy < dyEnd; dy++) {
+                src.position(dy * rowStride);
+                src.get(dst, dy * dstRowStride, dstRowStride);
+            }
+            return true;
+        }
+
+        int srcStepBytes = step * pixelStride;
+        for (int dy = dyStart; dy < dyEnd; dy++) {
+            src.position((dy * step) * rowStride);
+            src.get(rowScratch, 0, copyRowBytes);
+            int out = dy * dstRowStride;
+            int inPos = 0;
             for (int dx = 0; dx < dstW; dx++) {
-                int pos = rowBase + (dx * step) * pixelStride;
-                dst[out++] = src.get(pos);
-                dst[out++] = src.get(pos + 1);
-                dst[out++] = src.get(pos + 2);
+                dst[out++] = rowScratch[inPos];
+                dst[out++] = rowScratch[inPos + 1];
+                dst[out++] = rowScratch[inPos + 2];
                 dst[out++] = (byte) 255;
+                inPos += srcStepBytes;
             }
         }
         return true;
@@ -1336,7 +1456,6 @@ public final class FischCaptureService extends Service {
     }
 
     private void updatePillStatus(boolean active, String text, int dotColor) {
-        lastStatusText = text;
         if (overlayController != null) {
             overlayController.updateStatus(active, text, dotColor);
         }
@@ -1346,13 +1465,13 @@ public final class FischCaptureService extends Service {
         enterStandby();
         serviceRunning = false;
         macroActive = false;
-        lastStatusText = "Stopped";
 
         if (calibrationOverlay != null) calibrationOverlay.dismiss(false);
         if (overlayController != null) overlayController.dismiss();
 
         releaseProjectionResources();
         stopForeground(STOP_FOREGROUND_REMOVE);
+        notifyStateChanged();
         stopSelf();
     }
 
@@ -1384,10 +1503,13 @@ public final class FischCaptureService extends Service {
 
     @Override
     public void onDestroy() {
+        loopGeneration++;
         activeLoopRunning = false;
         serviceRunning = false;
         macroActive = false;
+        stopWorkerThread();
         forceTouchRelease();
+        mainHandler.removeCallbacksAndMessages(null);
         FischTouchService.setCancelListener(null);
         FischPrefs.unregisterListener(this, prefsListener);
         try {
@@ -1402,6 +1524,7 @@ public final class FischCaptureService extends Service {
         if (calibrationOverlay != null) calibrationOverlay.dismiss(false);
         if (overlayController != null) overlayController.dismiss();
         releaseProjectionResources();
+        notifyStateChanged();
         super.onDestroy();
     }
 
@@ -1429,7 +1552,7 @@ public final class FischCaptureService extends Service {
                 this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         return new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_fisch_macro)
+                .setSmallIcon(R.drawable.ic_fisch_notif)
                 .setContentTitle("FischMacro Mobile")
                 .setContentText(text)
                 .setOngoing(true)

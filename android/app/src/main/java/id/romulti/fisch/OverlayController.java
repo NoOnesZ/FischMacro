@@ -7,8 +7,10 @@ import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.RectF;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -16,15 +18,16 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import id.romulti.fisch.core.HudSafeZones;
 import id.romulti.fisch.core.MacroConfig;
 import id.romulti.fisch.core.TrackingModels;
 
 /**
- * Compact dark floating pill clamped strictly within the top safe strip (bottom <= 0.16 * H),
- * so it never self-occludes FishArea, CastMeter, or Roblox center modals.
- * Optionally renders a thin live tracking mini-bar underneath when enabled.
+ * Compact dark floating pill clamped strictly within the top safe strip (bottom <= 0.21 * H),
+ * deduplicating status updates so static screens keep zero SurfaceFlinger churn,
+ * using an API 30+ visual WindowContext, comfortable touch targets, and double-tap confirmation on Exit (×).
  */
 public final class OverlayController {
 
@@ -43,6 +46,7 @@ public final class OverlayController {
     private View statusDot;
     private TextView statusLabel;
     private TextView toggleBtn;
+    private TextView exitBtn;
     private MiniTrackerView miniTrackerView;
     private WindowManager.LayoutParams lp;
     private boolean attached;
@@ -52,8 +56,24 @@ public final class OverlayController {
     private volatile boolean showMiniTracker = false;
     private boolean userDragging = false;
 
-    public OverlayController(Context ctx, Callbacks callbacks) {
-        this.ctx = ctx.getApplicationContext();
+    // Deduplicate identical status updates so static screens don't trigger fake MediaProjection frames!
+    private boolean lastActiveFlag;
+    private String lastRenderedText = "";
+    private int lastDotColor = 0;
+
+    // Double-tap exit confirmation to prevent accidental MediaProjection teardown
+    private long exitArmedUntilMs = 0L;
+    private final Runnable resetExitArm = () -> {
+        exitArmedUntilMs = 0L;
+        if (attached && exitBtn != null) {
+            exitBtn.setText("×");
+            GradientDrawable bg = (GradientDrawable) exitBtn.getBackground();
+            if (bg != null) bg.setColor(Color.parseColor("#334155"));
+        }
+    };
+
+    public OverlayController(Context baseCtx, Callbacks callbacks) {
+        this.ctx = FischTouchService.createOverlayContext(baseCtx);
         this.wm = (WindowManager) this.ctx.getSystemService(Context.WINDOW_SERVICE);
         this.callbacks = callbacks;
     }
@@ -73,19 +93,32 @@ public final class OverlayController {
         final float targetX = cfg.pillTopLeft.x;
         final float targetY = cfg.pillTopLeft.y;
         mainHandler.post(() -> {
+            if (!attached || rootView == null) return;
             if (miniTrackerView != null) {
                 miniTrackerView.setVisibility(showMiniTracker ? View.VISIBLE : View.GONE);
             }
             if (!userDragging) {
-                applyClampedPositionOnMain(targetX, targetY, false);
+                // Post after visibility change so getWidth()/getHeight() reflects the updated mini-bar height!
+                rootView.post(() -> applyClampedPositionOnMain(targetX, targetY, false));
             }
         });
     }
 
     public void updateStatus(boolean active, String stateText, int dotColor) {
+        final String safeText = stateText != null ? stateText : "";
+        if (attached && active == lastActiveFlag && dotColor == lastDotColor && safeText.equals(lastRenderedText)) {
+            return;
+        }
         mainHandler.post(() -> {
             if (!attached || statusLabel == null || toggleBtn == null || statusDot == null) return;
-            statusLabel.setText(stateText);
+            if (active == lastActiveFlag && dotColor == lastDotColor && safeText.equals(lastRenderedText)) {
+                return;
+            }
+            lastActiveFlag = active;
+            lastRenderedText = safeText;
+            lastDotColor = dotColor;
+
+            statusLabel.setText(safeText);
             GradientDrawable dotBg = (GradientDrawable) statusDot.getBackground();
             if (dotBg != null) dotBg.setColor(dotColor);
 
@@ -112,11 +145,17 @@ public final class OverlayController {
     }
 
     public void onDisplayChanged() {
-        mainHandler.post(() -> applyClampedPositionOnMain(pillNormX, pillNormY, false));
+        mainHandler.post(() -> {
+            if (attached && rootView != null) {
+                rootView.post(() -> applyClampedPositionOnMain(pillNormX, pillNormY, false));
+            }
+        });
     }
 
     public void dismiss() {
         mainHandler.post(() -> {
+            mainHandler.removeCallbacks(resetExitArm);
+            exitArmedUntilMs = 0L;
             if (attached && rootView != null && wm != null) {
                 try {
                     wm.removeView(rootView);
@@ -127,7 +166,10 @@ public final class OverlayController {
             statusDot = null;
             statusLabel = null;
             toggleBtn = null;
+            exitBtn = null;
             miniTrackerView = null;
+            lastRenderedText = "";
+            lastDotColor = 0;
         });
     }
 
@@ -140,21 +182,18 @@ public final class OverlayController {
         LinearLayout pillRow = new LinearLayout(ctx);
         pillRow.setOrientation(LinearLayout.HORIZONTAL);
         pillRow.setGravity(Gravity.CENTER_VERTICAL);
-        int padH = dp(8);
-        int padV = dp(5);
-        pillRow.setPadding(padH, padV, padH, padV);
+        pillRow.setPadding(dp(8), dp(4), dp(8), dp(4));
 
         GradientDrawable pillBg = new GradientDrawable();
-        pillBg.setColor(Color.argb(232, 15, 23, 42));
+        pillBg.setColor(Color.argb(235, 15, 23, 42));
         pillBg.setCornerRadius(dp(18));
         pillBg.setStroke(dp(1), Color.parseColor("#334155"));
         pillRow.setBackground(pillBg);
 
-        // Drag handle + status dot + state text
         LinearLayout dragHandle = new LinearLayout(ctx);
         dragHandle.setOrientation(LinearLayout.HORIZONTAL);
         dragHandle.setGravity(Gravity.CENTER_VERTICAL);
-        dragHandle.setPadding(dp(2), dp(2), dp(6), dp(2));
+        dragHandle.setPadding(dp(3), dp(6), dp(7), dp(6));
 
         statusDot = new View(ctx);
         GradientDrawable dotBg = new GradientDrawable();
@@ -168,7 +207,7 @@ public final class OverlayController {
         statusLabel = new TextView(ctx);
         statusLabel.setText("Standby");
         statusLabel.setTextColor(Color.parseColor("#F8FAFC"));
-        statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         statusLabel.setSingleLine(true);
         dragHandle.addView(statusLabel);
 
@@ -186,9 +225,21 @@ public final class OverlayController {
         });
         pillRow.addView(alignBtn, buttonLp(dp(4)));
 
-        TextView exitBtn = makePillButton("×", Color.parseColor("#334155"));
+        exitBtn = makePillButton("×", Color.parseColor("#334155"));
         exitBtn.setOnClickListener(v -> {
-            if (callbacks != null) callbacks.onExitRequested();
+            long now = SystemClock.uptimeMillis();
+            if (now <= exitArmedUntilMs) {
+                mainHandler.removeCallbacks(resetExitArm);
+                exitArmedUntilMs = 0L;
+                if (callbacks != null) callbacks.onExitRequested();
+            } else {
+                exitArmedUntilMs = now + 2200L;
+                exitBtn.setText("×?");
+                GradientDrawable bg = (GradientDrawable) exitBtn.getBackground();
+                if (bg != null) bg.setColor(Color.parseColor("#B45309"));
+                mainHandler.removeCallbacks(resetExitArm);
+                mainHandler.postDelayed(resetExitArm, 2200L);
+            }
         });
         pillRow.addView(exitBtn, buttonLp(dp(4)));
 
@@ -211,17 +262,17 @@ public final class OverlayController {
                 PixelFormat.TRANSLUCENT
         );
         lp.gravity = Gravity.TOP | Gravity.LEFT;
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             lp.setFitInsetsTypes(0);
-        } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
 
         installDragTouchListener(dragHandle);
 
         int[] sz = FischTouchService.getRealDisplaySize(ctx);
-        TrackingModels.NormPoint clamped = HudSafeZones.clampPillTopLeft(pillNormX, pillNormY, 0.24f, 0.08f);
+        TrackingModels.NormPoint clamped = HudSafeZones.clampPillTopLeft(pillNormX, pillNormY, 0.30f, 0.08f);
         pillNormX = clamped.x;
         pillNormY = clamped.y;
         lp.x = Math.round(pillNormX * sz[0]);
@@ -230,9 +281,14 @@ public final class OverlayController {
         try {
             wm.addView(rootView, lp);
             attached = true;
+            lastRenderedText = "Standby";
+            lastActiveFlag = false;
+            lastDotColor = Color.parseColor("#94A3B8");
             rootView.post(() -> applyClampedPositionOnMain(pillNormX, pillNormY, false));
-        } catch (Throwable ignored) {
+        } catch (Throwable ex) {
             attached = false;
+            Toast.makeText(ctx, "Overlay permission lost — stopping FischMacro.", Toast.LENGTH_SHORT).show();
+            if (callbacks != null) callbacks.onExitRequested();
         }
     }
 
@@ -268,6 +324,8 @@ public final class OverlayController {
                         userDragging = false;
                         if (dragged) {
                             FischPrefs.savePillPosition(ctx, pillNormX, pillNormY);
+                        } else {
+                            v.performClick();
                         }
                         return true;
                     default:
@@ -282,7 +340,7 @@ public final class OverlayController {
         int[] sz = FischTouchService.getRealDisplaySize(ctx);
         int dw = Math.max(200, sz[0]);
         int dh = Math.max(200, sz[1]);
-        float pillW = rootView.getWidth() > 0 ? (rootView.getWidth() / (float) dw) : 0.24f;
+        float pillW = rootView.getWidth() > 0 ? (rootView.getWidth() / (float) dw) : 0.30f;
         float pillH = rootView.getHeight() > 0 ? (rootView.getHeight() / (float) dh) : 0.08f;
         TrackingModels.NormPoint clamped = HudSafeZones.clampPillTopLeft(nx, ny, pillW, pillH);
         pillNormX = clamped.x;
@@ -301,9 +359,11 @@ public final class OverlayController {
         TextView tv = new TextView(ctx);
         tv.setText(text);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(9), dp(4), dp(9), dp(4));
+        tv.setMinHeight(dp(34));
+        tv.setMinWidth(dp(34));
+        tv.setPadding(dp(10), dp(6), dp(10), dp(6));
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(bgColor);
         gd.setCornerRadius(dp(12));

@@ -58,15 +58,15 @@ Outputs generated in `build/`:
 - `data\rod_catalog.json` — Exported shared catalog (`Default UI` + 80+ Custom UI rods + standard rod names)
 - Runs the automated test suite (`FischMacroTests.exe`) with `/warn:4 /warnaserror`.
 
-## Android Mobile (`FischMacro Mobile v1.0.0`)
+## Android Mobile (`FischMacro Mobile v1.0.1`)
 
-Native **Android 8.0–15 (API 26–35)** port located in [`android/`](android/) — built with pure Java 17 + Android SDK Views (zero external dependencies, ~287 KB APK, no root, no DLL/memory access).
+Native **Android 8.0–15 (API 26–35)** port located in [`android/`](android/) — built with pure Java 17 + Android SDK Views (zero external dependencies, ~99 KB R8-optimized signed Release APK, no root, no DLL/memory access).
 
-- **1-to-1 Auto-Reel Tracking & Physics Engine:** Complete pure-Java port of Desktop `v1.0.11` (`FishingTracker`, `NarrowRecovery`, `Astraeus`/`Onirifalx` trackers, `CastMeter`, `CatchProgressReader`, `FishingLivenessGuard`, `RodSafeguardCadence`, Screen-Dimming Watchdog, and mobile release-lag compensation) synced directly from [`data/rod_catalog.json`](data/rod_catalog.json).
+- **1-to-1 Auto-Reel Tracking & Physics Engine:** Complete pure-Java port of Desktop `v1.0.11` (`FishingTracker`, `NarrowRecovery`, `Astraeus`/`Onirifalx` trackers, `CastMeter`, `CatchProgressReader`, `FishingLivenessGuard`, `RodSafeguardCadence`, Screen-Dimming Watchdog, multi-resolution 720p/1080p/1440p physics & vision scaling, and continuous mobile release-lag compensation) synced directly from [`data/rod_catalog.json`](data/rod_catalog.json).
 - **Pure Auto-Reel Flow:** Skips desktop Shake mode; holds any unobstructed open screen spot (`HOLD` pin) outside the 4 Roblox Mobile HUD zones (**Joystick**, **Hotbar**, **Jump**, **Chatbox**) using Android API 26+ chained `AccessibilityService` strokes (`StrokeDescription` `willContinue = true`).
-- **Standby MediaProjection & Floating Pill:** Top-strip floating pill (`Start / Stop`, `Align`, `×`) keeps `MediaProjection` in zero-drain `STANDBY` when stopped so toggling doesn't re-prompt Android 14/15 screen-capture consent.
-- **Physical-Display Calibration Overlay:** Fullscreen punch-hole/cutout-aware calibration overlay (`Red Fish Box`, `HOLD` pin with HUD safe-zone warning, `ROD` pin for Nuke/stuck re-equip).
-- **Fresh-Install Cleanliness + Optional Modal Auto-Dismiss:** Starts with **`Default UI`** only + searchable **`+ Add Rods...`** catalog; optional (OFF by default) visual **Disconnect (`Reconnect`, never `Leave`) / Error (`OK`)** auto-dismiss.
+- **Standby MediaProjection & Floating Pill:** Top-strip floating pill (`Start / Stop`, `Align`, double-tap `×`) keeps `MediaProjection` in zero-drain `STANDBY` when stopped so toggling doesn't re-prompt Android 14/15 screen-capture consent.
+- **Physical-Display Calibration Overlay:** Launches via a non-blocking chip so you can switch to Roblox freely, then opens a fullscreen punch-hole/cutout-aware editor (`Red Fish Box` with nearest-corner grabbing, `HOLD` pin with 5-zone HUD warning, `ROD` pin for Nuke/stuck re-equip).
+- **Fresh-Install Cleanliness + Optional Modal Auto-Dismiss:** Starts with **`Default UI`** only + searchable **`+ Add Rods...`** catalog; optional (OFF by default) aspect-independent visual **Disconnect (`Reconnect`, never `Leave`) / Error (`OK`)** auto-dismiss for 16:9, 20:9, 21:9 phones and tablets.
 
 ### Build Android APK from Source
 
@@ -76,6 +76,6 @@ Requires JDK 17/21, Android SDK 35, and Gradle 8.11+:
 powershell -ExecutionPolicy Bypass -File .\android\build.ps1
 ```
 
-Outputs `build\FischMacro-Android-1.0.0.apk` after running the standalone JVM regression suite (`FischMobileChecks`, 13 suites) and Gradle `:app:assembleDebug :app:lintDebug`.
+Outputs a signed, R8-minified Release APK to `build\FischMacro-Android-1.0.1.apk` after running the standalone JVM regression suite (`FischMobileChecks`, 14 suites) and Gradle `:app:assembleRelease :app:lintDebug`.
 
 See [tests/VIDEO-REPLAY.md](tests/VIDEO-REPLAY.md) for optional 30fps video regression testing.

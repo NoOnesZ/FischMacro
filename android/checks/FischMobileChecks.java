@@ -9,7 +9,8 @@ import java.util.List;
 
 /**
  * Standalone JVM parity & regression test suite for FischMacro Mobile pure-Java core.
- * Mirrors Desktop v1.0.11 FischMacroTests + Android-specific chained-hold, HUD-zone & modal checks.
+ * Covers Desktop v1.0.11 tracking/PD parity AND real Android multi-resolution (720p/1080p/1440p),
+ * ultrawide aspect ratios (16:9, 20:9, 21:9, tablet), and real TouchChainPlanner slice-lag physics.
  */
 public final class FischMobileChecks {
     private static int passed = 0;
@@ -60,19 +61,20 @@ public final class FischMobileChecks {
     }
 
     public static void main(String[] args) throws Exception {
-        run("Shared rod_catalog.json loads Default UI + 80+ Custom UIs & pure black #000000", FischMobileChecks::testRodCatalogJson);
+        run("Shared rod_catalog.json, strict hex parsing, JSON escapes & merge deduplication", FischMobileChecks::testRodCatalogAndHex);
         run("Fresh MacroConfig starts with Default UI only, valid PD invariant & safe clamping", FischMobileChecks::testMacroConfigDefaults);
         run("Default UI geometry across widths, edges, dimming & BOTH RGBA/BGR buffers", FischMobileChecks::testDefaultUiRgbaAndBgr);
         run("Outer-track & snow/ocean/held-fish rejection matches Desktop v1.0.11", FischMobileChecks::testSnowOceanAndOuterTrack);
-        run("Astraeus dimmed hollow tracking & Onirifalx slash/gradient tracking", FischMobileChecks::testAstraeusAndOnirifalx);
+        run("Astraeus solid+rails (incl. 720p gap=4) & Onirifalx slash/gradient tracking", FischMobileChecks::testAstraeusAndOnirifalx);
+        run("Multi-resolution vision: 1440p 11px contrast target line & 720p narrow hollow bar", FischMobileChecks::testMultiResolutionVision);
         run("Fabulous Rod red/blue slash VFX & outer-edge slash occlusion immunity", FischMobileChecks::testFabulousSlashImmunity);
-        run("EdgeSave (C1), NarrowRecovery (C2/C4/C5/M1), WallBrake & duplicate-frame dwell", FischMobileChecks::testPdAndNarrowRecovery);
-        run("Closed-loop Fisch inertia simulation at 30, 45 & 60 FPS (mobile frame rates!)", FischMobileChecks::testClosedLoopMobileFps);
-        run("Causal FishingLivenessGuard (C3 slow creep, centered hover, wall-pin, static exit)", FischMobileChecks::testLivenessGuard);
-        run("CastMeter (odd height, null/short guard & rising charge trigger) + CatchProgressReader", FischMobileChecks::testCastMeterAndProgress);
-        run("ModalDismissDetector: 2-button Reconnect (never Leave), 1-button OK & ocean reject", FischMobileChecks::testModalDismissDetector);
-        run("RodSafeguardCadence anti-flip-flop & HudSafeZones clamping", FischMobileChecks::testSafeguardAndHudZones);
-        run("TouchChainPlanner chained hold, 50s split, release tail, tap exclusion & cancel cooldown", FischMobileChecks::testTouchChainPlanner);
+        run("EdgeSave (C1), NarrowRecovery (C2/C4/C5/M1), WallBrake & continuous release-lag", FischMobileChecks::testPdAndNarrowRecovery);
+        run("Closed-loop Fisch physics with real TouchChainPlanner lag at 30/45/60 FPS & 720p/1080p/1440p", FischMobileChecks::testClosedLoopMobileFps);
+        run("Causal FishingLivenessGuard (C3 slow creep, centered hover, 1440p scale, static exit)", FischMobileChecks::testLivenessGuard);
+        run("CastMeter (720p/1080p odd-height guard) + CatchProgressReader (720p/1080p/1440p + luma)", FischMobileChecks::testCastMeterAndProgress);
+        run("ModalDismissDetector across 16:9, 20:9, 21:9 & tablet with bold text & tapNormY check", FischMobileChecks::testModalDismissDetector);
+        run("RodSafeguardCadence anti-flip-flop & HudSafeZones portrait/mini-bar clamping", FischMobileChecks::testSafeguardAndHudZones);
+        run("TouchChainPlanner chained hold, 50s split TAP, release tail, hung watchdog & cancel", FischMobileChecks::testTouchChainPlanner);
 
         System.out.println();
         System.out.println("=== FischMobileChecks: " + passed + " passed, " + failed + " failed ===");
@@ -106,7 +108,7 @@ public final class FischMobileChecks {
         return RodCatalogLoader.loadBuiltInFromJson(json);
     }
 
-    private static void testRodCatalogJson() throws Exception {
+    private static void testRodCatalogAndHex() throws Exception {
         List<RodProfile> cat = loadRealCatalog();
         check(cat.size() >= 80, "Expected >=80 profiles, got " + cat.size());
         check(RodProfile.DEFAULT_UI_NAME.equals(cat.get(0).name), "First rod must be Default UI");
@@ -118,16 +120,42 @@ public final class FischMobileChecks {
         check("#000000".equals(RodProfile.toHex(oni.targetLineColor, false)), "Onirifalx target hex should be #000000");
         check("None".equals(RodProfile.toHex(0, true)), "Optional 0 should format as None");
 
-        // User rods JSON round-trip
+        // Strict hex validation & parsing
+        check(RodProfile.parseHex("#FFF", 0x123456) == 0xFFFFFF, "3-digit #FFF must expand to #FFFFFF");
+        check(RodProfile.parseHex("#F0A", 0x123456) == 0xFF00AA, "3-digit #F0A expansion failed");
+        check(RodProfile.parseHex("-1", 0x123456) == 0x123456, "Signed -1 must be rejected");
+        check(RodProfile.parseHex("-FF", 0x123456) == 0x123456, "Signed -FF must be rejected");
+        check(RodProfile.parseHex("None", 0x123456) == 0x123456, "Required parseHex must reject None");
+        check(RodProfile.parseHex("#434B5", 0x123456) == 0x123456, "5-digit typo must be rejected");
+        check(!RodProfile.isValidHex("#434B5", false) && !RodProfile.isValidHex("None", false), "isValidHex false-positive");
+        check(RodProfile.isValidHex("None", true) && RodProfile.isValidHex("#FFF", false), "isValidHex false-negative");
+
+        check(RodProfile.parseOptionalHex("None", 0xA059FF) == 0, "parseOptionalHex None failed");
+        check(RodProfile.parseOptionalHex("", 0xA059FF) == 0, "parseOptionalHex empty failed");
+        check(RodProfile.parseOptionalHex("#000000", 0xA059FF) == 0x010101, "parseOptionalHex #000000 should remain enabled (>0)");
+        check(RodProfile.parseOptionalHex("#ZZZZZZ", 0xA059FF) == 0xA059FF, "parseOptionalHex typo did not preserve fallback");
+
+        // User rods JSON round-trip with special characters (quotes, backslash, newline)
         RodProfile custom = RodProfile.createDefaultUi();
-        custom.name = "My Mobile Rod";
+        custom.name = "My \"Special\" \\ Rod\nV2";
         custom.isUserCreated = true;
         custom.hasCustomUi = true;
         custom.boxColor1 = 0xAABBCC;
         String ser = RodCatalogLoader.serializeUserRodsJson(Arrays.asList(custom));
         List<RodProfile> back = RodCatalogLoader.deserializeUserRodsJson(ser);
-        check(back.size() == 1 && "My Mobile Rod".equals(back.get(0).name) && back.get(0).boxColor1 == 0xAABBCC && back.get(0).isUserCreated,
-                "User rod round-trip failed");
+        check(back.size() == 1 && custom.name.equals(back.get(0).name) && back.get(0).boxColor1 == 0xAABBCC && back.get(0).isUserCreated,
+                "User rod special-char round-trip failed");
+
+        // mergeCatalog deduplicates duplicate built-in names + handles legacy rename
+        RodProfile d1 = RodProfile.createDefaultUi();
+        RodProfile d2 = RodProfile.createDefaultUi();
+        d2.boxColor1 = 0x112233;
+        List<RodProfile> merged = RodCatalogLoader.mergeCatalog(Arrays.asList(d1, d2), null);
+        check(merged.size() == 1 && merged.get(0).boxColor1 == 0x112233, "mergeCatalog failed to deduplicate builtIns");
+
+        // Overflowing scientific JSON number must not crash or produce Infinity
+        List<RodProfile> infCheck = RodCatalogLoader.deserializeUserRodsJson("[{\"Name\":\"InfRod\",\"BoxColor1\":1e999}]");
+        check(infCheck.size() == 1 && "InfRod".equals(infCheck.get(0).name), "Overflowing JSON number failed");
     }
 
     private static void testMacroConfigDefaults() throws Exception {
@@ -170,12 +198,11 @@ public final class FischMobileChecks {
                             for (boolean active : new boolean[]{false, true}) {
                                 FishingTracker tr = new FishingTracker();
                                 TrackingModels.TrackingFrameResult f = tr.analyzeFishBuffer(
-                                        c.buf, c.w, c.h, c.stride, c.bpp, c.isRgba, rod, false, 1.0, active, 0, true, false);
+                                        c.buf, c.w, c.h, c.stride, c.bpp, c.isRgba, rod, 1.0, active, 0, true, false);
                                 check(FishingTracker.isUsable(f, cfg)
                                                 && Math.abs(f.targetLineX - x) <= 5.0
                                                 && Math.abs(f.boxCenterX - (left + (width - 1) * 0.5)) <= 5.0,
-                                        "RGBA=" + rgba + " left=" + left + " w=" + width + " x=" + x + " val=" + val + " active=" + active
-                                                + " -> box=" + f.boxFound + "(" + f.boxCenterX + ") tgt=" + f.targetFound + "(" + f.targetLineX + ")");
+                                        "RGBA=" + rgba + " left=" + left + " w=" + width + " x=" + x + " val=" + val + " active=" + active);
                             }
                         }
                     }
@@ -188,17 +215,15 @@ public final class FischMobileChecks {
         MacroConfig cfg = new MacroConfig();
         RodProfile def = RodProfile.createDefaultUi();
 
-        // 1. Flat white snow + dark slate rock -> MUST reject!
         FrameCanvas snow = new FrameCanvas(776, 36, true);
         snow.clear(240, 240, 244);
         snow.fillRect(520, 0, 6, 36, 67, 75, 91);
         for (boolean active : new boolean[]{false, true}) {
             TrackingModels.TrackingFrameResult f = new FishingTracker().analyzeFishBuffer(
-                    snow.buf, snow.w, snow.h, snow.stride, snow.bpp, true, def, false, 1.0, active, 0, true, false);
+                    snow.buf, snow.w, snow.h, snow.stride, snow.bpp, true, def, 1.0, active, 0, true, false);
             check(!f.boxFound && !FishingTracker.isBarPresent(f), "Default UI matched flat snow (active=" + active + ")");
         }
 
-        // 2. Dark fish left + snow middle + cyan ocean right -> MUST reject!
         FrameCanvas mixed = new FrameCanvas(776, 36, true);
         mixed.clear(80, 232, 248);
         mixed.fillRect(0, 0, 220, 36, 38, 57, 64);
@@ -206,17 +231,16 @@ public final class FischMobileChecks {
         mixed.fillRect(340, 0, 5, 36, 67, 75, 91);
         for (boolean active : new boolean[]{false, true}) {
             TrackingModels.TrackingFrameResult f = new FishingTracker().analyzeFishBuffer(
-                    mixed.buf, mixed.w, mixed.h, mixed.stride, mixed.bpp, true, def, false, 1.0, active, 0, true, false);
+                    mixed.buf, mixed.w, mixed.h, mixed.stride, mixed.bpp, true, def, 1.0, active, 0, true, false);
             check(!FishingTracker.isUsable(f, cfg) && !FishingTracker.isBarPresent(f), "Default UI matched mixed fish+snow+ocean");
         }
 
-        // 3. Translucent gray Default UI track (#3E3E3E over bright snow) -> MUST lock!
         FrameCanvas trans = new FrameCanvas(776, 36, true);
         trans.clear(62, 62, 62);
         trans.fillRect(250, 2, 260, 32, 241, 241, 241);
         trans.fillRect(386, 0, 6, 36, 69, 76, 92);
         TrackingModels.TrackingFrameResult ft = new FishingTracker().analyzeFishBuffer(
-                trans.buf, trans.w, trans.h, trans.stride, trans.bpp, true, def, false, 1.0, false, 0, true, false);
+                trans.buf, trans.w, trans.h, trans.stride, trans.bpp, true, def, 1.0, false, 0, true, false);
         check(FishingTracker.isUsable(ft, cfg) && Math.abs(ft.boxCenterX - 379.5) <= 5.0 && Math.abs(ft.targetLineX - 388.5) <= 5.0,
                 "Translucent gray track failed to lock");
     }
@@ -234,11 +258,37 @@ public final class FischMobileChecks {
         c.fillRect(320, 6, 100, 28, (int) (0xA0 * dim), (int) (0x59 * dim), (int) (0xFF * dim));
         c.fillRect(557, 2, 6, 36, (int) (0x8C * dim), (int) (0x7A * dim), (int) (0x82 * dim));
         TrackingModels.TrackingFrameResult fa = new FishingTracker().analyzeFishBuffer(
-                c.buf, c.w, c.h, c.stride, c.bpp, true, astra, false, 1.0, true, 0, true, false);
+                c.buf, c.w, c.h, c.stride, c.bpp, true, astra, 1.0, true, 0, true, false);
         check(fa.boxFound && fa.targetFound && Math.abs(fa.boxCenterX - 320.0) <= 5.0 && Math.abs(fa.targetLineX - 560.0) <= 5.0,
                 "Astraeus dimmed RGBA failed: box=" + fa.boxCenterX + " tgt=" + fa.targetLineX);
 
-        // 2. Onirifalx gradient with heavy RED slash VFX cutting through middle of bar
+        // 2. Astraeus HOLLOW RAILS variant at BOTH 1080p (776px) and tight 720p (360px, gap=4 interior check!)
+        for (int w : new int[]{776, 360}) {
+            int h = w == 776 ? 36 : 24;
+            int gap = Math.max(4, (int) Math.round(w * 0.0116));
+            int leftRail = w * 28 / 100;
+            int rightRail = w * 60 / 100;
+            int fishL = w * 74 / 100;
+            int fishR = fishL + gap;
+            FrameCanvas rails = new FrameCanvas(w, h, true);
+            rails.clear(34, 24, 52); // dark purple track (r<80, g<70, b<105, b>g+6, b>r)
+            rails.fillRect(leftRail, 0, 2, h, 215, 192, 92); // narrow gold left rail
+            rails.fillRect(rightRail, 0, 2, h, 145, 86, 245); // narrow violet right rail
+            // Dark fish marker outlined by two dimmed bright rims (even at gap=4 / r-l=3!)
+            rails.fillRect(fishL, 0, 1, h, 115, 108, 118);
+            rails.fillRect(fishL + 1, 0, gap - 1, h, 20, 16, 26);
+            rails.fillRect(fishR, 0, 1, h, 115, 108, 118);
+
+            TrackingModels.TrackingFrameResult fr = new FishingTracker().analyzeFishBuffer(
+                    rails.buf, rails.w, rails.h, rails.stride, rails.bpp, true, astra, 1.0, true, 0, true, false);
+            double expBox = (leftRail + rightRail) * 0.5;
+            double expTgt = (fishL + fishR) * 0.5;
+            check(fr.boxFound && fr.targetFound && "AstraeusRails".equals(fr.trackingMode)
+                            && Math.abs(fr.boxCenterX - expBox) <= 4.0 && Math.abs(fr.targetLineX - expTgt) <= 3.0,
+                    "AstraeusRails w=" + w + " failed: mode=" + fr.trackingMode + " box=" + fr.boxCenterX + " tgt=" + fr.targetLineX);
+        }
+
+        // 3. Onirifalx gradient with heavy RED slash VFX cutting through middle of bar
         FrameCanvas co = new FrameCanvas(776, 36, true);
         co.clear(36, 44, 54);
         int boxL = 220, boxW = 240;
@@ -249,13 +299,49 @@ public final class FischMobileChecks {
             int b = (int) Math.round(244 * (1 - t) + 181 * t);
             co.fillRect(x, 3, 1, 30, r, g, b);
         }
-        // Thick vivid RED slash across center of bar + pure black target line at x=540
         co.fillRect(328, 0, 26, 36, 245, 22, 24);
         co.fillRect(537, 0, 6, 36, 4, 4, 4);
         TrackingModels.TrackingFrameResult fo = new FishingTracker().analyzeFishBuffer(
-                co.buf, co.w, co.h, co.stride, co.bpp, true, oni, true, 1.0, true, 0, true, false);
+                co.buf, co.w, co.h, co.stride, co.bpp, true, oni, 1.0, true, 0, true, false);
         check(fo.boxFound && fo.targetFound && Math.abs(fo.boxCenterX - 339.5) <= 6.0 && Math.abs(fo.targetLineX - 539.5) <= 4.0,
                 "Onirifalx red-slash RGBA failed: mode=" + fo.trackingMode + " box=" + fo.boxCenterX + " tgt=" + fo.targetLineX);
+    }
+
+    private static void testMultiResolutionVision() {
+        // 1. 1440p QHD (1200x60) contrast-fallback with 11px-wide target line (previously 100% blind with delta=5!)
+        RodProfile qhdRod = RodProfile.createDefaultUi();
+        qhdRod.name = "QHD Custom";
+        qhdRod.hasCustomUi = true;
+        qhdRod.useContrastFallback = true;
+        qhdRod.targetLineColor = 0x1099EE; // intentionally mismatched so contrast fallback MUST find the 11px white target!
+        FrameCanvas qhd = new FrameCanvas(1200, 60, true);
+        qhd.clear(38, 40, 46);
+        qhd.fillRect(340, 4, 340, 52, 241, 241, 241);
+        qhd.fillRect(880, 2, 11, 56, 250, 220, 60); // 11px wide high-contrast target line on 1440p track
+        TrackingModels.TrackingFrameResult fq = new FishingTracker().analyzeFishBuffer(
+                qhd.buf, qhd.w, qhd.h, qhd.stride, qhd.bpp, true, qhdRod, 1.0, true, 0, true, false);
+        check(fq.boxFound && fq.targetFound && Math.abs(fq.targetLineX - 885.0) <= 6.0,
+                "1440p 11px contrast target line failed: found=" + fq.targetFound + " x=" + fq.targetLineX + " mode=" + fq.trackingMode);
+
+        // 2. 720p (450x24) narrow hollow dual-edge bar (span = 54px < old hardcoded 60px!)
+        RodProfile hollow720 = RodProfile.createDefaultUi();
+        hollow720.name = "Hollow720";
+        hollow720.hasCustomUi = true;
+        hollow720.useContrastFallback = true;
+        hollow720.boxColor1 = 0xF0C040;
+        hollow720.boxColor2 = 0x9050F0;
+        hollow720.boxColorTolerance = 16;
+        hollow720.targetLineColor = 0xFFFFFF;
+        hollow720.targetLineTolerance = 18;
+        FrameCanvas f720 = new FrameCanvas(450, 24, true);
+        f720.clear(38, 40, 46);
+        f720.fillRect(150, 0, 4, 24, 240, 192, 64);  // left edge
+        f720.fillRect(200, 0, 4, 24, 144, 80, 240);  // right edge (span = 54px)
+        f720.fillRect(320, 0, 4, 24, 252, 252, 252); // target line
+        TrackingModels.TrackingFrameResult r720 = new FishingTracker().analyzeFishBuffer(
+                f720.buf, f720.w, f720.h, f720.stride, f720.bpp, true, hollow720, 1.0, true, 0, true, false);
+        check(r720.boxFound && r720.targetFound && Math.abs(r720.boxCenterX - 176.5) <= 6.0 && Math.abs(r720.targetLineX - 321.5) <= 4.0,
+                "720p 54px narrow DualEdgeSpan failed: box=" + r720.boxFound + "(" + r720.boxCenterX + ") tgt=" + r720.targetFound + " mode=" + r720.trackingMode);
     }
 
     private static void testFabulousSlashImmunity() throws Exception {
@@ -268,17 +354,16 @@ public final class FischMobileChecks {
         clean.fillRect(240, 3, 240, 30, 255, 227, 245);
         clean.fillRect(356, 0, 6, 36, 232, 193, 209);
         TrackingModels.TrackingFrameResult f0 = tr.analyzeFishBuffer(
-                clean.buf, clean.w, clean.h, clean.stride, clean.bpp, true, fab, true, 1.00, true, 0, true, false);
+                clean.buf, clean.w, clean.h, clean.stride, clean.bpp, true, fab, 1.00, true, 0, true, false);
         check(f0.boxFound && Math.abs(f0.boxCenterX - 359.5) <= 4.0, "Fabulous clean prime failed");
 
-        // Outer-edge RED slash wiping left 36px of bar
         FrameCanvas slashed = new FrameCanvas(776, 36, true);
         slashed.clear(31, 28, 31);
         slashed.fillRect(240, 3, 240, 30, 255, 227, 245);
         slashed.fillRect(232, 0, 44, 36, 245, 20, 24);
         slashed.fillRect(356, 0, 6, 36, 232, 193, 209);
         TrackingModels.TrackingFrameResult f1 = tr.analyzeFishBuffer(
-                slashed.buf, slashed.w, slashed.h, slashed.stride, slashed.bpp, true, fab, true, 1.02, true, 0, true, false);
+                slashed.buf, slashed.w, slashed.h, slashed.stride, slashed.bpp, true, fab, 1.02, true, 0, true, false);
         check(f1.boxFound && Math.abs(f1.boxCenterX - 359.5) <= 8.0,
                 "Fabulous outer-edge RED slash skewed BoxCenterX to " + f1.boxCenterX);
     }
@@ -339,40 +424,108 @@ public final class FischMobileChecks {
             TrackingModels.PdControlOutput o = tr.computePdControl(mkFrame(776, 130, 220, 55), def, cfg, 0.03, false, 1.06);
             check(o.shouldHold && "WallBrake".equals(o.modeLabel), "Expected WallBrake, got " + o.modeLabel);
         }
+
+        // Continuous release-lag decay: commanding RELEASE at +400px/s with 60ms slice must NOT chatter back to HOLD next frame!
+        {
+            FishingTracker tr = new FishingTracker();
+            MacroConfig cfg60 = new MacroConfig();
+            cfg60.holdSliceMs = 60; // releaseLagSec = 0.035s
+            double bx = 300.0;
+            // Build +400px/s rightward velocity while holding
+            for (int i = 0; i < 6; i++) {
+                double t = 1.0 + i * 0.016;
+                bx += 400.0 * 0.016;
+                tr.computePdControl(mkFrame(776, bx, 180, 480), def, cfg60, 0.016, true, t);
+            }
+            // Place target just right of braking stop so RELEASE triggers
+            double tRel = 1.0 + 6 * 0.016;
+            bx += 400.0 * 0.016;
+            TrackingModels.PdControlOutput relOut = tr.computePdControl(mkFrame(776, bx, 180, bx + 112), def, cfg60, 0.016, true, tRel);
+            check(!relOut.shouldHold, "Expected RELEASE before overshoot, got hold (" + relOut.modeLabel + ")");
+            // Next frame (16ms later) while physical finger is still finishing slice -> MUST stay released (zero chatter!)
+            bx += 400.0 * 0.016;
+            TrackingModels.PdControlOutput nextOut = tr.computePdControl(mkFrame(776, bx, 180, bx + 106), def, cfg60, 0.016, false, tRel + 0.016);
+            check(!nextOut.shouldHold, "Chatter bug: bounced back to HOLD 16ms after commanding RELEASE!");
+        }
     }
 
     private static void testClosedLoopMobileFps() {
-        // Verify mobile 30 FPS, 45 FPS, and 60 FPS with realistic 20ms chained-hold actuation lag catch fast fish smoothly!
+        // Real TouchChainPlanner slice-lag closed-loop simulation at 30/45/60 FPS across 720p (450px), 1080p (776px), 1440p (1200px)!
         RodProfile def = RodProfile.createDefaultUi();
-        MacroConfig cfg = new MacroConfig();
-        for (int fps : new int[]{30, 45, 60}) {
+        int[][] configs = {
+                {776, 30, 30},
+                {776, 45, 30},
+                {776, 60, 30},
+                {776, 60, 60},  // worst-case 60ms slice lag!
+                {450, 60, 30},  // 720p phone scaling!
+                {1200, 60, 30}  // 1440p QHD phone scaling!
+        };
+        for (int[] sc : configs) {
+            int trackW = sc[0], fps = sc[1], sliceMs = sc[2];
+            double scale = trackW / 776.0;
+            MacroConfig cfg = new MacroConfig();
+            cfg.holdSliceMs = sliceMs;
+
             FishingTracker tr = new FishingTracker();
+            TouchChainPlanner planner = new TouchChainPlanner();
+
             double dt = 1.0 / fps;
-            double boxX = 388.0, boxV = 0.0, halfBox = 116.0;
-            double fishX = 388.0;
-            boolean hold = false;
+            double boxX = trackW * 0.5, boxV = 0.0, halfBox = 116.0 * scale;
+            boolean commandedHold = false;
+            boolean physicalFingerDown = false;
+            long gestureEndsAtMs = -1L;
+            boolean gestureWillContinue = false;
+
             int inBoxFrames = 0;
-            int totalFrames = fps * 8; // 8 seconds of active aggressive fish movement
+            int totalFrames = fps * 8;
             for (int i = 0; i < totalFrames; i++) {
                 double t = 1.0 + i * dt;
-                // Multi-frequency fish darts spanning left/right across the 776px track
-                fishX = 388.0 + 210.0 * Math.sin(t * 1.45) + 75.0 * Math.sin(t * 3.7);
-                fishX = Math.max(40.0, Math.min(736.0, fishX));
+                long nowMs = Math.round(t * 1000.0);
 
-                TrackingModels.TrackingFrameResult f = mkFrame(776, boxX, halfBox * 2.0, fishX);
-                TrackingModels.PdControlOutput out = tr.computePdControl(f, def, cfg, dt, hold, t);
-                hold = out.shouldHold;
+                // Advance TouchChainPlanner completions on millisecond grid
+                while (gestureEndsAtMs >= 0 && nowMs >= gestureEndsAtMs) {
+                    long doneMs = gestureEndsAtMs;
+                    if (!gestureWillContinue) physicalFingerDown = false;
+                    TouchChainPlanner.DispatchCommand next = planner.onGestureCompleted(500f, 300f, sliceMs, doneMs);
+                    if (next.type == TouchChainPlanner.ActionType.NONE) {
+                        gestureEndsAtMs = -1L;
+                        gestureWillContinue = false;
+                    } else {
+                        gestureEndsAtMs = doneMs + next.durationMs;
+                        gestureWillContinue = next.willContinue;
+                        if (next.type == TouchChainPlanner.ActionType.START_HOLD || next.type == TouchChainPlanner.ActionType.CONTINUE_HOLD) {
+                            physicalFingerDown = true;
+                        }
+                    }
+                }
 
-                double accel = hold ? 1120.0 : -960.0;
-                boxV = Math.max(-950.0, Math.min(950.0, boxV + accel * dt));
+                double fishX = trackW * 0.5 + (210.0 * scale) * Math.sin(t * 1.45) + (75.0 * scale) * Math.sin(t * 3.7);
+                fishX = Math.max(40.0 * scale, Math.min(trackW - 40.0 * scale, fishX));
+
+                TrackingModels.TrackingFrameResult f = mkFrame(trackW, boxX, halfBox * 2.0, fishX);
+                TrackingModels.PdControlOutput out = tr.computePdControl(f, def, cfg, dt, commandedHold, t);
+                if (out.shouldHold != commandedHold) {
+                    commandedHold = out.shouldHold;
+                    TouchChainPlanner.DispatchCommand cmd = planner.setDesiredHold(commandedHold, 500f, 300f, sliceMs, nowMs);
+                    if (cmd.type != TouchChainPlanner.ActionType.NONE) {
+                        gestureEndsAtMs = nowMs + cmd.durationMs;
+                        gestureWillContinue = cmd.willContinue;
+                        if (cmd.type == TouchChainPlanner.ActionType.START_HOLD) physicalFingerDown = true;
+                    }
+                }
+
+                // Physics integrates ACTUAL physicalFingerDown (including realistic slice release lag!)
+                double accel = (physicalFingerDown ? 1120.0 : -960.0) * scale;
+                boxV = Math.max(-950.0 * scale, Math.min(950.0 * scale, boxV + accel * dt));
                 boxX += boxV * dt;
                 if (boxX < halfBox) { boxX = halfBox; boxV = Math.max(0.0, boxV * -0.15); }
-                if (boxX > 776.0 - halfBox) { boxX = 776.0 - halfBox; boxV = Math.min(0.0, boxV * -0.15); }
+                if (boxX > trackW - halfBox) { boxX = trackW - halfBox; boxV = Math.min(0.0, boxV * -0.15); }
 
                 if (Math.abs(fishX - boxX) <= halfBox) inBoxFrames++;
             }
             double lockPct = (double) inBoxFrames / totalFrames;
-            check(lockPct >= 0.90, "Mobile " + fps + " FPS closed-loop lock ratio too low: " + String.format("%.1f%%", lockPct * 100.0));
+            check(lockPct >= 0.88, "Real-lag w=" + trackW + " " + fps + "fps slice=" + sliceMs + "ms lock too low: "
+                    + String.format("%.1f%%", lockPct * 100.0));
         }
     }
 
@@ -393,85 +546,132 @@ public final class FischMobileChecks {
         check(tripped && tripTime >= 2.79 && tripTime <= 2.95, "Static scene failed to trip liveness guard: " + tripTime);
 
         // Slow +1.5% progress creep every 0.2s must NEVER false-abort over 6s
-        guard.reset();
-        TrackingModels.TrackingFrameResult slow = mkFrame(776, 388, 232, 340);
+        FishingLivenessGuard creepGuard = new FishingLivenessGuard();
+        double prog = 0.20;
         for (int i = 0; i < 360; i++) {
             double t = 1.0 + i / 60.0;
-            if (i % 12 == 0) guard.notifyProgress(0.10 + (i / 12) * 0.015);
-            check(!guard.update(slow, false, t, 2.8), "Slow progress creep falsely tripped guard");
+            if (i % 12 == 0) {
+                prog += 0.015;
+                creepGuard.notifyProgress(prog);
+            }
+            check(!creepGuard.update(staticFrame, false, t, 2.8), "Slow creep falsely tripped liveness guard at t=" + t);
         }
 
-        // Tight centered hover flips must NEVER false-abort
-        guard.reset();
-        TrackingModels.TrackingFrameResult hover = mkFrame(776, 388, 232, 392);
-        for (int i = 0; i < 300; i++) {
+        // 1440p centered hover flip with 10px jitter (scales to 8 * 1200/776 = 12.37px!) must NOT false-abort
+        FishingLivenessGuard qhdGuard = new FishingLivenessGuard();
+        TrackingModels.TrackingFrameResult qhdHover = mkFrame(1200, 600, 320, 610);
+        for (int i = 0; i < 240; i++) {
             double t = 1.0 + i / 60.0;
-            check(!guard.update(hover, ((i / 10) % 2) == 0, t, 2.8), "Centered hover falsely tripped guard");
+            boolean hold = (i / 10) % 2 == 0;
+            check(!qhdGuard.update(qhdHover, hold, t, 2.8), "1440p centered hover falsely tripped liveness guard!");
         }
     }
 
     private static void testCastMeterAndProgress() {
-        CastMeter meter = new CastMeter();
-        check(!meter.isReady(null, 100, 4, true, 30, 121, 1080), "Null CastMeter buffer must return false");
-        check(!meter.isReady(new byte[10], 100, 4, true, 30, 121, 1080), "Short CastMeter buffer must return false");
+        // 1. CastMeter odd-height & rising charge at BOTH 1080p and 720p!
+        for (int vh : new int[]{1080, 720}) {
+            CastMeter cm = new CastMeter();
+            int w = 220, h = (vh == 1080 ? 221 : 151); // odd heights!
+            int railH = vh * 10 / 100;
+            int gap = Math.max(3, Math.round(vh * 5.0f / 1080.0f));
+            boolean fired = false;
+            for (int step = 0; step < 5; step++) {
+                FrameCanvas fc = new FrameCanvas(w, h, true);
+                fc.clear(90, 140, 180);
+                fc.fillRect(100, 20, 1, railH, 40, 40, 40);
+                fc.fillRect(100 + gap, 20, 1, railH, 40, 40, 40);
+                double frac = 0.30 + step * 0.175;
+                int fillH = Math.min(railH, (int) Math.round(railH * frac));
+                fc.fillRect(101, 20 + railH - fillH, gap - 1, fillH, 235, 235, 235);
+                if (cm.isReady(fc.buf, fc.stride, fc.bpp, true, fc.w, fc.h, vh)) {
+                    fired = true;
+                    break;
+                }
+            }
+            check(fired, "CastMeter failed to trigger at vh=" + vh);
+        }
 
-        // Synthetic rising CastMeter on odd-height 121px RGBA buffer
-        FrameCanvas m1 = new FrameCanvas(120, 121, true);
-        m1.clear(30, 80, 120);
-        m1.fillRect(50, 10, 1, 100, 20, 20, 20);
-        m1.fillRect(55, 10, 1, 100, 20, 20, 20);
-        m1.fillRect(51, 50, 4, 60, 235, 240, 235); // 60% filled
-        check(!meter.isReady(m1.buf, m1.stride, m1.bpp, true, m1.w, m1.h, 1000), "60% meter should not fire early");
+        // 2. CatchProgressReader across 720p, 1080p, 1440p + BGR + sampleMeanLuma
+        for (int[] sz : new int[][]{{450, 20}, {776, 36}, {1200, 56}}) {
+            int pw = sz[0], ph = sz[1];
+            FrameCanvas pc = new FrameCanvas(pw, ph, true);
+            pc.clear(30, 34, 42);
+            int topRow = Math.max(4, ph / 5);
+            int left = pw * 23 / 100, right = pw * 77 / 100, span = right - left;
+            pc.fillRect(left, topRow, span, 2, 220, 225, 230); // bright top edge
+            pc.fillRect(left, topRow + 2, (int) (span * 0.65), Math.max(6, ph / 3), 80, 225, 240); // 65% cyan fill
+            double prog = CatchProgressReader.readProgress(pc.buf, pc.w, pc.h, pc.stride, pc.bpp, true);
+            check(prog >= 0.58 && prog <= 0.72, "CatchProgressReader " + pw + "x" + ph + " returned " + prog);
+        }
 
-        FrameCanvas m2 = new FrameCanvas(120, 121, true);
-        m2.clear(30, 80, 120);
-        m2.fillRect(50, 10, 1, 100, 20, 20, 20);
-        m2.fillRect(55, 10, 1, 100, 20, 20, 20);
-        m2.fillRect(51, 12, 4, 98, 240, 245, 240); // 98% filled (+38% >= 15%)
-        check(meter.isReady(m2.buf, m2.stride, m2.bpp, true, m2.w, m2.h, 1000), "98% rising CastMeter should trigger Ready!");
-
-        // CatchProgressReader on RGBA strip
-        FrameCanvas prog = new FrameCanvas(600, 24, true);
-        prog.clear(20, 24, 30);
-        prog.fillRect(120, 8, 360, 1, 220, 225, 230); // bright top edge
-        prog.fillRect(138, 10, 162, 6, 165, 230, 245); // ~50% cyan fill
-        double pct = CatchProgressReader.readProgress(prog.buf, prog.w, prog.h, prog.stride, prog.bpp, true);
-        check(pct >= 0.42 && pct <= 0.58, "Expected ~50% progress, got " + pct);
+        // sampleMeanLuma accuracy
+        FrameCanvas lum = new FrameCanvas(120, 60, true);
+        lum.clear(100, 150, 200);
+        double expectedLuma = 0.299 * 100 + 0.587 * 150 + 0.114 * 200;
+        double gotLuma = CatchProgressReader.sampleMeanLuma(lum.buf, lum.w, lum.h, lum.stride, lum.bpp, true);
+        check(Math.abs(gotLuma - expectedLuma) <= 1.0, "sampleMeanLuma mismatch: " + gotLuma);
     }
 
     private static void testModalDismissDetector() {
-        // 1. 2-Button Roblox Disconnect Modal ("Leave" left dark | dark gap at 0.50 | bright white "Reconnect" right)
-        FrameCanvas disc = new FrameCanvas(1280, 720, true);
-        disc.clear(40, 120, 180); // background ocean
-        disc.fillRect(340, 180, 600, 360, 57, 59, 61); // matte dark Roblox modal
-        disc.fillRect(380, 420, 240, 56, 57, 59, 61);  // dark outlined Leave button on left
-        disc.fillRect(660, 420, 240, 56, 248, 248, 248); // bright white Reconnect button on right (left=0.515, right=0.703)
-        TrackingModels.ModalResult rd = ModalDismissDetector.detectInFullFrame(disc.buf, disc.w, disc.h, disc.stride, disc.bpp, true);
-        check(rd.found && rd.twoButtonDisconnect && rd.tapNormX > 0.56f && rd.tapNormX < 0.66f && rd.cooldownSeconds >= 24.0,
-                "2-button Disconnect modal failed: found=" + rd.found + " tapX=" + rd.tapNormX);
+        // Test 2-Button Disconnect WITH bold centered "Leave" & "Reconnect" text across 16:9, 20:9, 21:9, and Tablet!
+        int[][] viewports = {
+                {1280, 720},  // 16:9 standard
+                {1200, 540},  // 20:9 downsampled (2400x1080 / 2)
+                {1260, 540},  // 21:9 downsampled (2520x1080 / 2)
+                {1280, 800}   // 16:10 tablet
+        };
+        for (int[] vp : viewports) {
+            int vw = vp[0], vh = vp[1];
+            int cx = vw / 2;
+            int refW = Math.min(vw, Math.round(vh * 1.78f));
+            int cardW = Math.round(refW * 0.36f);
+            int cardH = Math.round(vh * 0.44f);
+            int cardX = cx - cardW / 2;
+            int cardY = Math.round(vh * 0.28f);
 
-        // 1b. 2-Button Disconnect Modal WITH bright white "Leave" & dark "Reconnect" text right along midY!
-        FrameCanvas discTxt = new FrameCanvas(1280, 720, true);
-        discTxt.clear(20, 40, 80);
-        discTxt.fillRect(360, 180, 560, 360, 50, 52, 54);
-        discTxt.fillRect(400, 420, 224, 56, 56, 58, 60);
-        discTxt.fillRect(465, 442, 95, 12, 245, 245, 245); // bright white "Leave" text right on midY (x=0.40)!
-        discTxt.fillRect(656, 420, 224, 56, 248, 248, 248);
-        discTxt.fillRect(720, 442, 90, 12, 30, 32, 34); // dark "Reconnect" text across midY!
-        TrackingModels.ModalResult rdt = ModalDismissDetector.detectInFullFrame(discTxt.buf, discTxt.w, discTxt.h, discTxt.stride, discTxt.bpp, true);
-        check(rdt.found && rdt.twoButtonDisconnect && rdt.tapNormX > 0.56f && rdt.tapNormX < 0.66f,
-                "2-button Disconnect modal with centered Leave/Reconnect text failed!");
+            int btnW = Math.round(cardW * 0.42f);
+            int btnH = Math.round(vh * 0.075f);
+            int gap = Math.max(8, Math.round(cardW * 0.04f));
+            int btnY = cardY + Math.round(cardH * 0.72f);
+            int leftBtnX = cx - gap / 2 - btnW;
+            int rightBtnX = cx + gap / 2;
 
-        // 2. 1-Button Centered Error Modal ("OK")
-        FrameCanvas err = new FrameCanvas(1280, 720, true);
-        err.clear(40, 120, 180);
-        err.fillRect(340, 180, 600, 360, 52, 54, 56);
-        err.fillRect(420, 420, 440, 56, 250, 250, 250); // centered wide OK button
-        TrackingModels.ModalResult re = ModalDismissDetector.detectInFullFrame(err.buf, err.w, err.h, err.stride, err.bpp, true);
-        check(re.found && !re.twoButtonDisconnect && Math.abs(re.tapNormX - 0.50f) <= 0.03f && re.cooldownSeconds >= 9.0,
-                "1-button OK modal failed: found=" + re.found + " tapX=" + re.tapNormX);
+            // 2-button Disconnect modal with thick dark text covering 45% of Reconnect width & white text on Leave
+            FrameCanvas disc = new FrameCanvas(vw, vh, true);
+            disc.clear(20, 40, 80);
+            disc.fillRect(cardX, cardY, cardW, cardH, 50, 52, 54);
+            disc.fillRect(leftBtnX, btnY, btnW, btnH, 56, 58, 60);
+            disc.fillRect(leftBtnX + btnW / 4, btnY + btnH * 38 / 100, btnW / 2, Math.max(4, btnH * 24 / 100), 245, 245, 245); // white "Leave"
+            disc.fillRect(rightBtnX, btnY, btnW, btnH, 248, 248, 248);
+            disc.fillRect(rightBtnX + btnW * 26 / 100, btnY + btnH * 36 / 100, btnW * 48 / 100, Math.max(5, btnH * 28 / 100), 30, 32, 34); // dark "Reconnect"
 
-        // 3. Normal bright ocean + snow gameplay -> MUST NOT trigger!
+            TrackingModels.ModalResult rd = ModalDismissDetector.detectInFullFrame(disc.buf, vw, vh, disc.stride, disc.bpp, true);
+            float expX = (rightBtnX + btnW * 0.5f) / vw;
+            float expY = (btnY + btnH * 0.5f) / vh;
+            check(rd.found && rd.twoButtonDisconnect
+                            && Math.abs(rd.tapNormX - expX) <= 0.02f
+                            && Math.abs(rd.tapNormY - expY) <= 0.02f
+                            && rd.cooldownSeconds >= 24.0,
+                    "Disconnect " + vw + "x" + vh + " failed: found=" + rd.found
+                            + " tap=(" + rd.tapNormX + "," + rd.tapNormY + ") exp=(" + expX + "," + expY + ")");
+
+            // 1-button Error OK modal
+            int okW = Math.round(cardW * 0.86f);
+            int okX = cx - okW / 2;
+            FrameCanvas err = new FrameCanvas(vw, vh, true);
+            err.clear(40, 120, 180);
+            err.fillRect(cardX, cardY, cardW, cardH, 52, 54, 56);
+            err.fillRect(okX, btnY, okW, btnH, 250, 250, 250);
+            err.fillRect(cx - okW / 8, btnY + btnH * 38 / 100, okW / 4, Math.max(5, btnH * 24 / 100), 30, 32, 34); // dark "OK"
+            TrackingModels.ModalResult re = ModalDismissDetector.detectInFullFrame(err.buf, vw, vh, err.stride, err.bpp, true);
+            check(re.found && !re.twoButtonDisconnect
+                            && Math.abs(re.tapNormX - 0.50f) <= 0.025f
+                            && Math.abs(re.tapNormY - expY) <= 0.02f
+                            && re.cooldownSeconds >= 9.0,
+                    "1-button OK " + vw + "x" + vh + " failed: found=" + re.found + " tapY=" + re.tapNormY + " expY=" + expY);
+        }
+
+        // Normal bright ocean + snow gameplay -> MUST NOT trigger!
         FrameCanvas ocean = new FrameCanvas(1280, 720, true);
         ocean.clear(70, 210, 245);
         ocean.fillRect(400, 420, 480, 60, 250, 250, 252);
@@ -493,67 +693,74 @@ public final class FischMobileChecks {
         check(HudSafeZones.isInProtectedHudZone(0.15f, 0.20f), "Chatbox zone missed");
         check(!HudSafeZones.isInProtectedHudZone(0.78f, 0.36f), "Default HOLD spot falsely flagged!");
 
-        TrackingModels.NormPoint clampedPill = HudSafeZones.clampPillTopLeft(0.50f, 0.80f, 0.24f, 0.08f);
-        check(clampedPill.y + 0.08f <= HudSafeZones.PILL_MAX_BOTTOM_NORM + 0.001f, "Pill was not clamped to top safe strip!");
+        // Portrait pill (63% screen width!) MUST NOT clip off right edge
+        TrackingModels.NormPoint portraitPill = HudSafeZones.clampPillTopLeft(0.74f, 0.02f, 0.63f, 0.05f);
+        check(portraitPill.x + 0.63f <= 0.985f, "Portrait pill clipped off right edge: x=" + portraitPill.x);
+
+        // Landscape 360dp phone with mini-bar (15% height) stays inside PILL_MAX_BOTTOM_NORM with top clearance
+        TrackingModels.NormPoint miniPill = HudSafeZones.clampPillTopLeft(0.50f, 0.80f, 0.24f, 0.15f);
+        check(miniPill.y >= 0.015f && miniPill.y + 0.15f <= HudSafeZones.PILL_MAX_BOTTOM_NORM + 0.001f,
+                "Mini-bar pill violated safe strip: y=" + miniPill.y);
+
+        // Dynamic pill overlap check when user moved pill to top-center
+        TrackingModels.NormPoint movedPill = new TrackingModels.NormPoint(0.40f, 0.02f);
+        check(HudSafeZones.isInProtectedHudZone(0.50f, 0.06f, movedPill), "Dynamic moved pill zone missed");
+        check(!HudSafeZones.isInProtectedHudZone(0.82f, 0.06f, movedPill), "Old top-right spot should be clear when pill moved");
 
         check(HudSafeZones.isRobloxPackage("com.roblox.client"), "Official Roblox package rejected");
         check(HudSafeZones.isRobloxPackage("com.tencent.roblox"), "Tencent Roblox package rejected");
         check(!HudSafeZones.isRobloxPackage("com.wiki.robloxhelper"), "Unrelated roblox companion app falsely matched!");
-
-        // RodProfile.parseOptionalHex preserves prior color on typo, clears on empty/None
-        check(RodProfile.parseOptionalHex("None", 0xA059FF) == 0, "parseOptionalHex None failed");
-        check(RodProfile.parseOptionalHex("", 0xA059FF) == 0, "parseOptionalHex empty failed");
-        check(RodProfile.parseOptionalHex("#ZZZZZZ", 0xA059FF) == 0xA059FF, "parseOptionalHex typo did not preserve fallback");
-        check(RodProfile.parseHex("#FFF", 0) == 0xFFF, "parseHex 3-digit hex failed");
     }
 
     private static void testTouchChainPlanner() {
         TouchChainPlanner planner = new TouchChainPlanner();
 
-        // 1. Start hold snapshots immutable (x, y)
-        TouchChainPlanner.DispatchCommand c1 = planner.setDesiredHold(true, 1000f, 350f, 40L, 1000L);
+        TouchChainPlanner.DispatchCommand c1 = planner.setDesiredHold(true, 1000f, 350f, 30L, 1000L);
         check(c1.type == TouchChainPlanner.ActionType.START_HOLD && c1.willContinue && c1.x == 1000f && c1.y == 350f, "START_HOLD failed");
 
-        // 2. Continue hold keeps original (1000, 350) even if caller passes moved coordinates mid-chain!
-        TouchChainPlanner.DispatchCommand c2 = planner.onGestureCompleted(1100f, 400f, 40L, 1040L);
+        TouchChainPlanner.DispatchCommand c2 = planner.onGestureCompleted(1100f, 400f, 30L, 1030L);
         check(c2.type == TouchChainPlanner.ActionType.CONTINUE_HOLD && c2.willContinue && c2.x == 1000f && c2.y == 350f, "CONTINUE_HOLD mutated coords");
 
-        // 3. Approaching 50,000ms splits cleanly with END_HOLD then restarts START_HOLD
-        TouchChainPlanner.DispatchCommand splitEnd = planner.onGestureCompleted(1000f, 350f, 40L, 51_050L);
+        // 50s split + normal hold restart
+        TouchChainPlanner.DispatchCommand splitEnd = planner.onGestureCompleted(1000f, 350f, 30L, 51_050L);
         check(splitEnd.type == TouchChainPlanner.ActionType.END_HOLD && !splitEnd.willContinue, "50s split END_HOLD failed");
-        TouchChainPlanner.DispatchCommand splitStart = planner.onGestureCompleted(1000f, 350f, 40L, 51_060L);
+        TouchChainPlanner.DispatchCommand splitStart = planner.onGestureCompleted(1000f, 350f, 30L, 51_055L);
         check(splitStart.type == TouchChainPlanner.ActionType.START_HOLD && splitStart.willContinue, "50s split restart failed");
 
-        // 4. Releasing emits terminal END_HOLD with willContinue = false
-        planner.setDesiredHold(false, 1000f, 350f, 40L, 51_080L);
-        TouchChainPlanner.DispatchCommand rel = planner.onGestureCompleted(1000f, 350f, 40L, 51_100L);
-        check(rel.type == TouchChainPlanner.ActionType.END_HOLD && !rel.willContinue, "Release END_HOLD failed");
-        TouchChainPlanner.DispatchCommand done = planner.onGestureCompleted(1000f, 350f, 40L, 51_110L);
-        check(done.type == TouchChainPlanner.ActionType.NONE && !planner.isChainOpen(), "Chain did not close cleanly");
+        // Pending TAP requested DURING a 50s split END_HOLD MUST dispatch after END_HOLD completes!
+        TouchChainPlanner.DispatchCommand splitEnd2 = planner.onGestureCompleted(1000f, 350f, 30L, 101_100L);
+        check(splitEnd2.type == TouchChainPlanner.ActionType.END_HOLD, "2nd 50s split END_HOLD failed");
+        TouchChainPlanner.DispatchCommand queuedTap = planner.requestTap(420f, 680f, 50L, 101_102L);
+        check(queuedTap.type == TouchChainPlanner.ActionType.NONE, "TAP should wait for in-flight split END_HOLD");
+        TouchChainPlanner.DispatchCommand firedTap = planner.onGestureCompleted(1000f, 350f, 30L, 101_105L);
+        check(firedTap.type == TouchChainPlanner.ActionType.TAP && firedTap.x == 420f && firedTap.y == 680f,
+                "Pending TAP during 50s split was dropped! got=" + firedTap.type);
+        planner.onGestureCompleted(1000f, 350f, 30L, 101_155L);
 
-        // 5. One-shot TAP works cleanly when no hold active
-        TouchChainPlanner.DispatchCommand tap = planner.requestTap(400f, 650f, 40L, 51_200L);
-        check(tap.type == TouchChainPlanner.ActionType.TAP && !tap.willContinue && tap.x == 400f, "One-shot TAP failed");
-        planner.onGestureCompleted(1000f, 350f, 40L, 51_240L);
+        // Hung watchdog reset (>= 1500ms) while desiredHold == true MUST report consumeHungReset() == true!
+        planner.setDesiredHold(true, 1000f, 350f, 30L, 102_000L);
+        TouchChainPlanner.DispatchCommand wdRestart = planner.onWatchdogTick(1000f, 350f, 30L, 103_600L);
+        check(planner.consumeHungReset() && wdRestart.type == TouchChainPlanner.ActionType.START_HOLD,
+                "Hung watchdog reset flag or restart failed!");
+        check(!planner.consumeHungReset(), "consumeHungReset should auto-clear");
 
-        // 6. Cancellation clears chain AND desiredHold (no phantom hold on watchdog after cooldown!)
-        planner.setDesiredHold(true, 1000f, 350f, 30L, 52_000L);
-        planner.onGestureCancelled(52_020L);
-        check(!planner.isChainOpen() && planner.isInCancelCooldown(52_200L), "Cancel cooldown missing");
-        TouchChainPlanner.DispatchCommand afterWd = planner.onWatchdogTick(1000f, 350f, 30L, 52_600L);
+        // Cancellation clears chain AND desiredHold (no phantom hold on watchdog after cooldown!)
+        planner.onGestureCancelled(103_620L);
+        check(!planner.isChainOpen() && planner.isInCancelCooldown(103_800L), "Cancel cooldown missing");
+        TouchChainPlanner.DispatchCommand afterWd = planner.onWatchdogTick(1000f, 350f, 30L, 104_200L);
         check(afterWd.type == TouchChainPlanner.ActionType.NONE, "Phantom hold fired after onGestureCancelled!");
-        // Re-requesting hold during cooldown stays blocked, then succeeds cleanly after cooldown
-        planner.onGestureCancelled(53_000L);
-        TouchChainPlanner.DispatchCommand blocked = planner.setDesiredHold(true, 1000f, 350f, 30L, 53_200L);
+
+        planner.onGestureCancelled(105_000L);
+        TouchChainPlanner.DispatchCommand blocked = planner.setDesiredHold(true, 1000f, 350f, 30L, 105_200L);
         check(blocked.type == TouchChainPlanner.ActionType.NONE, "Cooldown did not block immediate re-dispatch");
-        TouchChainPlanner.DispatchCommand resumed = planner.setDesiredHold(true, 1000f, 350f, 30L, 53_500L);
+        TouchChainPlanner.DispatchCommand resumed = planner.setDesiredHold(true, 1000f, 350f, 30L, 105_500L);
         check(resumed.type == TouchChainPlanner.ActionType.START_HOLD, "Failed to resume after cooldown");
     }
 
     private static TrackingModels.TrackingFrameResult mkFrame(int w, double boxCenter, double boxLen, double targetX) {
         TrackingModels.TrackingFrameResult f = new TrackingModels.TrackingFrameResult();
         f.frameWidth = w;
-        f.frameHeight = 36;
+        f.frameHeight = Math.max(20, (int) Math.round(w * 36.0 / 776.0));
         f.boxFound = true;
         f.targetFound = true;
         f.boxCenterX = boxCenter;

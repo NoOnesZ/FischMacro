@@ -65,6 +65,7 @@ public final class FischPrefs {
     private static final String KEY_MIN_SWITCH_MS = "min_switch_ms";
     private static final String KEY_PD_CLAMP = "pd_clamp";
     private static final String KEY_BOUNDARY_MARGIN = "boundary_margin";
+    private static final String KEY_NOTIF_ASKED = "notif_asked";
 
     private static volatile List<RodProfile> cachedBuiltInRods;
 
@@ -136,8 +137,10 @@ public final class FischPrefs {
 
         String safeguardRaw = p.getString(KEY_ROD_SAFEGUARD, c.rodSafeguard.name());
         try {
-            c.rodSafeguard = MacroConfig.RodSafeguardMode.valueOf(safeguardRaw);
-        } catch (IllegalArgumentException ignored) {
+            c.rodSafeguard = safeguardRaw != null
+                    ? MacroConfig.RodSafeguardMode.valueOf(safeguardRaw)
+                    : MacroConfig.RodSafeguardMode.ON_STUCK_OR_NUKE;
+        } catch (Exception ignored) {
             c.rodSafeguard = MacroConfig.RodSafeguardMode.ON_STUCK_OR_NUKE;
         }
         c.rodSafeguardFailedCasts = p.getInt(KEY_ROD_SAFEGUARD_FAILS, c.rodSafeguardFailedCasts);
@@ -230,13 +233,19 @@ public final class FischPrefs {
     }
 
     public static void savePillPosition(Context ctx, float normX, float normY) {
-        SharedPreferences p = prefs(ctx);
-        int nextRev = p.getInt(KEY_CONFIG_REV, 0) + 1;
-        p.edit()
+        // Save pill coordinates without bumping KEY_CONFIG_REV so dragging never forces an 80+ rod catalog reload
+        prefs(ctx).edit()
                 .putFloat(KEY_PILL_X, normX)
                 .putFloat(KEY_PILL_Y, normY)
-                .putInt(KEY_CONFIG_REV, nextRev)
                 .apply();
+    }
+
+    public static boolean wasNotifPermissionAsked(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_NOTIF_ASKED, false);
+    }
+
+    public static void markNotifPermissionAsked(Context ctx) {
+        prefs(ctx).edit().putBoolean(KEY_NOTIF_ASKED, true).apply();
     }
 
     public static void registerListener(Context ctx, SharedPreferences.OnSharedPreferenceChangeListener listener) {

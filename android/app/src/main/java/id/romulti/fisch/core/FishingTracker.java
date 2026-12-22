@@ -117,16 +117,50 @@ public final class FishingTracker {
 
     private double lastSwitchTimestampSec;
     private boolean hasSwitchedOnce;
+    private boolean prevHoldForReleaseDecay;
+    private double lastReleaseStartSec;
 
     private int boxJumpConfirmCount;
     private double pendingBoxJumpX;
     private int targetJumpConfirmCount;
     private double pendingTargetJumpX;
 
+    // Reusable scratch arrays for contrast-fallback helpers (zero per-frame GC churn at 60 FPS)
+    private double[] ctColR, ctColG, ctColB, ctTopR, ctTopG, ctTopB, ctBotR, ctBotG, ctBotB, ctLumaSum, ctLumaSq;
+    private int[] ctColCnt, ctTopCnt, ctBotCnt;
+    private int[] acColR, acColG, acColB, acTmpR, acTmpG, acTmpB, acBgR, acBgG, acBgB, acBoxR, acBoxG, acBoxB;
+    private boolean[] acVfxCol;
+    private long[] acPackedLuma;
+    private double[] acDistBg, acValidDists;
+
     private static int[] rentZeroed(int[] buf, int length) {
         if (buf == null || buf.length != length) return new int[length];
         Arrays.fill(buf, 0);
         return buf;
+    }
+
+    private static int[] rentInt(int[] buf, int length) {
+        return (buf == null || buf.length < length) ? new int[length] : buf;
+    }
+
+    private static double[] rentZeroedDouble(double[] buf, int length) {
+        if (buf == null || buf.length < length) return new double[length];
+        Arrays.fill(buf, 0, length, 0.0);
+        return buf;
+    }
+
+    private static double[] rentDouble(double[] buf, int length) {
+        return (buf == null || buf.length < length) ? new double[length] : buf;
+    }
+
+    private static boolean[] rentZeroedBool(boolean[] buf, int length) {
+        if (buf == null || buf.length < length) return new boolean[length];
+        Arrays.fill(buf, 0, length, false);
+        return buf;
+    }
+
+    private static long[] rentLong(long[] buf, int length) {
+        return (buf == null || buf.length < length) ? new long[length] : buf;
     }
 
     public void resetSession() {
@@ -168,10 +202,8 @@ public final class FishingTracker {
         filteredErrorRate = 0.0;
         filteredBoxVel = 0.0;
         filteredTargetVel = 0.0;
-    }
-
-    public double getEstAccelRight() {
-        return estAccelRight;
+        prevHoldForReleaseDecay = false;
+        lastReleaseStartSec = -10.0;
     }
 
     public static boolean isUsable(TrackingModels.TrackingFrameResult frame, MacroConfig cfg) {
@@ -218,7 +250,7 @@ public final class FishingTracker {
     }
 
     public TrackingModels.TrackingFrameResult analyzeFishBuffer(byte[] buf, int w, int h, int stride, int bpp,
-            boolean isRgba, RodProfile rod, boolean isHoldingNow, double nowSec,
+            boolean isRgba, RodProfile rod, double nowSec,
             boolean allowContrastFallback, int globalTolBoost, boolean enhancedTracking, boolean screenDimmed) {
         TrackingModels.TrackingFrameResult res = new TrackingModels.TrackingFrameResult();
         res.frameWidth = w;
@@ -431,6 +463,11 @@ public final class FishingTracker {
             }
         }
 
+        final double wScale = Math.max(0.55, Math.min(2.2, w / 776.0));
+        final int minSpanScaled = Math.max(34, (int) Math.round(60.0 * wScale));
+        final int maxRunForDualScaled = Math.max(44, (int) Math.round(75.0 * wScale));
+        final int snapDistScaled = Math.max(22, (int) Math.round(34.0 * wScale));
+
         if (hasDistinctDualEdges) {
             int minEdgeH = Math.max(4, (int) (h * 0.45));
             int b1Min = -1, b1Max = -1, b2Min = -1, b2Max = -1;
@@ -468,9 +505,9 @@ public final class FishingTracker {
                 int dualLeft = Math.min(b1Min, b2Min);
                 int dualRight = Math.max(b1Max, b2Max);
                 int dualLen = dualRight - dualLeft + 1;
-                if (runLen < 75 && dualLen >= 60 && dualLen <= (int) (w * 0.94) && dualLen > runLen * 1.45) {
-                    dualLeft = snapToOuterVerticalBorder(buf, w, h, stride, bpp, rOff, bOff, dualLeft, -1, 34);
-                    dualRight = snapToOuterVerticalBorder(buf, w, h, stride, bpp, rOff, bOff, dualRight, +1, 34);
+                if (runLen < maxRunForDualScaled && dualLen >= minSpanScaled && dualLen <= (int) (w * 0.94) && dualLen > runLen * 1.45) {
+                    dualLeft = snapToOuterVerticalBorder(buf, w, h, stride, bpp, rOff, bOff, dualLeft, -1, snapDistScaled);
+                    dualRight = snapToOuterVerticalBorder(buf, w, h, stride, bpp, rOff, bOff, dualRight, +1, snapDistScaled);
                     dualLen = dualRight - dualLeft + 1;
 
                     res.boxFound = true;
@@ -483,16 +520,16 @@ public final class FishingTracker {
                     res.boxPixelCount = Math.max(boxTotal, b1Px + b2Px);
                     res.trackingMode = "DualEdgeSpan";
                 }
-            } else if (runLen < 75 && res.trackCoverage >= (allowContrastFallback ? 0.16 : 0.25)
-                    && estimatedBoxLength >= 60.0 && (b1Min >= 0 || b2Min >= 0) && runLen < estimatedBoxLength * 0.45) {
-                int snappedLeft = b1Min >= 0 ? snapToOuterVerticalBorder(buf, w, h, stride, bpp, rOff, bOff, b1Min, -1, 34) : -1;
-                int snappedRight = b2Max >= 0 ? snapToOuterVerticalBorder(buf, w, h, stride, bpp, rOff, bOff, b2Max, +1, 34) : -1;
+            } else if (runLen < maxRunForDualScaled && res.trackCoverage >= (allowContrastFallback ? 0.16 : 0.25)
+                    && estimatedBoxLength >= minSpanScaled && (b1Min >= 0 || b2Min >= 0) && runLen < estimatedBoxLength * 0.45) {
+                int snappedLeft = b1Min >= 0 ? snapToOuterVerticalBorder(buf, w, h, stride, bpp, rOff, bOff, b1Min, -1, snapDistScaled) : -1;
+                int snappedRight = b2Max >= 0 ? snapToOuterVerticalBorder(buf, w, h, stride, bpp, rOff, bOff, b2Max, +1, snapDistScaled) : -1;
                 int left = snappedLeft >= 0 ? snappedLeft : Math.max(0, (int) Math.round(snappedRight - estimatedBoxLength));
                 int right = snappedLeft >= 0 ? Math.min(w - 1, (int) Math.round(snappedLeft + estimatedBoxLength)) : snappedRight;
                 double candCenter = (left + right) * 0.5;
                 boolean continuous = !allowContrastFallback || !hasKnownBoxCenter || (nowSec - lastBoxTimestampSec) >= 0.35
-                        || Math.abs(candCenter - lastKnownBoxCenterX) <= Math.max(110.0, w * 0.18);
-                if (right - left >= 60 && continuous) {
+                        || Math.abs(candCenter - lastKnownBoxCenterX) <= Math.max(110.0 * wScale, w * 0.18);
+                if (right - left >= minSpanScaled && continuous) {
                     res.boxFound = true;
                     boxFromColor = true;
                     isDualEdgeBar = true;
@@ -504,7 +541,7 @@ public final class FishingTracker {
                     res.trackingMode = "DualEdgeInferred";
                 }
             }
-        } else if (!res.boxFound && rod.useContrastFallback && runLen < 45 && res.trackCoverage >= 0.30) {
+        } else if (!res.boxFound && rod.useContrastFallback && runLen < Math.max(28, (int) Math.round(45.0 * wScale)) && res.trackCoverage >= 0.30) {
             int minEdgeH = Math.max(4, (int) (h * 0.48));
             int edgeL = -1, edgeR = -1, edgePx = 0;
             for (int x = 0; x < w; x++) {
@@ -516,7 +553,7 @@ public final class FishingTracker {
             }
             if (edgeL >= 0 && edgeR > edgeL) {
                 int span = edgeR - edgeL + 1;
-                if (span >= 60 && span <= (int) (w * 0.94)) {
+                if (span >= minSpanScaled && span <= (int) (w * 0.94)) {
                     int innerStart = edgeL + 14;
                     int innerEnd = edgeR - 14;
                     int innerTrackCols = 0;
@@ -693,16 +730,21 @@ public final class FishingTracker {
         }
 
         // 2. TARGET LINE
+        final int chevSkipScaled = Math.max(26, (int) Math.round(46.0 * wScale));
+        final int edgeMaskScaled = Math.max(5, (int) Math.round(7.0 * wScale));
+        final int maxTgtClusterW = Math.max(10, (int) Math.round(14.0 * wScale));
+        final int maxTgtSpanW = Math.max(18, (int) Math.round(26.0 * wScale));
         boolean barContextExists = res.boxFound || res.trackCoverage >= 0.12;
         if (isDualEdgeBar) {
             int bl = (int) Math.round(res.boxLeftX);
             int br = (int) Math.round(res.boxRightX);
             int minEndCap = Math.max(2, h / 12);
             for (int x = 0; x < w; x++) {
-                if (Math.abs(x - bl) <= 7 || Math.abs(x - br) <= 7) {
+                if (Math.abs(x - bl) <= edgeMaskScaled || Math.abs(x - br) <= edgeMaskScaled) {
                     targetColHits[x] = 0;
                 } else if (box1ColHits != null && box2ColHits != null
-                        && ((x > bl && x < bl + 46 && box1ColHits[x] >= 2) || (x < br && x > br - 46 && box2ColHits[x] >= 2))) {
+                        && ((x > bl && x < bl + chevSkipScaled && box1ColHits[x] >= 2)
+                        || (x < br && x > br - chevSkipScaled && box2ColHits[x] >= 2))) {
                     targetColHits[x] = 0;
                 } else if (targetTopHits[x] < minEndCap || targetBotHits[x] < minEndCap) {
                     targetColHits[x] = 0;
@@ -731,7 +773,7 @@ public final class FishingTracker {
                         colStraight[x] = targetColHits[x];
                     }
                 }
-                if (findBestColumnCluster(colStraight, targetMinH, 14, clusterCenterOut, clusterMassOut, 26, preferTgtX)) {
+                if (findBestColumnCluster(colStraight, targetMinH, maxTgtClusterW, clusterCenterOut, clusterMassOut, maxTgtSpanW, preferTgtX)) {
                     foundColorTarget = true;
                     bestTargetX = clusterCenterOut[0];
                     bestTargetMass = clusterMassOut[0];
@@ -754,7 +796,7 @@ public final class FishingTracker {
                             sx++;
                         }
                         int cw = sx - first;
-                        if (cw < 2 || cw > 26 || hits < targetMinH * 2) continue;
+                        if (cw < 2 || cw > maxTgtSpanW || hits < targetMinH * 2) continue;
                         double cx = weighted / hits;
                         boolean closeToLast = recentTgt && Math.abs(cx - lastKnownTargetX) <= w * 0.055;
                         if ((upper < bandFloor || lower < bandFloor) && !(closeToLast && hits >= h * 2)) continue;
@@ -770,7 +812,7 @@ public final class FishingTracker {
             }
 
             if (!foundColorTarget && (allowContrastFallback || h < 16)) {
-                if (findBestColumnCluster(targetColHits, targetMinH, 14, clusterCenterOut, clusterMassOut, 26, preferTgtX)) {
+                if (findBestColumnCluster(targetColHits, targetMinH, maxTgtClusterW, clusterCenterOut, clusterMassOut, maxTgtSpanW, preferTgtX)) {
                     foundColorTarget = true;
                     bestTargetX = clusterCenterOut[0];
                     bestTargetMass = clusterMassOut[0];
@@ -869,7 +911,8 @@ public final class FishingTracker {
             for (int r = l + gap - 1; r <= l + gap + 1 && r < w; r++) {
                 if (red[r] < 75 || green[r] < 60) continue;
                 int mid = (l + r) / 2;
-                int contrast = Math.min(red[l], red[r]) - (red[mid - 1] + red[mid + 1]) / 2;
+                int interiorRed = (r - l < 4) ? red[mid] : ((red[mid - 1] + red[mid + 1]) / 2);
+                int contrast = Math.min(red[l], red[r]) - interiorRed;
                 int score = contrast - Math.abs(r - l - gap) * 5;
                 if (recentTarget && Math.abs((l + r) * 0.5 - lastKnownTargetX) <= nearBand) score += 18;
                 if (score > best) { best = score; fishL = l; fishR = r; }
@@ -1163,11 +1206,9 @@ public final class FishingTracker {
                     pendingDwellFlip = false;
                     lastSwitchTimestampSec = nowSec;
                     outp.shouldHold = pendingDesiredHold;
-                    outp.currentHoldDwellMs = 0;
                     outp.modeLabel = pendingModeLabel != null ? pendingModeLabel : "CenterLock";
                     return outp;
                 }
-                outp.currentHoldDwellMs = (int) Math.round(dupSinceMs);
                 outp.modeLabel = "Steady";
                 return outp;
             } else {
@@ -1184,12 +1225,18 @@ public final class FishingTracker {
             hasSwitchedOnce = true;
         }
         double sinceSwitchMs = Math.max(0.0, (nowSec - lastSwitchTimestampSec) * 1000.0);
-        outp.currentHoldDwellMs = (int) Math.round(sinceSwitchMs);
+
+        // Resolution-normalized physics scale (720p ~0.58x, 1080p ~1.0x, 1440p ~1.6x)
+        final double scale = Math.max(0.50, Math.min(2.20, frame.frameWidth / 776.0));
+        final double accelFloor = 550.0 * scale;
+        final double accelCap = 2200.0 * scale;
+        final double rawAccMin = 420.0 * scale;
+        final double rawAccMax = 2600.0 * scale;
 
         double kp = cfg.kp;
         double kd = cfg.kd;
         double deadzone = Math.max(0.4, cfg.deadzonePx);
-        double clamp = Math.max(deadzone + 5.0, cfg.pdClamp);
+        double clamp = Math.max(deadzone + 5.0, cfg.pdClamp * Math.max(1.0, scale));
         double alpha = Math.max(0.15, Math.min(1.0, cfg.derivativeSmoothing));
         double baseMinSwitchMs = Math.max(10.0, Math.min(140.0, cfg.minSwitchIntervalMs > 0 ? cfg.minSwitchIntervalMs : 45.0));
 
@@ -1206,11 +1253,17 @@ public final class FishingTracker {
         if (estAccelRight <= 1.0 || estAccelLeft <= 1.0
                 || learnedAccelWidth != frame.frameWidth
                 || learnedAccelRodName == null || !learnedAccelRodName.equalsIgnoreCase(rodKey)) {
-            estAccelRight = Math.max(550.0, frame.frameWidth * 1.22);
-            estAccelLeft = Math.max(550.0, frame.frameWidth * 1.04);
+            estAccelRight = Math.max(accelFloor, frame.frameWidth * 1.22);
+            estAccelLeft = Math.max(accelFloor, frame.frameWidth * 1.04);
             learnedAccelWidth = frame.frameWidth;
             learnedAccelRodName = rodKey;
         }
+
+        // Track physical HOLD -> RELEASE slice decay so release-lag compensation is continuous (zero chatter!)
+        if (prevHoldForReleaseDecay && !currentHolding) {
+            lastReleaseStartSec = nowSec;
+        }
+        prevHoldForReleaseDecay = currentHolding;
 
         // Mobile chained-hold release lag (~half holdSliceMs + RELEASE_TAIL_MS)
         double releaseLagSec = cfg.holdSliceMs > 0
@@ -1226,7 +1279,8 @@ public final class FishingTracker {
                 double boxVelAlpha = baseBoxAlpha >= 0.999 ? 1.0 : (1.0 - Math.pow(1.0 - baseBoxAlpha, dtNormSoft));
                 filteredBoxVel = boxVelAlpha * rawBoxVel + (1.0 - boxVelAlpha) * filteredBoxVel;
 
-                boolean awayFromWalls = boxLeftEdge > 12.0 && boxRightEdge < frame.frameWidth - 12.0;
+                double wallPad = 12.0 * scale;
+                boolean awayFromWalls = boxLeftEdge > wallPad && boxRightEdge < frame.frameWidth - wallPad;
                 if (!awayFromWalls || currentHolding != prevHoldForAccel || sameHoldStartSec <= 0.0) {
                     prevHoldForAccel = currentHolding;
                     sameHoldStartSec = nowSec;
@@ -1238,10 +1292,10 @@ public final class FishingTracker {
                         double accDt = nowSec - (useStep2 ? accelTime2 : accelTime1);
                         if (accDt >= 0.014 && accDt <= 0.08) {
                             double rawAcc = (rawBoxVel - refVel) / accDt;
-                            if (currentHolding && rawAcc >= 420.0 && rawAcc <= 2600.0) {
-                                estAccelRight = Math.max(550.0, Math.min(2200.0, 0.90 * estAccelRight + 0.10 * rawAcc));
-                            } else if (!currentHolding && rawAcc <= -420.0 && rawAcc >= -2600.0) {
-                                estAccelLeft = Math.max(550.0, Math.min(2200.0, 0.90 * estAccelLeft + 0.10 * (-rawAcc)));
+                            if (currentHolding && rawAcc >= rawAccMin && rawAcc <= rawAccMax) {
+                                estAccelRight = Math.max(accelFloor, Math.min(accelCap, 0.90 * estAccelRight + 0.10 * rawAcc));
+                            } else if (!currentHolding && rawAcc <= -rawAccMin && rawAcc >= -rawAccMax) {
+                                estAccelLeft = Math.max(accelFloor, Math.min(accelCap, 0.90 * estAccelLeft + 0.10 * (-rawAcc)));
                             }
                         }
                     }
@@ -1256,7 +1310,7 @@ public final class FishingTracker {
                 rawTgtVel = (frame.targetLineX - lastTargetXForVel) / deltaTimeSec;
                 double baseTgtAlpha = Math.max(0.62, alpha);
                 double tgtAlpha = baseTgtAlpha >= 0.999 ? 1.0 : (1.0 - Math.pow(1.0 - baseTgtAlpha, deltaTimeSec * 90.0));
-                if (rawTgtVel * filteredTargetVel < 0.0 && Math.abs(rawTgtVel) > 110.0) {
+                if (rawTgtVel * filteredTargetVel < 0.0 && Math.abs(rawTgtVel) > 110.0 * scale) {
                     tgtAlpha = Math.max(0.85, tgtAlpha);
                 }
                 filteredTargetVel = tgtAlpha * rawTgtVel + (1.0 - tgtAlpha) * filteredTargetVel;
@@ -1272,16 +1326,17 @@ public final class FishingTracker {
         lastTargetXForVel = frame.targetLineX;
         hasLastTargetXForVel = true;
 
-        double clampedBoxVel = Math.max(-1200.0, Math.min(1200.0, filteredBoxVel));
-        double clampedTgtVel = Math.max(-900.0, Math.min(900.0, filteredTargetVel));
+        double clampedBoxVel = Math.max(-1200.0 * scale, Math.min(1200.0 * scale, filteredBoxVel));
+        double clampedTgtVel = Math.max(-900.0 * scale, Math.min(900.0 * scale, filteredTargetVel));
 
         double wallZone = Math.min(halfBox * Math.min(0.75, cfg.boundaryMarginFactor * 1.18), frame.frameWidth * 0.085);
-        double wallSafeInset = Math.max(18.0, halfBox * 0.26);
-        if (frame.targetLineX < wallZone && boxLeftEdge > 6.0) {
+        double wallSafeInset = Math.max(18.0 * scale, halfBox * 0.26);
+        double edgeEps = 6.0 * scale;
+        if (frame.targetLineX < wallZone && boxLeftEdge > edgeEps) {
             recovery.clear();
             double leftStopDist = clampedBoxVel < 0.0 ? (clampedBoxVel * clampedBoxVel) / (2.0 * estAccelRight * 0.85) : 0.0;
-            boolean cushionWall = clampedBoxVel < -260.0 && clampedTgtVel >= -30.0
-                    && leftStopDist > boxLeftEdge + 12.0 && frame.targetLineX >= boxLeftEdge + wallSafeInset;
+            boolean cushionWall = clampedBoxVel < -260.0 * scale && clampedTgtVel >= -30.0 * scale
+                    && leftStopDist > boxLeftEdge + 12.0 * scale && frame.targetLineX >= boxLeftEdge + wallSafeInset;
             outp.shouldHold = cushionWall;
             outp.modeLabel = cushionWall ? "WallBrake" : "BoundaryLeft";
             if (outp.shouldHold != currentHolding) lastSwitchTimestampSec = nowSec;
@@ -1290,11 +1345,13 @@ public final class FishingTracker {
             hasLastError = true;
             return outp;
         }
-        if (frame.targetLineX > frame.frameWidth - wallZone && boxRightEdge < frame.frameWidth - 6.0) {
+        if (frame.targetLineX > frame.frameWidth - wallZone && boxRightEdge < frame.frameWidth - edgeEps) {
             recovery.clear();
-            double rightStopDist = clampedBoxVel > 0.0 ? (clampedBoxVel * clampedBoxVel) / (2.0 * estAccelLeft * 0.85) : 0.0;
-            boolean cushionWall = clampedBoxVel > 260.0 && clampedTgtVel <= 30.0
-                    && rightStopDist > (frame.frameWidth - boxRightEdge) + 12.0 && frame.targetLineX <= boxRightEdge - wallSafeInset;
+            double rightStopDist = clampedBoxVel > 0.0
+                    ? ((clampedBoxVel * clampedBoxVel) / (2.0 * estAccelLeft * 0.85) + clampedBoxVel * releaseLagSec * 0.5)
+                    : 0.0;
+            boolean cushionWall = clampedBoxVel > 260.0 * scale && clampedTgtVel <= 30.0 * scale
+                    && rightStopDist > (frame.frameWidth - boxRightEdge) + 12.0 * scale && frame.targetLineX <= boxRightEdge - wallSafeInset;
             outp.shouldHold = !cushionWall;
             outp.modeLabel = cushionWall ? "WallBrake" : "BoundaryRight";
             if (outp.shouldHold != currentHolding) lastSwitchTimestampSec = nowSec;
@@ -1304,7 +1361,7 @@ public final class FishingTracker {
             return outp;
         }
 
-        boolean pinnedIntoWall = (boxLeftEdge <= 6.0 && !currentHolding) || (boxRightEdge >= frame.frameWidth - 6.0 && currentHolding);
+        boolean pinnedIntoWall = (boxLeftEdge <= edgeEps && !currentHolding) || (boxRightEdge >= frame.frameWidth - edgeEps && currentHolding);
         if (narrowBar && !pinnedIntoWall) recovery.observe(deltaTimeSec, currentHolding, clampedBoxVel, clampedTgtVel);
 
         boolean fishFleeing = (error * clampedTgtVel) > 0.0;
@@ -1312,12 +1369,22 @@ public final class FishingTracker {
         double brakingDist = (clampedBoxVel * Math.abs(clampedBoxVel)) / (2.0 * brakeAccel);
 
         double leadSec = fishFleeing ? 0.066 : 0.044;
-        double maxFishLead = Math.min(78.0, halfBox * 0.60);
+        double maxFishLead = Math.min(78.0 * scale, halfBox * 0.60);
         double fishLead = Math.max(-maxFishLead, Math.min(maxFishLead, clampedTgtVel * leadSec));
-        // Compensate asymmetric Android HOLD->RELEASE slice lag when moving right while holding
-        double extraReleaseDrift = (currentHolding && clampedBoxVel > 0.0)
-                ? (clampedBoxVel * releaseLagSec * 0.65)
-                : 0.0;
+
+        // Continuous physical release-lag decay: stays active while slice finishes lifting so RELEASE->HOLD never chatters!
+        double activeReleaseLag = 0.0;
+        if (releaseLagSec > 0.0 && clampedBoxVel > 0.0) {
+            if (currentHolding) {
+                activeReleaseLag = releaseLagSec;
+            } else {
+                double sinceRel = nowSec - lastReleaseStartSec;
+                if (sinceRel >= 0.0 && sinceRel < releaseLagSec) {
+                    activeReleaseLag = releaseLagSec - sinceRel;
+                }
+            }
+        }
+        double extraReleaseDrift = clampedBoxVel * activeReleaseLag * 0.65;
         double predictedBoxStop = frame.boxCenterX + brakingDist + clampedBoxVel * 0.044 + extraReleaseDrift;
         double predictedTarget = frame.targetLineX + fishLead;
         double stoppingError = predictedTarget - predictedBoxStop;
@@ -1339,9 +1406,8 @@ public final class FishingTracker {
         double signal = pTerm + dTerm;
         if (signal > clamp) signal = clamp;
         if (signal < -clamp) signal = -clamp;
-        outp.pTerm = pTerm;
 
-        double hystPx = Math.max(deadzone, Math.min(7.5, boxLen * 0.016));
+        double hystPx = Math.max(deadzone * Math.max(1.0, scale), Math.min(7.5 * scale, boxLen * 0.016));
         boolean desiredHold;
         String modeLabel;
         if (signal > hystPx) {
@@ -1351,14 +1417,14 @@ public final class FishingTracker {
             desiredHold = false;
             modeLabel = "CenterLock";
         } else {
-            if (Math.abs(clampedBoxVel) > 28.0) desiredHold = clampedBoxVel < 0.0;
+            if (Math.abs(clampedBoxVel) > 28.0 * scale) desiredHold = clampedBoxVel < 0.0;
             else desiredHold = !currentHolding;
             modeLabel = "CenterHover";
         }
 
         if (Math.abs(error) < halfBox * 0.62 && (error * clampedBoxVel) > 0.0) {
             double tgtComp = fishFleeing ? Math.abs(clampedTgtVel) * 0.95 : 0.0;
-            double maxSafeVel = tgtComp + Math.max(95.0, Math.abs(error) * 1.9);
+            double maxSafeVel = tgtComp + Math.max(95.0 * scale, Math.abs(error) * 1.9);
             if (Math.abs(clampedBoxVel) > maxSafeVel) {
                 desiredHold = clampedBoxVel < 0.0;
                 modeLabel = "SpeedBrake";
@@ -1367,7 +1433,7 @@ public final class FishingTracker {
 
         double projErr75 = (frame.targetLineX + clampedTgtVel * 0.075) - (frame.boxCenterX + clampedBoxVel * 0.075);
         boolean edgeDanger = Math.abs(error) > halfBox * 0.48 || Math.abs(projErr75) > halfBox * 0.64;
-        if (Math.abs(error) > halfBox * 0.72 && Math.signum(error) * (clampedTgtVel - clampedBoxVel) > -60.0) {
+        if (Math.abs(error) > halfBox * 0.72 && Math.signum(error) * (clampedTgtVel - clampedBoxVel) > -60.0 * scale) {
             desiredHold = error > 0.0;
             modeLabel = "EdgeSave";
         }
@@ -1382,11 +1448,11 @@ public final class FishingTracker {
             }
         }
 
-        double calmCenterBand = Math.max(9.0, boxLen * 0.10);
-        boolean suddenDart = Math.abs(rawTgtVel) > 110.0 || Math.abs(clampedTgtVel) > 95.0;
-        boolean isBrakingReversal = (currentHolding && !desiredHold && clampedBoxVel > 35.0)
-                || (!currentHolding && desiredHold && clampedBoxVel < -35.0);
-        boolean urgentOrBraking = isBrakingReversal || suddenDart || Math.abs(clampedBoxVel) > 100.0;
+        double calmCenterBand = Math.max(9.0 * scale, boxLen * 0.10);
+        boolean suddenDart = Math.abs(rawTgtVel) > 110.0 * scale || Math.abs(clampedTgtVel) > 95.0 * scale;
+        boolean isBrakingReversal = (currentHolding && !desiredHold && clampedBoxVel > 35.0 * scale)
+                || (!currentHolding && desiredHold && clampedBoxVel < -35.0 * scale);
+        boolean urgentOrBraking = isBrakingReversal || suddenDart || Math.abs(clampedBoxVel) > 100.0 * scale;
         boolean outsideCalmCenter = Math.abs(error) > calmCenterBand;
 
         double requiredDwellMs;
@@ -1397,7 +1463,7 @@ public final class FishingTracker {
         } else if (outsideCalmCenter) {
             requiredDwellMs = Math.min(20.0, baseMinSwitchMs * 0.32);
         } else {
-            double bias = Math.max(-10.0, Math.min(10.0, error * 0.35));
+            double bias = Math.max(-10.0, Math.min(10.0, (error / scale) * 0.35));
             requiredDwellMs = currentHolding
                     ? Math.max(42.0, baseMinSwitchMs + bias)
                     : Math.max(42.0, baseMinSwitchMs - bias);
@@ -1417,7 +1483,6 @@ public final class FishingTracker {
             outp.modeLabel = modeLabel;
             if (desiredHold != currentHolding) {
                 lastSwitchTimestampSec = nowSec;
-                outp.currentHoldDwellMs = 0;
             }
         }
 
@@ -1644,18 +1709,27 @@ public final class FishingTracker {
         return bestX;
     }
 
-    private static boolean findContrastTargetLine(byte[] buf, int w, int h, int stride, int bpp, int rOff, int bOff,
+    private boolean findContrastTargetLine(byte[] buf, int w, int h, int stride, int bpp, int rOff, int bOff,
             double minContrast, int skipEdgeLeft, int skipEdgeRight,
             boolean isDualEdgeBar, int[] box1ColHits, int[] box2ColHits,
             boolean rodHasRed, boolean rodHasGreen, boolean rodHasBlue, double preferTargetX, double[] bestXOut) {
         bestXOut[0] = 0.0;
         if (w < 30 || h < 6) return false;
 
-        double[] colR = new double[w], colG = new double[w], colB = new double[w];
-        int[] colCnt = new int[w], topCnt = new int[w], botCnt = new int[w];
-        double[] topR = new double[w], topG = new double[w], topB = new double[w];
-        double[] botR = new double[w], botG = new double[w], botB = new double[w];
-        double[] colLumaSum = new double[w], colLumaSq = new double[w];
+        double[] colR = ctColR = rentZeroedDouble(ctColR, w);
+        double[] colG = ctColG = rentZeroedDouble(ctColG, w);
+        double[] colB = ctColB = rentZeroedDouble(ctColB, w);
+        int[] colCnt = ctColCnt = rentZeroed(ctColCnt, w);
+        int[] topCnt = ctTopCnt = rentZeroed(ctTopCnt, w);
+        int[] botCnt = ctBotCnt = rentZeroed(ctBotCnt, w);
+        double[] topR = ctTopR = rentZeroedDouble(ctTopR, w);
+        double[] topG = ctTopG = rentZeroedDouble(ctTopG, w);
+        double[] topB = ctTopB = rentZeroedDouble(ctTopB, w);
+        double[] botR = ctBotR = rentZeroedDouble(ctBotR, w);
+        double[] botG = ctBotG = rentZeroedDouble(ctBotG, w);
+        double[] botB = ctBotB = rentZeroedDouble(ctBotB, w);
+        double[] colLumaSum = ctLumaSum = rentZeroedDouble(ctLumaSum, w);
+        double[] colLumaSq = ctLumaSq = rentZeroedDouble(ctLumaSq, w);
 
         int y0 = Math.max(1, h / 8);
         int y1 = Math.min(h - 1, Math.max(y0 + 2, (h * 7) / 8));
@@ -1687,21 +1761,23 @@ public final class FishingTracker {
 
         double maxScore = 0.0, bestRawContrast = 0.0;
         int bestCol = -1;
-        final int delta = 5;
+        // Scale contrast neighborhood delta with frame width so 10–12px wide target lines on 1440p phones lock cleanly!
+        final int delta = Math.max(5, (int) Math.round(w * 5.0 / 776.0));
+        final int chevSpan = Math.max(26, (int) Math.round(w * 44.0 / 776.0));
         int minValidRows = Math.max(2, rows / 2);
         int minHalfRows = Math.max(1, rows / 4);
 
-        for (int x = 7; x < w - 7; x++) {
+        for (int x = delta + 2; x < w - delta - 2; x++) {
             if (colCnt[x] < minValidRows || colCnt[x - delta] < minValidRows || colCnt[x + delta] < minValidRows) continue;
-            if ((skipEdgeLeft >= 0 && Math.abs(x - skipEdgeLeft) <= 5)
-                    || (skipEdgeRight >= 0 && Math.abs(x - skipEdgeRight) <= 5)) continue;
+            if ((skipEdgeLeft >= 0 && Math.abs(x - skipEdgeLeft) <= delta)
+                    || (skipEdgeRight >= 0 && Math.abs(x - skipEdgeRight) <= delta)) continue;
 
             double meanL = colLumaSum[x] / colCnt[x];
             double stdL = Math.sqrt(Math.max(0.0, (colLumaSq[x] / colCnt[x]) - (meanL * meanL)));
 
             if (isDualEdgeBar) {
-                if (skipEdgeLeft >= 0 && x > skipEdgeLeft && x < skipEdgeLeft + 44 && box1ColHits != null && box1ColHits[x] >= 2) continue;
-                if (skipEdgeRight >= 0 && x < skipEdgeRight && x > skipEdgeRight - 44 && box2ColHits != null && box2ColHits[x] >= 2) continue;
+                if (skipEdgeLeft >= 0 && x > skipEdgeLeft && x < skipEdgeLeft + chevSpan && box1ColHits != null && box1ColHits[x] >= 2) continue;
+                if (skipEdgeRight >= 0 && x < skipEdgeRight && x > skipEdgeRight - chevSpan && box2ColHits != null && box2ColHits[x] >= 2) continue;
                 if (stdL > 30.0) continue;
                 if (colB[x] > colR[x] + 18.0 && meanL > 110.0) continue;
             }
@@ -1801,12 +1877,13 @@ public final class FishingTracker {
         if (runs.size() < 2) return false;
 
         int bestSpan = -1, bestL = -1, bestR = -1;
+        int minHollowSpan = Math.max(34, (int) Math.round(w * 60.0 / 776.0));
         for (int a = 0; a < runs.size(); a++) {
             int am = (runs.get(a)[0] + runs.get(a)[1]) / 2;
             int ar = clampByte(colR[am]), ag = clampByte(colG[am]), ab = clampByte(colB[am]);
             for (int b = a + 1; b < runs.size(); b++) {
                 int span = runs.get(b)[1] - runs.get(a)[0] + 1;
-                if (span < 60 || span > (int) (w * 0.92)) continue;
+                if (span < minHollowSpan || span > (int) (w * 0.92)) continue;
                 int bm = (runs.get(b)[0] + runs.get(b)[1]) / 2;
                 double cd = dist3(colR[am] - colR[bm], colG[am] - colG[bm], colB[am] - colB[bm]);
                 boolean pairMatches = cd <= 55.0;
@@ -2015,7 +2092,7 @@ public final class FishingTracker {
         return maxSat;
     }
 
-    private static boolean findAdaptiveContrastSliderBox(byte[] buf, int w, int h, int stride, int bpp, int rOff, int bOff,
+    private boolean findAdaptiveContrastSliderBox(byte[] buf, int w, int h, int stride, int bpp, int rOff, int bOff,
             int rodTrackRgb, boolean rodHasRed, boolean rodHasGreen, boolean rodHasBlue,
             int rodMaxBoxSat, boolean requireTrackLikeBg, boolean strictColdStart, int[] outBounds) {
         outBounds[0] = 0; outBounds[1] = 0;
@@ -2026,12 +2103,16 @@ public final class FishingTracker {
         int bandH = y1 - y0;
         int minValidPerCol = Math.max(2, (bandH * 2) / 5);
 
-        int[] colR = new int[w], colG = new int[w], colB = new int[w];
-        boolean[] vfxCol = new boolean[w];
-        long[] packedLumaIdx = new long[w];
+        int[] colR = acColR = rentInt(acColR, w);
+        int[] colG = acColG = rentInt(acColG, w);
+        int[] colB = acColB = rentInt(acColB, w);
+        boolean[] vfxCol = acVfxCol = rentZeroedBool(acVfxCol, w);
+        long[] packedLumaIdx = acPackedLuma = rentLong(acPackedLuma, w);
         int validCount = 0;
 
-        int[] tmpR = new int[bandH], tmpG = new int[bandH], tmpB = new int[bandH];
+        int[] tmpR = acTmpR = rentInt(acTmpR, bandH);
+        int[] tmpG = acTmpG = rentInt(acTmpG, bandH);
+        int[] tmpB = acTmpB = rentInt(acTmpB, bandH);
 
         for (int x = 0; x < w; x++) {
             int n = 0;
@@ -2060,12 +2141,14 @@ public final class FishingTracker {
         Arrays.sort(packedLumaIdx, 0, validCount);
         int bgCount = Math.max(10, (validCount * 35) / 100);
 
-        int[] bgRs = new int[bgCount], bgGs = new int[bgCount], bgBs = new int[bgCount];
+        int[] bgRs = acBgR = rentInt(acBgR, bgCount);
+        int[] bgGs = acBgG = rentInt(acBgG, bgCount);
+        int[] bgBs = acBgB = rentInt(acBgB, bgCount);
         for (int i = 0; i < bgCount; i++) {
             int cx = (int) (packedLumaIdx[i] & 0xFFFFFL);
             bgRs[i] = colR[cx]; bgGs[i] = colG[cx]; bgBs[i] = colB[cx];
         }
-        Arrays.sort(bgRs); Arrays.sort(bgGs); Arrays.sort(bgBs);
+        Arrays.sort(bgRs, 0, bgCount); Arrays.sort(bgGs, 0, bgCount); Arrays.sort(bgBs, 0, bgCount);
         int bgR = bgRs[bgCount / 2], bgG = bgGs[bgCount / 2], bgB = bgBs[bgCount / 2];
 
         if (requireTrackLikeBg) {
@@ -2084,15 +2167,15 @@ public final class FishingTracker {
             if ((spreadSum / (bgCount * 3.0)) > 24.0) return false;
         }
 
-        double[] distBg = new double[w];
-        double[] validDists = new double[validCount];
+        double[] distBg = acDistBg = rentZeroedDouble(acDistBg, w);
+        double[] validDists = acValidDists = rentDouble(acValidDists, validCount);
         for (int i = 0; i < validCount; i++) {
             int cx = (int) (packedLumaIdx[i] & 0xFFFFFL);
             double d = dist3(colR[cx] - bgR, colG[cx] - bgG, colB[cx] - bgB);
             distBg[cx] = d;
             validDists[i] = d;
         }
-        Arrays.sort(validDists);
+        Arrays.sort(validDists, 0, validCount);
         double p92 = validDists[(validCount * 92) / 100];
         if (p92 < 26.0) return false;
 
@@ -2122,7 +2205,9 @@ public final class FishingTracker {
 
         if (bestSpan >= 24 && bestSpan <= (int) (w * 0.90)) {
             int boxValid = 0;
-            int[] bRs = new int[bestSpan], bGs = new int[bestSpan], bBs = new int[bestSpan];
+            int[] bRs = acBoxR = rentInt(acBoxR, bestSpan);
+            int[] bGs = acBoxG = rentInt(acBoxG, bestSpan);
+            int[] bBs = acBoxB = rentInt(acBoxB, bestSpan);
             for (int x = bestL; x <= bestR; x++) {
                 if (vfxCol[x] || distBg[x] <= thresh) continue;
                 bRs[boxValid] = colR[x]; bGs[boxValid] = colG[x]; bBs[boxValid] = colB[x];

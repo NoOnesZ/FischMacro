@@ -11,7 +11,7 @@ import java.util.Set;
  * Fresh installs default to Default UI only (filterCustomUiRods = true, visibleCustomRodNames = []).
  */
 public final class MacroConfig {
-    public static final String APP_VERSION = "1.0.0";
+    public static final String APP_VERSION = "1.0.1";
 
     public enum RodSafeguardMode {
         OFF,
@@ -20,7 +20,7 @@ public final class MacroConfig {
     }
 
     // Normalized landscape [0..1] screen areas & pins
-    public TrackingModels.NormRect fishArea = new TrackingModels.NormRect(0.25f, 0.80f, 0.50f, 0.055f);
+    public TrackingModels.NormRect fishArea = new TrackingModels.NormRect(0.25f, 0.80f, 0.50f, 0.045f);
     public TrackingModels.NormPoint holdPin = new TrackingModels.NormPoint(0.78f, 0.36f);
     public TrackingModels.NormPoint rodPin = new TrackingModels.NormPoint(0.29f, 0.92f);
     public TrackingModels.NormPoint pillTopLeft = new TrackingModels.NormPoint(0.74f, 0.02f);
@@ -51,7 +51,6 @@ public final class MacroConfig {
     public boolean showMiniTrackerOnPill = false;
 
     // Global Tracking & PD Controller (1-to-1 with Desktop v1.0.11)
-    public boolean globalOverrideFps = true;
     public boolean globalEnhancedTracking = true;
     public int globalToleranceBoost = 0;
 
@@ -84,14 +83,14 @@ public final class MacroConfig {
     }
 
     public void resetOverlayDefaults() {
-        fishArea = new TrackingModels.NormRect(0.25f, 0.80f, 0.50f, 0.055f);
+        fishArea = new TrackingModels.NormRect(0.25f, 0.80f, 0.50f, 0.045f);
         holdPin = new TrackingModels.NormPoint(0.78f, 0.36f);
         rodPin = new TrackingModels.NormPoint(0.29f, 0.92f);
         pillTopLeft = new TrackingModels.NormPoint(0.74f, 0.02f);
     }
 
     public void sanitize() {
-        if (fishArea == null) fishArea = new TrackingModels.NormRect(0.25f, 0.80f, 0.50f, 0.055f);
+        if (fishArea == null) fishArea = new TrackingModels.NormRect(0.25f, 0.80f, 0.50f, 0.045f);
         fishArea.clamp(0.18f, 0.025f);
         if (holdPin == null) holdPin = new TrackingModels.NormPoint(0.78f, 0.36f);
         holdPin.clamp();
@@ -167,48 +166,5 @@ public final class MacroConfig {
             if (rod.name.equalsIgnoreCase(name)) return;
         }
         visibleCustomRodNames.add(rod.name);
-    }
-
-    public MacroConfig copy() {
-        MacroConfig c = new MacroConfig();
-        c.fishArea = fishArea.copy();
-        c.holdPin = holdPin.copy();
-        c.rodPin = rodPin.copy();
-        c.pillTopLeft = pillTopLeft.copy();
-        c.selectedRodName = selectedRodName;
-        c.filterCustomUiRods = filterCustomUiRods;
-        c.visibleCustomRodNames = new ArrayList<>(visibleCustomRodNames);
-        c.customRods = new ArrayList<>();
-        for (RodProfile r : customRods) {
-            if (r != null) c.customRods.add(r.copy());
-        }
-        c.autoCast = autoCast;
-        c.castHoldSeconds = castHoldSeconds;
-        c.postCatchDelaySeconds = postCatchDelaySeconds;
-        c.maxCatchTimeoutSeconds = maxCatchTimeoutSeconds;
-        c.noBiteRecastTimeoutSeconds = noBiteRecastTimeoutSeconds;
-        c.enableScreenDimWatchdog = enableScreenDimWatchdog;
-        c.rodSafeguard = rodSafeguard;
-        c.rodSafeguardFailedCasts = rodSafeguardFailedCasts;
-        c.rodSafeguardSettleSeconds = rodSafeguardSettleSeconds;
-        c.autoDismissModal = autoDismissModal;
-        c.targetFps = targetFps;
-        c.holdSliceMs = holdSliceMs;
-        c.showMiniTrackerOnPill = showMiniTrackerOnPill;
-        c.globalOverrideFps = globalOverrideFps;
-        c.globalEnhancedTracking = globalEnhancedTracking;
-        c.globalToleranceBoost = globalToleranceBoost;
-        c.kp = kp;
-        c.kd = kd;
-        c.derivativeSmoothing = derivativeSmoothing;
-        c.deadzonePx = deadzonePx;
-        c.minSwitchIntervalMs = minSwitchIntervalMs;
-        c.pdClamp = pdClamp;
-        c.boundaryMarginFactor = boundaryMarginFactor;
-        c.minTargetLinePixelsToStart = minTargetLinePixelsToStart;
-        c.minBoxPixelsToStart = minBoxPixelsToStart;
-        c.targetLostCooldownSeconds = targetLostCooldownSeconds;
-        c.sanitize();
-        return c;
     }
 }

@@ -2,6 +2,17 @@ plugins {
     id 'com.android.application' version '8.9.2'
 }
 
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+def ksPath = System.getenv('FISCH_KEYSTORE_PATH') ?: keystoreProps.getProperty('storeFile')
+def ksPass = System.getenv('FISCH_KEYSTORE_PASSWORD') ?: keystoreProps.getProperty('storePassword')
+def ksAlias = System.getenv('FISCH_KEY_ALIAS') ?: keystoreProps.getProperty('keyAlias')
+def ksKeyPass = System.getenv('FISCH_KEY_PASSWORD') ?: keystoreProps.getProperty('keyPassword')
+def hasReleaseKeystore = ksPath && ksPass && ksAlias && ksKeyPass && file(ksPath).exists()
+
 android {
     namespace 'id.romulti.fisch'
     compileSdk 35
@@ -10,8 +21,31 @@ android {
         applicationId 'id.romulti.fisch'
         minSdk 26
         targetSdk 35
-        versionCode 1
-        versionName '1.0.0'
+        versionCode 2
+        versionName '1.0.1'
+    }
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            release {
+                storeFile file(ksPath)
+                storePassword ksPass
+                keyAlias ksAlias
+                keyPassword ksKeyPass
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasReleaseKeystore) {
+                signingConfig signingConfigs.release
+            }
+        }
     }
 
     compileOptions {
@@ -44,5 +78,5 @@ tasks.named('preBuild').configure {
 }
 
 dependencies {
-    // Pure Android SDK Views + pure Java 17 core: zero external dependencies for tiny ~1 MB APK
+    // Pure Android SDK Views + pure Java 17 core: zero external dependencies for tiny release APK
 }

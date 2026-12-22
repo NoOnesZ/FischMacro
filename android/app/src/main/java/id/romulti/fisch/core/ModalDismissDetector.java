@@ -1,13 +1,15 @@
 package id.romulti.fisch.core;
 
 /**
- * Zero-OCR visual verifier for Roblox Mobile center modal popups:
- *  - 2-Button Disconnect Modal ("Leave" left dark/outlined | dark gap at x~0.50 | bright white "Reconnect" right)
- *    -> targets ONLY the right bright button ("Reconnect"), NEVER "Leave", with 25s rejoin cooldown!
- *  - 1-Button Error Modal (dark modal card + single wide centered bright white "OK" button spanning x~0.50)
- *    -> targets centered "OK" with 10s cooldown.
- *
- * Strictly rejects bright ocean water, snow, and non-uniform gameplay scenery.
+ * Aspect-independent zero-OCR visual verifier for Roblox Mobile center modal popups across
+ * 16:9, 19.5:9, 20:9, 21:9 phones and tablets:
+ *  - Normalizes horizontal card & button geometry against refW = min(frameW, round(frameH * 1.78))
+ *    centered at frameW / 2 (matching Roblox's fixed-DP ErrorPrompt layout).
+ *  - Uses a 38% row-continuation threshold so dark bold "Reconnect"/"OK" text never truncates
+ *    detected button height or skews tapNormY.
+ *  - Mirrors Left ("Leave") dark-button verification symmetrically around screen center instead
+ *    of hardcoding x=0.40.
+ *  - Strictly rejects bright ocean water, snow, and non-uniform gameplay scenery.
  */
 public final class ModalDismissDetector {
     public static final double DISCONNECT_REJOIN_COOLDOWN_SEC = 25.0;
@@ -15,23 +17,23 @@ public final class ModalDismissDetector {
 
     private ModalDismissDetector() {}
 
-    /**
-     * Scans a full-frame (or center-cropped with known frame size) buffer for Roblox's center modal.
-     * Coordinates in {@link TrackingModels.ModalResult} are normalized [0..1] full-display coordinates.
-     */
     public static TrackingModels.ModalResult detectInFullFrame(byte[] buf, int frameW, int frameH,
             int stride, int bpp, boolean isRgba) {
         TrackingModels.ModalResult res = new TrackingModels.ModalResult();
         if (buf == null || frameW < 240 || frameH < 160 || bpp < 3 || stride < frameW * bpp) return res;
         if (buf.length < (frameH - 1) * stride + frameW * bpp) return res;
 
-        // 1. Verify Roblox dark-gray matte modal interior in upper-middle box (x: 0.30..0.70, y: 0.30..0.52)
-        int mx0 = Math.round(frameW * 0.30f);
-        int mx1 = Math.round(frameW * 0.70f);
-        int my0 = Math.round(frameH * 0.30f);
-        int my1 = Math.round(frameH * 0.52f);
-        int stepX = Math.max(2, (mx1 - mx0) / 36);
-        int stepY = Math.max(2, (my1 - my0) / 20);
+        // Aspect-clamped reference width centered on screen so 20:9 / 21:9 phones & tablets match 16:9 proportions
+        final int centerX = frameW / 2;
+        final int refW = Math.min(frameW, Math.round(frameH * 1.78f));
+
+        // 1. Verify Roblox dark-gray matte modal interior strictly inside upper-middle card
+        int mx0 = Math.max(0, centerX - Math.round(refW * 0.16f));
+        int mx1 = Math.min(frameW, centerX + Math.round(refW * 0.16f));
+        int my0 = Math.round(frameH * 0.34f);
+        int my1 = Math.round(frameH * 0.50f);
+        int stepX = Math.max(2, (mx1 - mx0) / 32);
+        int stepY = Math.max(2, (my1 - my0) / 18);
 
         int modalDarkSamples = 0;
         int totalSamples = 0;
@@ -45,7 +47,6 @@ public final class ModalDismissDetector {
                 totalSamples++;
                 int maxC = Math.max(r, Math.max(g, b));
                 int minC = Math.min(r, Math.min(g, b));
-                // Roblox modal card is matte dark neutral gray (#232527 .. #46494E)
                 if (minC >= 24 && maxC <= 82 && (maxC - minC) <= 16) {
                     modalDarkSamples++;
                 }
@@ -55,11 +56,11 @@ public final class ModalDismissDetector {
             return res;
         }
 
-        // 2. Scan lower modal button strip (y: 0.52..0.72, x: 0.28..0.72) for bright white button row(s)
-        int bx0 = Math.round(frameW * 0.28f);
-        int bx1 = Math.round(frameW * 0.72f);
-        int by0 = Math.round(frameH * 0.52f);
-        int by1 = Math.round(frameH * 0.72f);
+        // 2. Scan lower modal button strip (±34% of refW around centerX covers compact 360dp 16:9 phones cleanly)
+        int bx0 = Math.max(0, centerX - Math.round(refW * 0.34f));
+        int bx1 = Math.min(frameW, centerX + Math.round(refW * 0.34f));
+        int by0 = Math.round(frameH * 0.50f);
+        int by1 = Math.round(frameH * 0.74f);
         int bw = bx1 - bx0;
         int bh = by1 - by0;
         if (bw < 60 || bh < 16) return res;
@@ -80,26 +81,27 @@ public final class ModalDismissDetector {
                 bestRow = dy;
             }
         }
-        int halfSamples = Math.max(1, bw / 2);
-        if (bestRow < 0 || bestWhiteCount < halfSamples * 0.22) {
+        // Require at least ~9% of refW white pixels on the cleanest padding row (step=2 -> 0.045 * refW samples)
+        int minPeakSamples = Math.max(8, Math.round(refW * 0.045f));
+        if (bestRow < 0 || bestWhiteCount < minPeakSamples) {
             return res;
         }
 
-        // Find contiguous vertical span of the white button band around bestRow
-        int minBtnRowCount = Math.max(8, (int) (bestWhiteCount * 0.72));
+        // Expand vertically across the FULL button including dark "Reconnect"/"OK" text rows (38% threshold)
+        int minBtnRowCount = Math.max(6, (int) (bestWhiteCount * 0.38));
         int btnTop = bestRow;
         while (btnTop > 0 && rowWhiteCounts[btnTop - 1] >= minBtnRowCount) btnTop--;
         int btnBot = bestRow;
         while (btnBot + 1 < bh && rowWhiteCounts[btnBot + 1] >= minBtnRowCount) btnBot++;
         int btnHeight = btnBot - btnTop + 1;
-        if (btnHeight < Math.max(6, Math.round(frameH * 0.025f)) || btnHeight > Math.round(frameH * 0.14f)) {
+        if (btnHeight < Math.max(6, Math.round(frameH * 0.025f)) || btnHeight > Math.round(frameH * 0.16f)) {
             return res;
         }
 
-        // Project white columns inside [btnTop..btnBot] (45% threshold tolerates bold centered "Reconnect"/"OK" text)
+        // Project white columns inside [btnTop..btnBot] (40% threshold tolerates bold centered text)
         int midY = by0 + (btnTop + btnBot) / 2;
         boolean[] whiteCol = new boolean[bw];
-        int minColHits = Math.max(2, btnHeight * 45 / 100);
+        int minColHits = Math.max(2, btnHeight * 40 / 100);
         for (int dx = 0; dx < bw; dx++) {
             int hits = 0;
             for (int dy = btnTop; dy <= btnBot; dy++) {
@@ -111,7 +113,7 @@ public final class ModalDismissDetector {
 
         // Find widest contiguous white button run (bridge dark letter strokes inside "Reconnect"/"OK")
         int runStart = -1, runEnd = -1, bestSpan = 0;
-        int maxTextGap = Math.max(4, frameW / 120);
+        int maxTextGap = Math.max(4, refW / 120);
         int cur = 0;
         while (cur < bw) {
             if (!whiteCol[cur]) { cur++; continue; }
@@ -133,43 +135,46 @@ public final class ModalDismissDetector {
                 runEnd = last;
             }
         }
-        if (bestSpan < Math.round(frameW * 0.10f) || runStart < 0) return res;
+        if (bestSpan < Math.round(refW * 0.09f) || runStart < 0) return res;
 
-        float leftNorm = (bx0 + runStart) / (float) frameW;
-        float rightNorm = (bx0 + runEnd) / (float) frameW;
-        float centerNormX = (leftNorm + rightNorm) * 0.5f;
+        int absLeft = bx0 + runStart;
+        int absRight = bx0 + runEnd;
+        float leftRel = (absLeft - centerX) / (float) refW;
+        float rightRel = (absRight - centerX) / (float) refW;
+        float centerRel = (leftRel + rightRel) * 0.5f;
+        float spanRel = rightRel - leftRel;
+
+        float centerNormX = ((absLeft + absRight) * 0.5f) / (float) frameW;
         float centerNormY = midY / (float) frameH;
-        float spanNorm = rightNorm - leftNorm;
 
-        // Case A: 2-Button Disconnect Modal ("Leave" dark left + gap at 0.50 + bright white "Reconnect" right)
-        if (leftNorm >= 0.495f && centerNormX >= 0.54f && centerNormX <= 0.69f && spanNorm >= 0.10f && spanNorm <= 0.24f) {
-            // Sample top/bottom button padding strips (avoids centered white "Leave" text along midY!)
+        // Case A: 2-Button Disconnect Modal ("Leave" dark left + center gap + bright white "Reconnect" right)
+        if (leftRel >= -0.01f && centerRel >= 0.04f && centerRel <= 0.24f && spanRel >= 0.09f && spanRel <= 0.32f) {
             int topStripY = Math.min(by0 + btnBot, by0 + btnTop + Math.max(1, btnHeight / 6));
             int botStripY = Math.max(by0 + btnTop, by0 + btnBot - Math.max(1, btnHeight / 6));
-            int gapX = Math.round(frameW * 0.50f);
-            int leftBtnX = Math.round(frameW * 0.40f);
-            boolean darkGap = isRegionMostlyDarkModal(buf, frameW, frameH, stride, bpp, isRgba, gapX, midY, 2, Math.max(1, btnHeight / 4));
-            boolean darkLeftButton = isRegionMostlyDarkModal(buf, frameW, frameH, stride, bpp, isRgba, leftBtnX, topStripY, 6, 1)
-                    && isRegionMostlyDarkModal(buf, frameW, frameH, stride, bpp, isRgba, leftBtnX, botStripY, 6, 1);
+            int leftBtnX = Math.max(2, Math.min(frameW - 3, Math.round(frameW * (1.0f - centerNormX))));
+            boolean darkGap = isRegionMostlyDarkModal(buf, frameW, frameH, stride, bpp, isRgba,
+                    centerX, midY, 2, Math.max(1, btnHeight / 4));
+            boolean darkLeftButton = isRegionMostlyDarkModal(buf, frameW, frameH, stride, bpp, isRgba,
+                    leftBtnX, topStripY, Math.max(4, bestSpan / 8), 1)
+                    && isRegionMostlyDarkModal(buf, frameW, frameH, stride, bpp, isRgba,
+                    leftBtnX, botStripY, Math.max(4, bestSpan / 8), 1);
             if (darkGap && darkLeftButton) {
                 res.found = true;
                 res.twoButtonDisconnect = true;
                 res.tapNormX = centerNormX;
                 res.tapNormY = centerNormY;
                 res.cooldownSeconds = DISCONNECT_REJOIN_COOLDOWN_SEC;
-                res.label = "Disconnect (Reconnect)";
                 return res;
             }
         }
 
-        // Case B: 1-Button Centered Error Modal ("OK" spanning across x = 0.50)
-        if (leftNorm <= 0.44f && rightNorm >= 0.56f && Math.abs(centerNormX - 0.50f) <= 0.04f && spanNorm >= 0.18f && spanNorm <= 0.44f) {
+        // Case B: 1-Button Centered Error Modal ("OK" spanning symmetrically across screen center)
+        if (leftRel <= -0.06f && rightRel >= 0.06f && Math.abs(centerRel) <= 0.04f && spanRel >= 0.16f && spanRel <= 0.64f) {
             res.found = true;
             res.twoButtonDisconnect = false;
             res.tapNormX = centerNormX;
             res.tapNormY = centerNormY;
             res.cooldownSeconds = ERROR_OK_COOLDOWN_SEC;
-            res.label = "Error Modal (OK)";
             return res;
         }
 

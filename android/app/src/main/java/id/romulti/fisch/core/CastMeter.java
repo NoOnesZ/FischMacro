@@ -24,8 +24,8 @@ public final class CastMeter {
 
         int railMin = Math.max(24, viewportHeight * 8 / 100);
         int railMax = Math.max(railMin + 4, viewportHeight * 14 / 100);
-        int gapMin = Math.max(3, viewportHeight * 4 / 1080);
-        int gapMax = Math.max(gapMin, viewportHeight * 7 / 1080);
+        int gapMin = Math.max(3, Math.round(viewportHeight * 4.0f / 1080.0f));
+        int gapMax = Math.max(gapMin, Math.round(viewportHeight * 7.0f / 1080.0f));
         if (width <= gapMax + 1) return false;
 
         int[] colRailHits = new int[width];

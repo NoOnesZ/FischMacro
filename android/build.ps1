@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
 $OutBuildDir = Join-Path $RepoRoot 'build'
-$OutApkPath = Join-Path $OutBuildDir 'FischMacro-Android-1.0.0.apk'
+$OutApkPath = Join-Path $OutBuildDir 'FischMacro-Android-1.0.1.apk'
 
 function Resolve-ToolPath {
     param([string[]]$Candidates, [string]$EnvVar, [string]$Label)
@@ -14,7 +14,7 @@ function Resolve-ToolPath {
     foreach ($c in $Candidates) {
         if ($c -and (Test-Path $c)) { return $c }
     }
-    throw "Unable to locate $Label. Set $EnvVar or install it in a standard location."
+    throw "Unable to locate $Label. Set environment variable $EnvVar."
 }
 
 $JavaHome = Resolve-ToolPath -EnvVar 'JAVA_HOME' -Label 'JDK 17/21' -Candidates @(
@@ -23,10 +23,10 @@ $JavaHome = Resolve-ToolPath -EnvVar 'JAVA_HOME' -Label 'JDK 17/21' -Candidates 
     'C:\Program Files\Java\jdk-17'
 )
 $AndroidHome = Resolve-ToolPath -EnvVar 'ANDROID_HOME' -Label 'Android SDK' -Candidates @(
-    'C:\Users\ASUS\Documents\Codex\2026-11-22\d-romulti\work\android-toolchain\sdk',
-    "$env:LOCALAPPDATA\Android\Sdk"
+    "$env:LOCALAPPDATA\Android\Sdk",
+    'C:\Users\ASUS\Documents\Codex\2026-11-22\d-romulti\work\android-toolchain\sdk'
 )
-$GradleBat = Resolve-ToolPath -EnvVar 'GRADLE_BAT' -Label 'Gradle 8.11.1' -Candidates @(
+$GradleBat = Resolve-ToolPath -EnvVar 'GRADLE_BAT' -Label 'Gradle 8.11+' -Candidates @(
     'C:\Users\ASUS\Documents\Codex\2026-11-22\d-romulti\work\android-toolchain\gradle-8.11.1\bin\gradle.bat'
 )
 
@@ -34,6 +34,29 @@ $env:JAVA_HOME = $JavaHome
 $env:ANDROID_HOME = $AndroidHome
 $env:ANDROID_SDK_ROOT = $AndroidHome
 $env:PATH = "$JavaHome\bin;$env:PATH"
+
+# Ensure a persistent local release signing keystore exists (gitignored!) so APKs are debuggable=false & upgrade-compatible
+$ksPropsPath = Join-Path $ScriptDir 'keystore.properties'
+$ksJksPath = Join-Path $ScriptDir 'release-signing.jks'
+if (-not $env:FISCH_KEYSTORE_PATH -and -not (Test-Path $ksPropsPath)) {
+    $keytool = Join-Path $JavaHome 'bin\keytool.exe'
+    $alias = 'fischmacro'
+    $pass = 'FischMacroRelease2026!'
+    if (-not (Test-Path $ksJksPath)) {
+        Write-Host "=== Generating persistent local release signing keystore (gitignored) ===" -ForegroundColor Cyan
+        & $keytool -genkeypair -v -keystore $ksJksPath -storepass $pass -alias $alias -keypass $pass `
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=FischMacro Mobile, OU=RoMulti, O=NoOnesZ, C=ID"
+        if ($LASTEXITCODE -ne 0) { throw "keytool failed with exit code $LASTEXITCODE" }
+    }
+    $escapedPath = $ksJksPath.Replace('\', '/')
+    $propLines = @(
+        "storeFile=$escapedPath"
+        "storePassword=$pass"
+        "keyAlias=$alias"
+        "keyPassword=$pass"
+    )
+    [System.IO.File]::WriteAllLines($ksPropsPath, $propLines, (New-Object System.Text.UTF8Encoding($false)))
+}
 
 Write-Host "=== 1/3 Running JVM Mobile Core Regression Suite (FischMobileChecks) ===" -ForegroundColor Cyan
 Push-Location $ScriptDir
@@ -54,19 +77,19 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "FischMobileChecks failed with exit code $LASTEXITCODE" }
 
     Write-Host ""
-    Write-Host "=== 2/3 Building & Linting Android APK (Gradle :app:assembleDebug :app:lintDebug) ===" -ForegroundColor Cyan
-    & $GradleBat --no-daemon ':app:assembleDebug' ':app:lintDebug'
+    Write-Host "=== 2/3 Building Signed Release APK & Running Android Lint ===" -ForegroundColor Cyan
+    & $GradleBat --no-daemon ':app:assembleRelease' ':app:lintDebug'
     if ($LASTEXITCODE -ne 0) { throw "Gradle build/lint failed with exit code $LASTEXITCODE" }
 
     Write-Host ""
-    Write-Host "=== 3/3 Exporting APK to build\FischMacro-Android-1.0.0.apk ===" -ForegroundColor Cyan
-    $builtApk = Join-Path $ScriptDir 'app\build\outputs\apk\debug\app-debug.apk'
-    if (-not (Test-Path $builtApk)) { throw "Expected APK not found at $builtApk" }
+    Write-Host "=== 3/3 Exporting Signed Release APK to build\FischMacro-Android-1.0.1.apk ===" -ForegroundColor Cyan
+    $builtApk = Join-Path $ScriptDir 'app\build\outputs\apk\release\app-release.apk'
+    if (-not (Test-Path $builtApk)) { throw "Expected signed release APK not found at $builtApk" }
     New-Item -ItemType Directory -Force -Path $OutBuildDir | Out-Null
     Copy-Item -Force $builtApk $OutApkPath
 
     $sizeKb = [Math]::Round((Get-Item $OutApkPath).Length / 1KB, 1)
-    Write-Host "SUCCESS: $OutApkPath ($sizeKb KB)" -ForegroundColor Green
+    Write-Host "SUCCESS (Release, R8-shrunk, debuggable=false): $OutApkPath ($sizeKb KB)" -ForegroundColor Green
 } finally {
     Pop-Location
 }

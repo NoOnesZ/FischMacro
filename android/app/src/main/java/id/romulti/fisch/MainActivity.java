@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -51,20 +52,20 @@ import id.romulti.fisch.core.RodProfile;
 /**
  * Clean dark-themed control panel for FischMacro Mobile (v1.0.0).
  * Fresh installs show Default UI only with "+ Add Rods..." for 80+ built-in Custom UIs,
- * handles Android 15 forced Edge-to-Edge WindowInsets cleanly, and keeps APK size tiny (~150 KB).
+ * live-syncs SharedPreferences & FischCaptureService state, launches non-blocking calibration chip,
+ * and handles Android 15 forced Edge-to-Edge WindowInsets cleanly.
  */
 public final class MainActivity extends Activity {
     private static final int REQ_MEDIA_PROJECTION = 4101;
     private static final int REQ_NOTIF_PERM = 4102;
     private static final String STATE_ADV_EXPANDED = "adv_expanded";
-    private static final String STATE_NOTIF_ASKED = "notif_asked";
 
     private static CalibrationOverlay standaloneCalibration;
 
     private MacroConfig config;
     private boolean advancedExpanded = false;
-    private boolean notifPermissionAsked = false;
     private boolean projectionRequestInFlight = false;
+    private boolean serviceStartPending = false;
     private AlertDialog activeDialog;
 
     private TextView statusBadge;
@@ -93,13 +94,31 @@ public final class MainActivity extends Activity {
     private Switch autoDismissSwitch;
     private Switch miniBarSwitch;
     private boolean bindingUi;
+    private boolean savingOwnConfig;
+
+    private final SharedPreferences.OnSharedPreferenceChangeListener prefsListener = (sp, key) -> {
+        if (savingOwnConfig) return;
+        // Keep in-memory config fresh if pill drag or calibration overlay saved geometry!
+        runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed()) {
+                config = FischPrefs.loadConfig(this);
+                refreshUi();
+            }
+        });
+    };
+
+    private final FischCaptureService.StateListener serviceStateListener = () -> {
+        serviceStartPending = false;
+        if (!isFinishing() && !isDestroyed()) {
+            refreshUi();
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (savedInstanceState != null) {
             advancedExpanded = savedInstanceState.getBoolean(STATE_ADV_EXPANDED, false);
-            notifPermissionAsked = savedInstanceState.getBoolean(STATE_NOTIF_ASKED, false);
         }
         config = FischPrefs.loadConfig(this);
         setContentView(buildRootView());
@@ -110,7 +129,20 @@ public final class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean(STATE_ADV_EXPANDED, advancedExpanded);
-        outState.putBoolean(STATE_NOTIF_ASKED, notifPermissionAsked);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        FischPrefs.registerListener(this, prefsListener);
+        FischCaptureService.setStateListener(serviceStateListener);
+    }
+
+    @Override
+    protected void onStop() {
+        FischPrefs.unregisterListener(this, prefsListener);
+        FischCaptureService.setStateListener(null);
+        super.onStop();
     }
 
     @Override
@@ -118,6 +150,9 @@ public final class MainActivity extends Activity {
         super.onResume();
         FischTouchService.setHostActivityForeground(true);
         projectionRequestInFlight = false;
+        if (FischCaptureService.isServiceRunning()) {
+            serviceStartPending = false;
+        }
         config = FischPrefs.loadConfig(this);
         refreshUi();
     }
@@ -129,12 +164,24 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            config = FischPrefs.loadConfig(this);
+            refreshUi();
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         if (activeDialog != null) {
             try {
                 activeDialog.dismiss();
             } catch (Throwable ignored) {}
             activeDialog = null;
+        }
+        if (!isChangingConfigurations()) {
+            dismissStandaloneCalibration();
         }
         super.onDestroy();
     }
@@ -151,10 +198,20 @@ public final class MainActivity extends Activity {
                 svc.setAction(FischCaptureService.ACTION_START_STANDBY);
                 svc.putExtra(FischCaptureService.EXTRA_RESULT_CODE, resultCode);
                 svc.putExtra(FischCaptureService.EXTRA_RESULT_DATA, data);
-                startForegroundService(svc);
-                Toast.makeText(this, "Floating pill ready! Switch to Roblox (landscape) and tap Start.",
-                        Toast.LENGTH_LONG).show();
-                getWindow().getDecorView().postDelayed(this::refreshUi, 350L);
+                try {
+                    serviceStartPending = true;
+                    startForegroundService(svc);
+                    Toast.makeText(this, "Floating pill ready! Switch to Roblox (landscape) and tap Start.",
+                            Toast.LENGTH_LONG).show();
+                    getWindow().getDecorView().postDelayed(() -> {
+                        serviceStartPending = false;
+                        if (!isFinishing() && !isDestroyed()) refreshUi();
+                    }, 1200L);
+                } catch (RuntimeException ex) {
+                    serviceStartPending = false;
+                    Toast.makeText(this, "Unable to start capture service right now. Please try again.",
+                            Toast.LENGTH_LONG).show();
+                }
             } else {
                 Toast.makeText(this, "Screen capture permission was cancelled.", Toast.LENGTH_SHORT).show();
             }
@@ -175,7 +232,6 @@ public final class MainActivity extends Activity {
         outer.setOrientation(LinearLayout.VERTICAL);
         outer.setBackgroundColor(Color.parseColor("#0F172A"));
 
-        // Android 15 (targetSdk 35) forced Edge-to-Edge inset handling so header & footer never clip behind system bars!
         outer.setOnApplyWindowInsetsListener((v, insets) -> {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -328,14 +384,14 @@ public final class MainActivity extends Activity {
 
         TextView addRodsBtn = makeActionButton("+ Add Rods...", "#0284C7");
         addRodsBtn.setOnClickListener(v -> showAddCustomRodsDialog());
-        btnRow.addView(addRodsBtn, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        btnRow.addView(addRodsBtn, new LinearLayout.LayoutParams(0, dp(44), 1f));
 
         View gap = new View(this);
         btnRow.addView(gap, new LinearLayout.LayoutParams(dp(8), dp(1)));
 
         TextView editColorsBtn = makeActionButton("Edit Colors", "#334155");
         editColorsBtn.setOnClickListener(v -> showEditColorsDialog());
-        btnRow.addView(editColorsBtn, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        btnRow.addView(editColorsBtn, new LinearLayout.LayoutParams(0, dp(44), 1f));
 
         card.addView(btnRow);
         return card;
@@ -588,11 +644,14 @@ public final class MainActivity extends Activity {
             openOverlaySettings();
             return;
         }
+        // Use non-blocking launcher chip + minimize MainActivity so user can switch to Roblox freely!
         if (FischCaptureService.isServiceRunning()) {
             Intent i = new Intent(this, FischCaptureService.class);
             i.setAction(FischCaptureService.ACTION_OPEN_CALIBRATION);
+            i.putExtra(FischCaptureService.EXTRA_USE_LAUNCHER_CHIP, true);
             startService(i);
-            Toast.makeText(this, "Calibration opened — switch to Roblox in landscape to align!", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Open Roblox (landscape), then tap the blue chip to align the red box.", Toast.LENGTH_LONG).show();
+            moveTaskToBack(true);
             return;
         }
         dismissStandaloneCalibration();
@@ -611,8 +670,9 @@ public final class MainActivity extends Activity {
             }
         });
         standaloneCalibration = created[0];
-        created[0].show();
-        Toast.makeText(this, "Switch to Roblox (landscape) and drag the red box over your fishing bar.", Toast.LENGTH_LONG).show();
+        created[0].showLauncherChip();
+        Toast.makeText(this, "Open Roblox (landscape), then tap the blue chip to align the red box.", Toast.LENGTH_LONG).show();
+        moveTaskToBack(true);
     }
 
     private static void dismissStandaloneCalibration() {
@@ -627,10 +687,9 @@ public final class MainActivity extends Activity {
             Intent stop = new Intent(this, FischCaptureService.class);
             stop.setAction(FischCaptureService.ACTION_STOP_SERVICE);
             startService(stop);
-            getWindow().getDecorView().postDelayed(this::refreshUi, 250L);
             return;
         }
-        if (projectionRequestInFlight) return;
+        if (projectionRequestInFlight || serviceStartPending) return;
         if (!FischTouchService.isServiceConnected()) {
             Toast.makeText(this, "Enable Accessibility Touch Service first.", Toast.LENGTH_SHORT).show();
             openAccessibilitySettings();
@@ -653,7 +712,12 @@ public final class MainActivity extends Activity {
         } else {
             captureIntent = mpm.createScreenCaptureIntent();
         }
-        startActivityForResult(captureIntent, REQ_MEDIA_PROJECTION);
+        try {
+            startActivityForResult(captureIntent, REQ_MEDIA_PROJECTION);
+        } catch (RuntimeException ex) {
+            projectionRequestInFlight = false;
+            Toast.makeText(this, "Screen capture request failed on this device.", Toast.LENGTH_LONG).show();
+        }
     }
 
     private AlertDialog.Builder darkDialogBuilder() {
@@ -701,16 +765,21 @@ public final class MainActivity extends Activity {
     private void showAddCustomRodsDialog() {
         List<RodProfile> builtIn = FischPrefs.loadBuiltInRods(this);
         List<RodProfile> customUiRods = new ArrayList<>();
+        Set<String> validKeys = new LinkedHashSet<>();
         for (RodProfile r : builtIn) {
             if (r.hasCustomUi && !RodProfile.DEFAULT_UI_NAME.equalsIgnoreCase(r.name)) {
                 customUiRods.add(r);
+                validKeys.add(r.name.toLowerCase(Locale.US));
             }
         }
         Set<String> selected = new LinkedHashSet<>();
         if (!config.filterCustomUiRods) {
-            for (RodProfile r : customUiRods) selected.add(r.name.toLowerCase(Locale.US));
+            selected.addAll(validKeys);
         } else {
-            for (String s : config.visibleCustomRodNames) selected.add(s.toLowerCase(Locale.US));
+            for (String s : config.visibleCustomRodNames) {
+                String k = s.toLowerCase(Locale.US);
+                if (validKeys.contains(k)) selected.add(k);
+            }
         }
 
         LinearLayout container = new LinearLayout(this);
@@ -730,49 +799,68 @@ public final class MainActivity extends Activity {
 
         TextView noneBtn = makeActionButton("Default Only", "#475569");
         TextView allBtn = makeActionButton("Show All (" + customUiRods.size() + ")", "#0284C7");
-        quickBtns.addView(noneBtn, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        quickBtns.addView(noneBtn, new LinearLayout.LayoutParams(0, dp(38), 1f));
         quickBtns.addView(new View(this), new LinearLayout.LayoutParams(dp(8), dp(1)));
-        quickBtns.addView(allBtn, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        quickBtns.addView(allBtn, new LinearLayout.LayoutParams(0, dp(38), 1f));
         container.addView(quickBtns);
+
+        // Dynamic scroll height adapts cleanly to landscape & IME keyboard without clipping Apply/Cancel!
+        int dispH = getResources().getDisplayMetrics().heightPixels;
+        int scrollH = Math.max(dp(140), Math.min(dp(280), Math.round(dispH * 0.36f)));
 
         ScrollView listScroll = new ScrollView(this);
         LinearLayout listBox = new LinearLayout(this);
         listBox.setOrientation(LinearLayout.VERTICAL);
-        listScroll.addView(listBox);
-        container.addView(listScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320)));
 
-        Runnable rebuildList = () -> {
-            listBox.removeAllViews();
+        // Pre-build CheckBoxes once and filter via View.VISIBLE/GONE (zero churn per keystroke!)
+        final List<CheckBox> boxes = new ArrayList<>(customUiRods.size());
+        final List<String> lowerNames = new ArrayList<>(customUiRods.size());
+        final boolean[] syncingChecks = new boolean[]{false};
+
+        for (RodProfile rod : customUiRods) {
+            String key = rod.name.toLowerCase(Locale.US);
+            CheckBox cb = new CheckBox(this);
+            cb.setText(rod.name);
+            cb.setTextColor(Color.parseColor("#F8FAFC"));
+            cb.setChecked(selected.contains(key));
+            cb.setOnCheckedChangeListener((btn, isChecked) -> {
+                if (syncingChecks[0]) return;
+                if (isChecked) selected.add(key);
+                else selected.remove(key);
+            });
+            listBox.addView(cb);
+            boxes.add(cb);
+            lowerNames.add(key);
+        }
+
+        listScroll.addView(listBox);
+        container.addView(listScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollH));
+
+        Runnable applyFilter = () -> {
             String q = search.getText().toString().trim().toLowerCase(Locale.US);
-            for (RodProfile rod : customUiRods) {
-                if (!q.isEmpty() && !rod.name.toLowerCase(Locale.US).contains(q)) continue;
-                CheckBox cb = new CheckBox(this);
-                cb.setText(rod.name);
-                cb.setTextColor(Color.parseColor("#F8FAFC"));
-                cb.setChecked(selected.contains(rod.name.toLowerCase(Locale.US)));
-                cb.setOnCheckedChangeListener((btn, isChecked) -> {
-                    String key = rod.name.toLowerCase(Locale.US);
-                    if (isChecked) selected.add(key);
-                    else selected.remove(key);
-                });
-                listBox.addView(cb);
+            for (int i = 0; i < boxes.size(); i++) {
+                boolean match = q.isEmpty() || lowerNames.get(i).contains(q);
+                boxes.get(i).setVisibility(match ? View.VISIBLE : View.GONE);
             }
         };
 
         noneBtn.setOnClickListener(v -> {
             selected.clear();
-            rebuildList.run();
+            syncingChecks[0] = true;
+            for (CheckBox cb : boxes) cb.setChecked(false);
+            syncingChecks[0] = false;
         });
         allBtn.setOnClickListener(v -> {
-            for (RodProfile r : customUiRods) selected.add(r.name.toLowerCase(Locale.US));
-            rebuildList.run();
+            selected.addAll(validKeys);
+            syncingChecks[0] = true;
+            for (CheckBox cb : boxes) cb.setChecked(true);
+            syncingChecks[0] = false;
         });
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { rebuildList.run(); }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { applyFilter.run(); }
             @Override public void afterTextChanged(Editable s) {}
         });
-        rebuildList.run();
 
         AlertDialog dlg = darkDialogBuilder()
                 .setTitle("Choose Custom UI Rods")
@@ -841,13 +929,26 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("Save", (d, w) -> {
                     String newName = nameEt.getText().toString().trim();
                     if (newName.isEmpty()) newName = active.name;
+
+                    String tgtRaw = tgtEt.getText().toString();
+                    String b1Raw = b1Et.getText().toString();
+                    String b2Raw = b2Et.getText().toString();
+                    String b3Raw = b3Et.getText().toString();
+                    String trkRaw = trkEt.getText().toString();
+
+                    boolean hadInvalidHex = !RodProfile.isValidHex(tgtRaw, false)
+                            || !RodProfile.isValidHex(b1Raw, false)
+                            || !RodProfile.isValidHex(b2Raw, true)
+                            || !RodProfile.isValidHex(b3Raw, true)
+                            || !RodProfile.isValidHex(trkRaw, true);
+
                     RodProfile edited = active.copy();
                     edited.name = newName;
-                    edited.targetLineColor = RodProfile.parseHex(tgtEt.getText().toString(), active.targetLineColor);
-                    edited.boxColor1 = RodProfile.parseHex(b1Et.getText().toString(), active.boxColor1);
-                    edited.boxColor2 = RodProfile.parseOptionalHex(b2Et.getText().toString(), active.boxColor2);
-                    edited.boxColor3 = RodProfile.parseOptionalHex(b3Et.getText().toString(), active.boxColor3);
-                    edited.trackColor = RodProfile.parseOptionalHex(trkEt.getText().toString(), active.trackColor);
+                    edited.targetLineColor = RodProfile.parseHex(tgtRaw, active.targetLineColor);
+                    edited.boxColor1 = RodProfile.parseHex(b1Raw, active.boxColor1);
+                    edited.boxColor2 = RodProfile.parseOptionalHex(b2Raw, active.boxColor2);
+                    edited.boxColor3 = RodProfile.parseOptionalHex(b3Raw, active.boxColor3);
+                    edited.trackColor = RodProfile.parseOptionalHex(trkRaw, active.trackColor);
                     edited.targetLineTolerance = parseIntClamped(tTolEt.getText().toString(), active.targetLineTolerance, 0, 45);
                     edited.boxColorTolerance = parseIntClamped(bTolEt.getText().toString(), active.boxColorTolerance, 0, 45);
                     edited.adaptiveDimming = dimCb.isChecked();
@@ -855,11 +956,19 @@ public final class MainActivity extends Activity {
                     edited.isUserCreated = !isBuiltInName(newName);
                     edited.hasCustomUi = !RodProfile.DEFAULT_UI_NAME.equalsIgnoreCase(newName);
 
+                    // If renaming an existing user-created [Mine] rod, remove the old name instead of duplicating!
+                    if (active.isUserCreated && !isBuiltInName(active.name)
+                            && !newName.equalsIgnoreCase(active.name)) {
+                        removeCustomRodByName(active.name);
+                    }
                     upsertCustomRod(edited);
                     config.selectedRodName = edited.name;
                     config.ensureCustomUiRodVisible(edited);
                     saveConfig();
                     refreshUi();
+                    if (hadInvalidHex) {
+                        Toast.makeText(this, "Invalid hex color skipped — kept previous value.", Toast.LENGTH_LONG).show();
+                    }
                 })
                 .setNegativeButton("Cancel", null);
 
@@ -914,7 +1023,19 @@ public final class MainActivity extends Activity {
     }
 
     private void saveConfig() {
-        FischPrefs.saveConfig(this, config);
+        // Merge latest saved overlay geometry before writing so pill drags/calibration are NEVER clobbered!
+        MacroConfig latest = FischPrefs.loadConfig(this);
+        config.fishArea = latest.fishArea;
+        config.holdPin = latest.holdPin;
+        config.rodPin = latest.rodPin;
+        config.pillTopLeft = latest.pillTopLeft;
+
+        savingOwnConfig = true;
+        try {
+            FischPrefs.saveConfig(this, config);
+        } finally {
+            savingOwnConfig = false;
+        }
     }
 
     private void openAccessibilitySettings() {
@@ -929,7 +1050,11 @@ public final class MainActivity extends Activity {
         try {
             startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
         } catch (Throwable ex) {
-            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+            } catch (Throwable ex2) {
+                Toast.makeText(this, "Open Android Settings -> Apps -> Special access -> Display over other apps.", Toast.LENGTH_LONG).show();
+            }
         }
     }
 
@@ -939,7 +1064,8 @@ public final class MainActivity extends Activity {
                 Toast.makeText(this, "Notifications already allowed.", Toast.LENGTH_SHORT).show();
                 return;
             }
-            if (notifPermissionAsked && !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+            if (FischPrefs.wasNotifPermissionAsked(this)
+                    && !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
                 try {
                     Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
                     i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
@@ -947,7 +1073,7 @@ public final class MainActivity extends Activity {
                     return;
                 } catch (Throwable ignored) {}
             }
-            notifPermissionAsked = true;
+            FischPrefs.markNotifPermissionAsked(this);
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF_PERM);
         }
     }
@@ -1069,7 +1195,7 @@ public final class MainActivity extends Activity {
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             tv.setGravity(Gravity.CENTER);
             tv.setSingleLine(true);
-            tv.setPadding(dp(6), dp(9), dp(6), dp(9));
+            tv.setPadding(dp(6), dp(10), dp(6), dp(10));
             tv.setBackground(roundedStrokeBg("#0F172A", "#334155", 9));
             tv.setOnClickListener(v -> onPick.accept(idx));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);

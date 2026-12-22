@@ -62,8 +62,14 @@ public final class RodCatalogLoader {
             for (RodProfile b : builtIns) {
                 if (b == null || b.name == null || b.name.trim().isEmpty()) continue;
                 RodProfile copy = b.copy();
-                byName.put(copy.name.toLowerCase(Locale.US), merged.size());
-                merged.add(copy);
+                String key = copy.name.toLowerCase(Locale.US);
+                Integer idx = byName.get(key);
+                if (idx != null) {
+                    merged.set(idx, copy);
+                } else {
+                    byName.put(key, merged.size());
+                    merged.add(copy);
+                }
             }
         }
 
@@ -104,25 +110,17 @@ public final class RodCatalogLoader {
         if (name.trim().isEmpty()) return null;
         RodProfile p = new RodProfile();
         p.name = name.trim();
-        p.category = str(m.get("Category"), "Custom UI Rod");
-        p.controlStat = dbl(m.get("ControlStat"), 0.0);
         p.hasCustomUi = bool(m.get("HasCustomUi"), !RodProfile.DEFAULT_UI_NAME.equalsIgnoreCase(p.name));
-        p.hasWikiColors = bool(m.get("HasWikiColors"), true);
-        p.description = str(m.get("Description"), "");
 
-        p.trackColor = intVal(m.get("TrackColor"), RodProfile.parseHex(str(m.get("TrackHex"), ""), 0x26282E));
+        p.trackColor = intVal(m.get("TrackColor"), RodProfile.parseOptionalHex(str(m.get("TrackHex"), ""), 0x26282E));
         p.targetLineColor = intVal(m.get("TargetLineColor"), RodProfile.parseHex(str(m.get("TargetLineHex"), ""), 0x434B5B));
         p.boxColor1 = intVal(m.get("BoxColor1"), RodProfile.parseHex(str(m.get("BoxColor1Hex"), ""), 0xF1F1F1));
-        p.boxColor2 = intVal(m.get("BoxColor2"), RodProfile.parseHex(str(m.get("BoxColor2Hex"), ""), 0));
-        p.boxColor3 = intVal(m.get("BoxColor3"), RodProfile.parseHex(str(m.get("BoxColor3Hex"), ""), 0));
-        p.arrowColor = intVal(m.get("ArrowColor"), 0);
+        p.boxColor2 = intVal(m.get("BoxColor2"), RodProfile.parseOptionalHex(str(m.get("BoxColor2Hex"), ""), 0));
+        p.boxColor3 = intVal(m.get("BoxColor3"), RodProfile.parseOptionalHex(str(m.get("BoxColor3Hex"), ""), 0));
 
         p.targetLineTolerance = TrackingModels.clampI(intVal(m.get("TargetLineTolerance"), 14), 0, 45);
         p.boxColorTolerance = TrackingModels.clampI(intVal(m.get("BoxColorTolerance"), 14), 0, 45);
-        p.arrowTolerance = TrackingModels.clampI(intVal(m.get("ArrowTolerance"), 8), 0, 45);
-        p.detectionFps = TrackingModels.clampI(intVal(m.get("DetectionFps"), 60), 15, 144);
         p.adaptiveDimming = bool(m.get("AdaptiveDimming"), true);
-        p.skipShake = bool(m.get("SkipShake"), false);
         p.useContrastFallback = bool(m.get("UseContrastFallback"), false);
         p.isUserCreated = bool(m.get("IsUserCreated"), false);
         return p;
@@ -139,23 +137,15 @@ public final class RodCatalogLoader {
                 first = false;
                 sb.append('{');
                 kvStr(sb, "Name", r.name, true);
-                kvStr(sb, "Category", r.category, false);
-                kvNum(sb, "ControlStat", r.controlStat);
                 kvBool(sb, "HasCustomUi", r.hasCustomUi);
-                kvBool(sb, "HasWikiColors", r.hasWikiColors);
-                kvStr(sb, "Description", r.description, false);
                 kvInt(sb, "TrackColor", r.trackColor);
                 kvInt(sb, "TargetLineColor", r.targetLineColor);
                 kvInt(sb, "BoxColor1", r.boxColor1);
                 kvInt(sb, "BoxColor2", r.boxColor2);
                 kvInt(sb, "BoxColor3", r.boxColor3);
-                kvInt(sb, "ArrowColor", r.arrowColor);
                 kvInt(sb, "TargetLineTolerance", r.targetLineTolerance);
                 kvInt(sb, "BoxColorTolerance", r.boxColorTolerance);
-                kvInt(sb, "ArrowTolerance", r.arrowTolerance);
-                kvInt(sb, "DetectionFps", r.detectionFps);
                 kvBool(sb, "AdaptiveDimming", r.adaptiveDimming);
-                kvBool(sb, "SkipShake", r.skipShake);
                 kvBool(sb, "UseContrastFallback", r.useContrastFallback);
                 kvBool(sb, "IsUserCreated", r.isUserCreated);
                 sb.append('}');
@@ -186,10 +176,6 @@ public final class RodCatalogLoader {
 
     private static void kvInt(StringBuilder sb, String k, int v) {
         sb.append(",\"").append(k).append("\":").append(v);
-    }
-
-    private static void kvNum(StringBuilder sb, String k, double v) {
-        sb.append(",\"").append(k).append("\":").append(Double.isFinite(v) ? v : 0.0);
     }
 
     private static void kvBool(StringBuilder sb, String k, boolean v) {
@@ -226,11 +212,6 @@ public final class RodCatalogLoader {
 
     private static int intVal(Object o, int fallback) {
         if (o instanceof Number) return ((Number) o).intValue();
-        return fallback;
-    }
-
-    private static double dbl(Object o, double fallback) {
-        if (o instanceof Number) return ((Number) o).doubleValue();
         return fallback;
     }
 
@@ -351,7 +332,10 @@ public final class RodCatalogLoader {
             }
             String token = s.substring(start, pos);
             try {
-                if (isFloat) return Double.parseDouble(token);
+                if (isFloat) {
+                    double dv = Double.parseDouble(token);
+                    return Double.isFinite(dv) ? dv : 0.0;
+                }
                 long lv = Long.parseLong(token);
                 if (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) return (int) lv;
                 return lv;

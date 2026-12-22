@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.DashPathEffect;
+import android.graphics.Insets;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.RectF;
@@ -16,6 +17,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -27,12 +29,11 @@ import id.romulti.fisch.core.TrackingModels;
 
 /**
  * Fullscreen physical-display-aligned visual calibration overlay for Roblox Mobile landscape:
- *  - Uses LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS + setFitInsetsTypes(0) + Gravity.LEFT + getLocationOnScreen()
- *    so coordinates match MediaProjection ImageReader & AccessibilityService 1:1 even on punch-hole/notch phones.
- *  - Red draggable + 4-corner-resizable Fish Box (matching Fisch minigame bar)
- *  - Green HOLD pin (warns loudly in amber if dragged onto Joystick/Hotbar/Jump/Chatbox/Pill)
- *  - Amber ROD pin (aligned over Hotbar Slot 1 for Rod Safeguard)
- *  - Top action bar: Save & Lock | Reset | Cancel (and Back key cancels cleanly)
+ *  - Supports non-blocking Launcher Chip mode (showLauncherChip()) when launched from MainActivity
+ *    so the user can freely switch to Roblox before expanding the fullscreen alignment editor.
+ *  - Nearest-corner hit-testing ensures bottom-left / bottom-right corners remain grabbable at thin box heights.
+ *  - WindowInsets-aware stacked top action bar (>=42dp buttons) fits cleanly in both Portrait & Landscape.
+ *  - Draws all 5 protected HUD zones (Joystick, Hotbar, Jump, Chatbox, Floating Pill).
  */
 public final class CalibrationOverlay {
 
@@ -48,25 +49,33 @@ public final class CalibrationOverlay {
     private FrameLayout rootLayout;
     private CalibrationCanvasView canvasView;
     private TextView warningBanner;
+    private LinearLayout launcherChipView;
     private MacroConfig workingConfig;
     private boolean resetTapped;
-    private boolean showing;
+    private boolean showingFullscreen;
+    private boolean showingChip;
 
-    public CalibrationOverlay(Context ctx, Listener listener) {
-        this.ctx = ctx.getApplicationContext();
+    public CalibrationOverlay(Context baseCtx, Listener listener) {
+        this.ctx = FischTouchService.createOverlayContext(baseCtx);
         this.wm = (WindowManager) this.ctx.getSystemService(Context.WINDOW_SERVICE);
         this.listener = listener;
     }
 
-    public boolean isShowing() {
-        return showing;
+    /** Shows a small non-blocking launcher chip so the user can switch to Roblox first, then tap to align. */
+    public void showLauncherChip() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            showChipOnMain();
+        } else {
+            mainHandler.post(this::showChipOnMain);
+        }
     }
 
+    /** Shows the fullscreen alignment editor immediately (used when invoked from the floating pill inside Roblox). */
     public void show() {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            showOnMain();
+            showFullscreenOnMain();
         } else {
-            mainHandler.post(this::showOnMain);
+            mainHandler.post(this::showFullscreenOnMain);
         }
     }
 
@@ -80,14 +89,71 @@ public final class CalibrationOverlay {
 
     public void onDisplayChanged() {
         mainHandler.post(() -> {
-            if (showing && canvasView != null) {
+            if (showingFullscreen && canvasView != null) {
                 canvasView.invalidate();
             }
         });
     }
 
-    private void showOnMain() {
-        if (showing || wm == null) return;
+    private void showChipOnMain() {
+        if (showingFullscreen || showingChip || wm == null) return;
+
+        launcherChipView = new LinearLayout(ctx);
+        launcherChipView.setOrientation(LinearLayout.HORIZONTAL);
+        launcherChipView.setGravity(Gravity.CENTER_VERTICAL);
+        launcherChipView.setPadding(dp(12), dp(8), dp(10), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.argb(240, 15, 23, 42));
+        bg.setCornerRadius(dp(18));
+        bg.setStroke(dp(2), Color.parseColor("#38BDF8"));
+        launcherChipView.setBackground(bg);
+
+        TextView openBtn = makeButton("Tap in Roblox to Align Box", Color.parseColor("#1D4ED8"));
+        openBtn.setOnClickListener(v -> {
+            removeChipOnMain();
+            showFullscreenOnMain();
+        });
+        launcherChipView.addView(openBtn);
+
+        TextView closeBtn = makeButton("×", Color.parseColor("#475569"));
+        closeBtn.setOnClickListener(v -> dismissOnMain(false));
+        launcherChipView.addView(closeBtn, btnLp(dp(6)));
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+        );
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        lp.y = dp(48);
+
+        try {
+            wm.addView(launcherChipView, lp);
+            showingChip = true;
+        } catch (Throwable ignored) {
+            showingChip = false;
+            launcherChipView = null;
+            if (listener != null) listener.onCalibrationClosed(false);
+        }
+    }
+
+    private void removeChipOnMain() {
+        if (showingChip && launcherChipView != null && wm != null) {
+            try {
+                wm.removeView(launcherChipView);
+            } catch (Throwable ignored) {}
+        }
+        showingChip = false;
+        launcherChipView = null;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void showFullscreenOnMain() {
+        removeChipOnMain();
+        if (showingFullscreen || wm == null) return;
         workingConfig = FischPrefs.loadConfig(ctx);
         resetTapped = false;
 
@@ -109,18 +175,33 @@ public final class CalibrationOverlay {
         rootLayout.addView(canvasView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Top control bar (padded away from top cutout/status bar)
+        // Inset-aware stacked top bar so controls fit comfortably in both 360dp Portrait & Landscape
         LinearLayout topWrap = new LinearLayout(ctx);
         topWrap.setOrientation(LinearLayout.VERTICAL);
         topWrap.setGravity(Gravity.CENTER_HORIZONTAL);
-        topWrap.setPadding(dp(24), dp(14), dp(24), dp(6));
+        topWrap.setPadding(dp(16), dp(28), dp(16), dp(6));
+        topWrap.setOnApplyWindowInsetsListener((v, insets) -> {
+            int padL = dp(16), padT = dp(12), padR = dp(16);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                padL += bars.left;
+                padT += bars.top;
+                padR += bars.right;
+            } else {
+                padL += insets.getSystemWindowInsetLeft();
+                padT += Math.max(dp(16), insets.getSystemWindowInsetTop());
+                padR += insets.getSystemWindowInsetRight();
+            }
+            v.setPadding(padL, padT, padR, dp(6));
+            return insets;
+        });
 
         LinearLayout bar = new LinearLayout(ctx);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(10), dp(6), dp(10), dp(6));
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setGravity(Gravity.CENTER_HORIZONTAL);
+        bar.setPadding(dp(12), dp(8), dp(12), dp(8));
         GradientDrawable barBg = new GradientDrawable();
-        barBg.setColor(Color.argb(238, 15, 23, 42));
+        barBg.setColor(Color.argb(240, 15, 23, 42));
         barBg.setCornerRadius(dp(14));
         barBg.setStroke(dp(1), Color.parseColor("#38BDF8"));
         bar.setBackground(barBg);
@@ -129,13 +210,17 @@ public final class CalibrationOverlay {
         title.setText("Align Red Box on Fishing Bar & Drag Pins");
         title.setTextColor(Color.parseColor("#F8FAFC"));
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        title.setPadding(dp(4), 0, dp(10), 0);
+        title.setGravity(Gravity.CENTER);
+        title.setPadding(dp(4), 0, dp(4), dp(6));
         bar.addView(title);
+
+        LinearLayout btnRow = new LinearLayout(ctx);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.CENTER);
 
         TextView saveBtn = makeButton("Save & Lock", Color.parseColor("#16A34A"));
         saveBtn.setOnClickListener(v -> {
             workingConfig.sanitize();
-            // Only overwrite calibration geometry (preserves live MainActivity toggles & pill drags)
             FischPrefs.saveCalibrationGeometry(
                     ctx,
                     workingConfig.fishArea,
@@ -145,7 +230,7 @@ public final class CalibrationOverlay {
             );
             dismissOnMain(true);
         });
-        bar.addView(saveBtn, btnLp(dp(6)));
+        btnRow.addView(saveBtn);
 
         TextView resetBtn = makeButton("Reset", Color.parseColor("#D97706"));
         resetBtn.setOnClickListener(v -> {
@@ -154,21 +239,22 @@ public final class CalibrationOverlay {
             canvasView.invalidate();
             updateWarningBanner();
         });
-        bar.addView(resetBtn, btnLp(dp(6)));
+        btnRow.addView(resetBtn, btnLp(dp(8)));
 
         TextView cancelBtn = makeButton("Cancel", Color.parseColor("#475569"));
         cancelBtn.setOnClickListener(v -> dismissOnMain(false));
-        bar.addView(cancelBtn, btnLp(dp(6)));
+        btnRow.addView(cancelBtn, btnLp(dp(8)));
 
+        bar.addView(btnRow);
         topWrap.addView(bar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         warningBanner = new TextView(ctx);
         warningBanner.setTextColor(Color.parseColor("#FEF3C7"));
         warningBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        warningBanner.setPadding(dp(10), dp(4), dp(10), dp(4));
+        warningBanner.setPadding(dp(10), dp(5), dp(10), dp(5));
         GradientDrawable warnBg = new GradientDrawable();
-        warnBg.setColor(Color.argb(230, 180, 83, 9));
+        warnBg.setColor(Color.argb(235, 180, 83, 9));
         warnBg.setCornerRadius(dp(10));
         warningBanner.setBackground(warnBg);
         warningBanner.setVisibility(View.GONE);
@@ -199,11 +285,11 @@ public final class CalibrationOverlay {
 
         try {
             wm.addView(rootLayout, lp);
-            showing = true;
+            showingFullscreen = true;
             rootLayout.requestFocus();
             updateWarningBanner();
         } catch (Throwable ignored) {
-            showing = false;
+            showingFullscreen = false;
             rootLayout = null;
             canvasView = null;
             warningBanner = null;
@@ -213,7 +299,8 @@ public final class CalibrationOverlay {
 
     private void updateWarningBanner() {
         if (warningBanner == null || workingConfig == null) return;
-        String zone = HudSafeZones.describeProtectedHudZone(workingConfig.holdPin.x, workingConfig.holdPin.y);
+        String zone = HudSafeZones.describeProtectedHudZone(
+                workingConfig.holdPin.x, workingConfig.holdPin.y, workingConfig.pillTopLeft);
         if (zone != null) {
             warningBanner.setText("Warning: HOLD pin overlaps " + zone + " — move to open sky/water!");
             warningBanner.setVisibility(View.VISIBLE);
@@ -223,26 +310,29 @@ public final class CalibrationOverlay {
     }
 
     private void dismissOnMain(boolean saved) {
-        if (!showing) return;
-        if (rootLayout != null && wm != null) {
+        boolean wasVisible = showingFullscreen || showingChip;
+        removeChipOnMain();
+        if (showingFullscreen && rootLayout != null && wm != null) {
             try {
                 wm.removeView(rootLayout);
             } catch (Throwable ignored) {}
         }
-        showing = false;
+        showingFullscreen = false;
         rootLayout = null;
         canvasView = null;
         warningBanner = null;
-        if (listener != null) listener.onCalibrationClosed(saved);
+        if (wasVisible && listener != null) listener.onCalibrationClosed(saved);
     }
 
     private TextView makeButton(String text, int bgColor) {
         TextView tv = new TextView(ctx);
         tv.setText(text);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(12), dp(6), dp(12), dp(6));
+        tv.setMinHeight(dp(42));
+        tv.setMinWidth(dp(44));
+        tv.setPadding(dp(14), dp(8), dp(14), dp(8));
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(bgColor);
         gd.setCornerRadius(dp(10));
@@ -342,13 +432,18 @@ public final class CalibrationOverlay {
             int w = Math.max(200, disp[0]);
             int h = Math.max(200, disp[1]);
 
-            // 1. Subtle dashed hints of the 4 Roblox Mobile HUD zones to avoid for HOLD pin
+            // 1. All 5 protected HUD zones (including actual Floating Pill spot)
             drawSafeZoneHint(canvas, 0.0f, 0.56f, 0.24f, 1.0f, "Joystick", w, h);
             drawSafeZoneHint(canvas, 0.22f, 0.84f, 0.78f, 1.0f, "Hotbar", w, h);
             drawSafeZoneHint(canvas, 0.76f, 0.54f, 1.0f, 1.0f, "Jump", w, h);
             drawSafeZoneHint(canvas, 0.0f, 0.0f, 0.36f, 0.42f, "Chatbox", w, h);
+            float px0 = Math.max(0.0f, cfg.pillTopLeft.x);
+            float px1 = Math.min(1.0f, px0 + 0.26f);
+            float py0 = Math.max(0.0f, cfg.pillTopLeft.y);
+            float py1 = Math.min(HudSafeZones.PILL_MAX_BOTTOM_NORM, py0 + 0.12f);
+            drawSafeZoneHint(canvas, px0, py0, px1, py1, "Pill", w, h);
 
-            // 2. Red Fish Box + 4 corner handles (mapped via full physical display!)
+            // 2. Red Fish Box + 4 corner handles
             float bx = toLocalX(cfg.fishArea.left, w);
             float by = toLocalY(cfg.fishArea.top, h);
             float bw = cfg.fishArea.width * w;
@@ -371,8 +466,8 @@ public final class CalibrationOverlay {
             canvas.drawRoundRect(tmpRect, 6f * density, 6f * density, labelBg);
             canvas.drawText(boxInfo, bx + bw * 0.5f, ly, pinText);
 
-            // 3. HOLD Pin (green when safe, amber when inside protected HUD zone)
-            boolean holdUnsafe = HudSafeZones.isInProtectedHudZone(cfg.holdPin.x, cfg.holdPin.y);
+            // 3. HOLD Pin (green when safe, amber when inside any protected HUD zone)
+            boolean holdUnsafe = HudSafeZones.isInProtectedHudZone(cfg.holdPin.x, cfg.holdPin.y, cfg.pillTopLeft);
             drawPin(canvas, toLocalX(cfg.holdPin.x, w), toLocalY(cfg.holdPin.y, h), "HOLD",
                     holdUnsafe ? Color.parseColor("#F59E0B") : Color.parseColor("#22C55E"));
 
@@ -445,11 +540,20 @@ public final class CalibrationOverlay {
             float by = cfg.fishArea.top * h;
             float br = bx + cfg.fishArea.width * w;
             float bb = by + cfg.fishArea.height * h;
+
+            // Pick NEAREST corner within cornerHitR so BL/BR remain grabbable even when box height < cornerHitR!
             float cornerHitR = 28f * density;
-            if (dist(rawX, rawY, bx, by) <= cornerHitR) return MODE_BOX_TL;
-            if (dist(rawX, rawY, br, by) <= cornerHitR) return MODE_BOX_TR;
-            if (dist(rawX, rawY, bx, bb) <= cornerHitR) return MODE_BOX_BL;
-            if (dist(rawX, rawY, br, bb) <= cornerHitR) return MODE_BOX_BR;
+            int bestCorner = MODE_NONE;
+            float bestDist = cornerHitR;
+            float dTL = dist(rawX, rawY, bx, by);
+            if (dTL <= bestDist) { bestDist = dTL; bestCorner = MODE_BOX_TL; }
+            float dTR = dist(rawX, rawY, br, by);
+            if (dTR <= bestDist) { bestDist = dTR; bestCorner = MODE_BOX_TR; }
+            float dBL = dist(rawX, rawY, bx, bb);
+            if (dBL <= bestDist) { bestDist = dBL; bestCorner = MODE_BOX_BL; }
+            float dBR = dist(rawX, rawY, br, bb);
+            if (dBR <= bestDist) { bestCorner = MODE_BOX_BR; }
+            if (bestCorner != MODE_NONE) return bestCorner;
 
             float pad = 12f * density;
             if (rawX >= bx - pad && rawX <= br + pad && rawY >= by - pad && rawY <= bb + pad) return MODE_BOX_MOVE;

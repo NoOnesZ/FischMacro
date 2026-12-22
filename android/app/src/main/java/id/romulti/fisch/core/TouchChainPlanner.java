@@ -6,10 +6,12 @@ package id.romulti.fisch.core;
  *
  * Key Android API 26+ invariants enforced:
  *  1. Immutable (activeHoldX, activeHoldY) snapped at START_HOLD so continueStroke start == previous end.
- *  2. Short hold slices (default 40ms) keep average release latency ~20ms while keeping unbroken ACTION_DOWN.
- *  3. Splits any hold approaching 50,000ms safely under Android's 60,000ms max gesture duration cap.
- *  4. On OS/user gesture cancellation, immediately drops active chain and yields for 450ms.
- *  5. Watchdog resets stuck inFlight (>1500ms) so OEM Accessibility hiccups never wedge the loop.
+ *  2. Short hold slices (default 30ms) keep average release latency ~15-20ms with unbroken ACTION_DOWN.
+ *  3. Splits any hold approaching 50,000ms safely under Android's 60,000ms max gesture duration cap,
+ *     and dispatches any pending TAP cleanly if requested during a split END_HOLD.
+ *  4. On OS/user gesture cancellation, immediately drops active chain + desiredHold and yields 450ms.
+ *  5. Watchdog resets stuck inFlight (>1500ms) and reports reset via consumeHungReset() so callers
+ *     always bump callback generation IDs even when immediately restarting a hold.
  */
 public final class TouchChainPlanner {
     public static final long MAX_CONTINUOUS_CHAIN_MS = 50_000L;
@@ -47,6 +49,7 @@ public final class TouchChainPlanner {
     private boolean chainOpen;
     private boolean inFlight;
     private boolean restartAfterSplit;
+    private boolean lastWatchdogResetHung;
     private float activeX;
     private float activeY;
     private long chainStartMs;
@@ -70,12 +73,11 @@ public final class TouchChainPlanner {
         return nowMs < cooldownUntilMs;
     }
 
-    public float getActiveHoldX() {
-        return activeX;
-    }
-
-    public float getActiveHoldY() {
-        return activeY;
+    /** Returns true once if the most recent onWatchdogTick() broke a hung >=1500ms gesture. */
+    public boolean consumeHungReset() {
+        boolean v = lastWatchdogResetHung;
+        lastWatchdogResetHung = false;
+        return v;
     }
 
     public void resetAll() {
@@ -83,6 +85,7 @@ public final class TouchChainPlanner {
         chainOpen = false;
         inFlight = false;
         restartAfterSplit = false;
+        lastWatchdogResetHung = false;
         hasPendingTap = false;
         chainStartMs = 0L;
         lastDispatchMs = 0L;
@@ -104,7 +107,7 @@ public final class TouchChainPlanner {
         pendingTapX = tapX;
         pendingTapY = tapY;
         pendingTapDurationMs = Math.max(20L, Math.min(200L, durationMs));
-        return pollNextCommand(activeX, activeY, 40L, nowMs);
+        return pollNextCommand(activeX, activeY, 30L, nowMs);
     }
 
     public DispatchCommand onGestureCompleted(float latestHoldX, float latestHoldY, long sliceMs, long nowMs) {
@@ -112,10 +115,7 @@ public final class TouchChainPlanner {
         if (restartAfterSplit) {
             restartAfterSplit = false;
             chainOpen = false;
-            if (desiredHold && nowMs >= cooldownUntilMs) {
-                return beginNewHold(latestHoldX, latestHoldY, sliceMs, nowMs);
-            }
-            return DispatchCommand.NOOP;
+            return pollNextCommand(latestHoldX, latestHoldY, sliceMs, nowMs);
         }
         if (chainOpen) {
             return advanceOpenChain(sliceMs, nowMs);
@@ -133,10 +133,12 @@ public final class TouchChainPlanner {
     }
 
     public DispatchCommand onWatchdogTick(float latestHoldX, float latestHoldY, long sliceMs, long nowMs) {
+        lastWatchdogResetHung = false;
         if (inFlight && (nowMs - lastDispatchMs) >= IN_FLIGHT_WATCHDOG_MS) {
             inFlight = false;
             chainOpen = false;
             restartAfterSplit = false;
+            lastWatchdogResetHung = true;
         }
         return pollNextCommand(latestHoldX, latestHoldY, sliceMs, nowMs);
     }
@@ -174,7 +176,6 @@ public final class TouchChainPlanner {
     private DispatchCommand advanceOpenChain(long sliceMs, long nowMs) {
         long clampedSlice = Math.max(25L, Math.min(80L, sliceMs));
         if (!desiredHold || nowMs < cooldownUntilMs) {
-            // Terminal release stroke lifts the finger cleanly (ACTION_UP)
             chainOpen = false;
             inFlight = true;
             restartAfterSplit = false;
@@ -182,7 +183,6 @@ public final class TouchChainPlanner {
             return new DispatchCommand(ActionType.END_HOLD, activeX, activeY, RELEASE_TAIL_MS, false);
         }
         if ((nowMs - chainStartMs) >= MAX_CONTINUOUS_CHAIN_MS) {
-            // Proactively finish before Android's 60s gesture cap, then immediately start a fresh chain
             inFlight = true;
             restartAfterSplit = true;
             lastDispatchMs = nowMs;

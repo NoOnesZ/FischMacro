@@ -63,12 +63,16 @@ public final class FishingLivenessGuard {
             return false;
         }
 
+        double scale = Math.max(1.0, frame.frameWidth / 776.0);
+        double hoverTol = 8.0 * scale;
+        double moveTol = 4.0 * scale;
+
         boolean centeredHoverFlip = anchored && commandingHold != anchorHold
-                && Math.abs(frame.targetLineX - frame.boxCenterX) <= 8.0;
+                && Math.abs(frame.targetLineX - frame.boxCenterX) <= hoverTol;
 
         if (!anchored || centeredHoverFlip
-                || Math.abs(frame.boxCenterX - anchorBoxX) > 4.0
-                || Math.abs(frame.targetLineX - anchorTargetX) > 4.0) {
+                || Math.abs(frame.boxCenterX - anchorBoxX) > moveTol
+                || Math.abs(frame.targetLineX - anchorTargetX) > moveTol) {
             anchored = true;
             anchorSec = nowSec;
             anchorBoxX = frame.boxCenterX;

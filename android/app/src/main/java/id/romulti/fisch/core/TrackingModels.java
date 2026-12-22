@@ -29,24 +29,6 @@ public final class TrackingModels {
             left = clampF(left, 0.0f, 1.0f - width);
             top = clampF(top, 0.0f, 1.0f - height);
         }
-
-        public int pixelX(int frameW) {
-            return Math.max(0, Math.min(frameW - 1, Math.round(left * frameW)));
-        }
-
-        public int pixelY(int frameH) {
-            return Math.max(0, Math.min(frameH - 1, Math.round(top * frameH)));
-        }
-
-        public int pixelW(int frameW) {
-            int x = pixelX(frameW);
-            return Math.max(1, Math.min(frameW - x, Math.round(width * frameW)));
-        }
-
-        public int pixelH(int frameH) {
-            int y = pixelY(frameH);
-            return Math.max(1, Math.min(frameH - y, Math.round(height * frameH)));
-        }
     }
 
     public static final class NormPoint {
@@ -65,14 +47,6 @@ public final class TrackingModels {
         public void clamp() {
             x = clampF(x, 0.01f, 0.99f);
             y = clampF(y, 0.01f, 0.99f);
-        }
-
-        public float pixelX(int displayW) {
-            return clampF(x, 0.01f, 0.99f) * displayW;
-        }
-
-        public float pixelY(int displayH) {
-            return clampF(y, 0.01f, 0.99f) * displayH;
         }
     }
 
@@ -97,8 +71,6 @@ public final class TrackingModels {
     public static final class PdControlOutput {
         public boolean shouldHold;
         public double errorPx;
-        public double pTerm;
-        public int currentHoldDwellMs;
         public String modeLabel = "Idle";
     }
 
@@ -108,7 +80,6 @@ public final class TrackingModels {
         public float tapNormX;
         public float tapNormY;
         public double cooldownSeconds;
-        public String label = "None";
     }
 
     public static float clampF(float v, float min, float max) {
