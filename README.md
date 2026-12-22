@@ -9,8 +9,10 @@ Purely external Roblox **Fisch** fishing macro for Windows x64 (WPF, `.NET Frame
 - **Kinetic-Energy Center-Lock Physics (`FishingTracker.cs`):**
   - Online asymmetric acceleration estimation (learns real rightward thrust and leftward gravity per rod and display resolution).
   - Pure box-inertia stopping curve + soft **Kinetic-Energy Speed Governor (`SpeedBrake`)** to keep the bar nimble on sudden Mythic/Exotic reversals without overshooting or slamming walls.
-  - **Perfect-Catch Edge Shield (`EdgeSave`) & Narrow-Bar Center Recovery (`NarrowRecovery`):** Projects 75ms ahead and drops artificial dwell to `0ms` when the fish threatens the bar edge, automatically recovers escaping fish outside narrow bars (`Recover` -> `Recenter`), and keeps a calm human-like cadence when centered.
-- **Dim-Proof, Aura-Proof & Slash-VFX-Proof Tracking:**
+  - **Pure `v1.0.9` PD & Perfect-Catch Edge Shield (`EdgeSave`):** Uses learned asymmetric acceleration and predictive braking without overriding your tuned `Kp`/`Kd` on narrow or boss-shrunk bars; drops artificial dwell to `0ms` when the fish moves away near the bar edge, and keeps a calm human-like cadence when centered.
+- **Off-Target Dim-Proof, Boss-Gimmick-Proof & Slash-VFX-Proof Tracking:**
+  - Keeps `Default UI` locked directly through off-target dimming down to `0.42x` brightness and bridges translucent water/biome track bleed without losing strict IDLE cold-start immunity.
+  - Handles Apex/Boss bar color overrides (cyan, green, gold, tan, purple, ice blue, and Dreadfin black), dynamic boss bar shrinks up to `-70%`, and grants a `5.5s` stagger/freeze liveness grace (Elder Mossjaw / Frostwyrm / Kraken) once active fight motion is confirmed.
   - Filters vivid foreign-hue slash VFX (Rage/Peppermint **RED**, Piercing/Trident **DARK BLUE**, Spooky **GREEN**) and bridges slash gaps up to `42px`.
   - Self-calibrating per-column median contrast box tracks semi-transparent dimmed bars and 3-slash buff halos without `ArrowFallback` teleports.
   - Full support for **Hollow Dual-Edge** bars (e.g., `Astraeus Serenade` and single-color bordered bars) plus a dedicated gradient & slash-proof tracker for **`Onirifalx`**.

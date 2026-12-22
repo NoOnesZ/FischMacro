@@ -28,9 +28,9 @@ public static class FischMacroTests
     [STAThread]
     public static int Main()
     {
-        Run("Center Lab recovers an escaping line on either side", () =>
+        Run("Pure v1.0.9 PD handles narrow & boss-shrunk bars using learned accel without NarrowRecovery override", () =>
         {
-            var cfg = new MacroConfig();
+            var cfg = new MacroConfig { Kp = 1.9, Kd = 0.34, MinSwitchIntervalMs = 48 };
             var rod = RodCatalog.CreateDefaultUiProfile();
             foreach (int sign in new[] { -1, 1 })
             {
@@ -38,54 +38,14 @@ public static class FischMacroTests
                 var f = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true,
                     BoxCenterX = 388, BoxLengthPx = 140, TargetLineX = 388 + sign * 120 };
                 var a = tracker.ComputePdControl(f, rod, cfg, 0.016, sign < 0, 1);
-                Assert(a.ModeLabel == "Recover" && a.ShouldHold == (sign > 0), "Wrong recovery direction");
-                f.BoxCenterX += sign * 45;
-                var b = tracker.ComputePdControl(f, rod, cfg, 0.04, a.ShouldHold, 1.04);
-                Assert(b.ModeLabel == "Recenter" && b.ShouldHold != a.ShouldHold, "Late braking");
+                Assert(a.ShouldHold == (sign > 0) && a.ModeLabel != "Recover" && a.ModeLabel != "Recenter",
+                    "Expected pure v1.0.9 PD direction without NarrowRecovery override, got " + a.ModeLabel);
             }
-        });
-        Run("Center Lab preserves grazing lines, wide bars, inferred edges and walls", () =>
-        {
-            var cfg = new MacroConfig();
-            var rod = RodCatalog.CreateDefaultUiProfile();
-            var f = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true,
-                BoxCenterX = 388, BoxLengthPx = 140, TargetLineX = 459 };
-            foreach (double width in new[] { 140, 195, 232, 388 })
-            {
-                f.BoxLengthPx = width;
-                f.TargetLineX = width == 140 ? 459 : 640;
-                var o = new FishingTracker().ComputePdControl(f, rod, cfg, 0.016, false, 1);
-                Assert(o.ModeLabel != "Recover" && o.ModeLabel != "Recenter", "Recovery leaked into ordinary PD");
-            }
-            f.BoxLengthPx = 140;
-            f.TrackingMode = "DualEdgeInferred";
-            var inferred = new FishingTracker().ComputePdControl(f, rod, cfg, 0.016, false, 1);
-            Assert(inferred.ModeLabel != "Recover", "Inferred geometry triggered recovery");
-            f.TrackingMode = "ColorCluster";
-            f.TargetLineX = 5;
-            var wall = new FishingTracker().ComputePdControl(f, rod, cfg, 0.016, true, 1);
-            Assert(wall.ModeLabel == "BoundaryLeft" && !wall.ShouldHold, "Recovery replaced wall handling");
-        });
-        Run("Center Lab clears assistance on capture gap, missing frame and catch reset", () =>
-        {
-            foreach (string reason in new[] { "gap", "missing", "catch", "settled" })
-            {
-                var cfg = new MacroConfig();
-                var rod = RodCatalog.CreateDefaultUiProfile();
-                var tracker = new FishingTracker();
-                var f = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true,
-                    BoxCenterX = 388, BoxLengthPx = 140, TargetLineX = 510 };
-                bool hold = tracker.ComputePdControl(f, rod, cfg, 0.016, false, 1).ShouldHold;
-                f.TargetLineX = 388;
-                if (reason == "catch") tracker.ResetCatchState();
-                if (reason == "missing") tracker.ComputePdControl(null, rod, cfg, 0.016, hold, 1.016);
-                if (reason == "settled")
-                    for (int n = 1; n < 14; n++)
-                        hold = tracker.ComputePdControl(f, rod, cfg, 0.03, hold, 1 + n * 0.03).ShouldHold;
-                double now = reason == "settled" ? 1.42 : reason == "gap" ? 1.2 : 1.032;
-                var o = tracker.ComputePdControl(f, rod, cfg, 0.03, hold, now);
-                Assert(!o.ModeLabel.StartsWith("Rec"), "Lingering assistance after " + reason);
-            }
+            var wallTr = new FishingTracker();
+            var fWall = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true,
+                BoxCenterX = 120, BoxLengthPx = 140, TargetLineX = 5 };
+            var wall = wallTr.ComputePdControl(fWall, rod, cfg, 0.016, true, 1);
+            Assert(wall.ModeLabel == "BoundaryLeft" && !wall.ShouldHold, "Expected BoundaryLeft wall handling");
         });
         Run("Wide bars cannot become the track background", () =>
         {
@@ -243,6 +203,7 @@ public static class FischMacroTests
         Run("Slash-occluded outer edges & dimmed edge-clips preserve true box center", TestSlashOccludedOuterEdgeAndDimmedEdgeClip);
         Run("Persisted physics accel, pending duplicate-frame dwell flip, WallBrake & snow-immune Shake", TestPersistedAccelPendingDupAndWallBrake);
         Run("v1.0.10 Audit fixes: EdgeSave, NarrowRecovery C2/C4/C5/M1, LivenessGuard C3, CastMeter M10, OCR M9, Config v6 & UI", TestV1010AuditAndSafeguards);
+        Run("Boss gimmicks & off-target dimming: Apex tints, Dreadfin black, translucent tracks, -70% shrink & stagger guard", TestBossGimmicksAndOffTargetDimming);
 
         Console.WriteLine();
         Console.WriteLine(string.Format("=== FischMacroTests: {0} passed, {1} failed, {2} skipped ===", _passed, _failed, _skipped));
@@ -2167,58 +2128,23 @@ public static class FischMacroTests
         var cfg = new MacroConfig();
         var defRod = RodCatalog.CreateDefaultUiProfile();
 
-        // 1. C1: EdgeSave unit fix — fish near right edge of wide bar while bar is closing slowly (+25 px/s < 60 px/s) MUST trigger EdgeSave!
+        // 1. v1.0.9 EdgeSave fires when fish is near right edge and moving AWAY from the bar (never fights predictive braking!)
         {
             var tr = new FishingTracker();
             var f1 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 350, BoxLengthPx = 220, TargetLineX = 435 };
-            var f2 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 350.5, BoxLengthPx = 220, TargetLineX = 435 };
+            var f2 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 349, BoxLengthPx = 220, TargetLineX = 438 };
             tr.ComputePdControl(f1, defRod, cfg, 0.02, false, 1.00);
-            var o = tr.ComputePdControl(f2, defRod, cfg, 0.02, false, 1.02); // error=+84.5 (edgeDist=25.5 < 33), boxVel=+25, tgtVel=0 -> closing=25 < 60
+            var o = tr.ComputePdControl(f2, defRod, cfg, 0.02, false, 1.02);
             Assert(o.ShouldHold && o.ModeLabel == "EdgeSave",
-                string.Format("C1: Expected EdgeSave on slow-closing edge threat, got hold={0} mode={1}", o.ShouldHold, o.ModeLabel));
+                string.Format("Expected v1.0.9 EdgeSave on escaping edge threat, got hold={0} mode={1}", o.ShouldHold, o.ModeLabel));
         }
 
-        // 2. C2 & M1: NarrowRecovery keeps chasing (Recover, NOT Recenter brake) when fish is fleeing fast outside bar, and Recenter flips immediately (0ms dwell)
-        {
-            var tr = new FishingTracker();
-            var cfgDwell = new MacroConfig { MinSwitchIntervalMs = 90 };
-            var f1 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 280, BoxLengthPx = 140, TargetLineX = 390 };
-            var a = tr.ComputePdControl(f1, defRod, cfgDwell, 0.02, false, 1.00);
-            Assert(a.ModeLabel == "Recover" && a.ShouldHold, "C2: Expected initial Recover HOLD");
-            // Fish flees right at +400 px/s, box chases at +450 px/s -> closingSpeed = +50 px/s (< 90*scale) -> MUST stay Recover (not brake away!)
-            var f2 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 289, BoxLengthPx = 140, TargetLineX = 398 };
-            var b = tr.ComputePdControl(f2, defRod, cfgDwell, 0.02, true, 1.02);
-            Assert(b.ModeLabel == "Recover" && b.ShouldHold,
-                string.Format("C2: NarrowRecovery braked away from fast-fleeing fish! mode={0} hold={1}", b.ModeLabel, b.ShouldHold));
-            // Now fish stops and box rockets toward it at +1200 px/s -> Recenter MUST flip immediately even though only 20ms < 90ms MinSwitchIntervalMs elapsed (M1)!
-            var f3 = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 313, BoxLengthPx = 140, TargetLineX = 398 };
-            var c = tr.ComputePdControl(f3, defRod, cfgDwell, 0.02, true, 1.04);
-            Assert(c.ModeLabel == "Recenter" && !c.ShouldHold,
-                string.Format("M1: Recenter was blocked by outer dwell! mode={0} hold={1}", c.ModeLabel, c.ShouldHold));
-        }
-
-        // 3. C4: NarrowRecovery clears cleanly when BoundaryLeft triggers (no stale Recenter afterward)
-        {
-            var tr = new FishingTracker();
-            var fEsc = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 388, BoxLengthPx = 140, TargetLineX = 260 };
-            tr.ComputePdControl(fEsc, defRod, cfg, 0.02, true, 1.00);
-            var fWall = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 120, BoxLengthPx = 140, TargetLineX = 10 };
-            var w = tr.ComputePdControl(fWall, defRod, cfg, 0.02, false, 1.02);
-            Assert(w.ModeLabel == "BoundaryLeft" && !w.ShouldHold, "C4: Expected BoundaryLeft");
-            var fInside = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 120, BoxLengthPx = 140, TargetLineX = 125 };
-            var next = tr.ComputePdControl(fInside, defRod, cfg, 0.02, false, 1.04);
-            Assert(!next.ModeLabel.StartsWith("Rec"), "C4: Stale NarrowRecovery survived BoundaryLeft: " + next.ModeLabel);
-        }
-
-        // 4. C5: Default nowSec = 0.0 synthesizes monotonic clock so NarrowRecovery still works cleanly
+        // 2. Default nowSec = 0.0 synthesizes monotonic clock cleanly for pure v1.0.9 PD
         {
             var tr = new FishingTracker();
             var f = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxCenterX = 388, BoxLengthPx = 140, TargetLineX = 508 };
             var a = tr.ComputePdControl(f, defRod, cfg, 0.02, false, 0.0);
-            Assert(a.ModeLabel == "Recover" && a.ShouldHold, "C5: NarrowRecovery failed with default nowSec=0.0: " + a.ModeLabel);
-            f.BoxCenterX += 42;
-            var b = tr.ComputePdControl(f, defRod, cfg, 0.04, true, 0.0);
-            Assert(b.ModeLabel == "Recenter" && !b.ShouldHold, "C5: Recenter failed with default nowSec=0.0: " + b.ModeLabel);
+            Assert(a.ShouldHold && a.ModeLabel != "Recover", "Expected pure v1.0.9 HOLD with default nowSec=0.0, got " + a.ModeLabel);
         }
 
         // 5. C3: FishingLivenessGuard resets on slow +0.015 progress steps & spares tight centered hover flips
@@ -2334,6 +2260,448 @@ public static class FischMacroTests
             Assert(stdNames != null && stdNames.Count >= 100, "Expected >=100 exported standard rod names");
             Assert(json.Contains("\"Default UI\"") && json.Contains("\"Astraeus Serenade\"") && json.Contains("\"Onirifalx\"") && json.Contains("\"Fabulous Rod\""),
                 "Missing expected key rods in exported catalog JSON");
+        }
+    }
+
+    private static void TestBossGimmicksAndOffTargetDimming()
+    {
+        var cfg = new MacroConfig();
+        var defRod = RodCatalog.CreateDefaultUiProfile();
+        var fabRod = RodCatalog.GetBuiltInDefaultByName("Fabulous Rod");
+        var oniRod = RodCatalog.GetBuiltInDefaultByName("Onirifalx");
+        var astRod = RodCatalog.GetBuiltInDefaultByName("Astraeus Serenade");
+
+        // 1. Fischipedia Apex & Boss Control Bar Color Overrides (BOTH Cold-Start active=false AND active=true!)
+        var bossColors = new[]
+        {
+            Tuple.Create("Apex Leviathan (Cyan)", Color.FromArgb(40, 225, 240), Color.FromArgb(67, 75, 91)),
+            Tuple.Create("Mosslurker (Light Green)", Color.FromArgb(105, 235, 115), Color.FromArgb(67, 75, 91)),
+            Tuple.Create("Bloop Fish (Gray)", Color.FromArgb(128, 128, 132), Color.FromArgb(67, 75, 91)),
+            Tuple.Create("Terrosunder (Light Tan)", Color.FromArgb(218, 198, 152), Color.FromArgb(67, 75, 91)),
+            Tuple.Create("Bellona / War Boss (Vivid Red + white-shifted fish inside bar)", Color.FromArgb(230, 42, 46), Color.FromArgb(245, 245, 245)),
+            Tuple.Create("Styx Angler (Vivid Purple + dimmed fish inside bar)", Color.FromArgb(152, 62, 235), Color.FromArgb(22, 24, 30)),
+            Tuple.Create("Helios Sunray (Gold + slate fish)", Color.FromArgb(240, 182, 48), Color.FromArgb(67, 75, 91)),
+            Tuple.Create("Frostwyrm / Poseidon (Ice Blue + white fish inside bar)", Color.FromArgb(52, 132, 245), Color.FromArgb(242, 246, 255))
+        };
+        foreach (var bc in bossColors)
+        {
+            // Cold-start (active=false) works when standard #434B5B fish line is present on #26282E track (exact v1.0.9 IDLE strictness);
+            // Active fishing (active=true) handles ALL boss bar color overrides INCLUDING boss-recolored/shifted target lines!
+            bool hasDefaultTargetColor = bc.Item3.R == 67 && bc.Item3.G == 75 && bc.Item3.B == 91;
+            bool[] modes = hasDefaultTargetColor ? new[] { false, true } : new[] { true };
+            foreach (bool active in modes)
+            {
+                // Fish target INSIDE the boss-tinted bar (x=370) AND outside (x=140)
+                foreach (int tx in new[] { 370, 140 })
+                {
+                    using (var bmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+                    using (var g = Graphics.FromImage(bmp))
+                    {
+                        g.Clear(Color.FromArgb(38, 40, 46)); // Standard track #26282E
+                        using (var bx = new SolidBrush(bc.Item2)) g.FillRectangle(bx, 250, 4, 240, 28); // Center = 369.5
+                        using (var tl = new SolidBrush(bc.Item3)) g.FillRectangle(tl, tx - 2, 0, 5, 36);
+                        var tr = new FishingTracker();
+                        var f = tr.AnalyzeFishFrame(bmp, defRod, true, 1.0, active);
+                        Assert(FishingTracker.IsUsable(f, cfg),
+                            string.Format("{0} (active={1}, tx={2}) failed! box={3} tgt={4} mode={5}", bc.Item1, active, tx, f.BoxFound, f.TargetFound, f.TrackingMode));
+                        Assert(Math.Abs(f.BoxCenterX - 369.5) <= 6.0,
+                            string.Format("{0} BoxCenterX off: {1:0.0} vs 369.5", bc.Item1, f.BoxCenterX));
+                        Assert(Math.Abs(f.TargetLineX - tx) <= 6.0,
+                            string.Format("{0} TargetLineX off: {1:0.0} vs {2}", bc.Item1, f.TargetLineX, tx));
+                    }
+                }
+            }
+        }
+
+        // 2. Dreadfin BLACK Control Bar (darker than track!) at center & pinned to left wall on #26282E, and at center on translucent track!
+        {
+            var dreadCases = new[]
+            {
+                Tuple.Create(Color.FromArgb(38, 40, 46), 260, true),
+                Tuple.Create(Color.FromArgb(38, 40, 46), 0, true),
+                Tuple.Create(Color.FromArgb(62, 62, 62), 260, true)
+            };
+            foreach (var dc in dreadCases)
+            {
+                var trD = new FishingTracker();
+                // Prime 1 active frame so active boss-bar tracking has recent live context
+                using (var prime = DefaultFrame(260, 220, 370, 241))
+                    Assert(trD.AnalyzeFishFrame(prime, defRod, true, 1.00, true).BoxFound, "Dreadfin prime failed");
+                using (var bmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(dc.Item1);
+                    using (var blk = new SolidBrush(Color.FromArgb(14, 14, 18))) g.FillRectangle(blk, dc.Item2, 3, 220, 30);
+                    using (var tl = new SolidBrush(Color.FromArgb(185, 195, 210))) g.FillRectangle(tl, dc.Item2 + 110, 0, 5, 36);
+                    var f = trD.AnalyzeFishFrame(bmp, defRod, true, 1.20, dc.Item3);
+                    double expectedCenter = dc.Item2 + 109.5;
+                    Assert(FishingTracker.IsUsable(f, cfg),
+                        string.Format("Dreadfin black bar (track={0}, left={1}) failed! box={2} tgt={3} mode={4}", dc.Item1, dc.Item2, f.BoxFound, f.TargetFound, f.TrackingMode));
+                    Assert(Math.Abs(f.BoxCenterX - expectedCenter) <= 6.0,
+                        string.Format("Dreadfin BoxCenterX off (left={0}): {1:0.0} vs {2:0.0}", dc.Item2, f.BoxCenterX, expectedCenter));
+                    Assert(Math.Abs(f.TargetLineX - (dc.Item2 + 112)) <= 6.0,
+                        string.Format("Dreadfin TargetLineX off: {0:0.0}", f.TargetLineX));
+                }
+            }
+        }
+
+        // 3. Off-target dimmed Default UI bar over shifted translucent snow/water/boss tracks (0% TrackCoverage!) & wide 82% dimmed bar
+        {
+            var tr = new FishingTracker();
+            // Prime 1 active frame on translucent snow track (62,62,62)
+            using (var prime = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+            using (var g = Graphics.FromImage(prime))
+            {
+                g.Clear(Color.FromArgb(62, 62, 62));
+                using (var bx = new SolidBrush(Color.FromArgb(241, 241, 241))) g.FillRectangle(bx, 250, 4, 220, 28);
+                using (var tl = new SolidBrush(Color.FromArgb(67, 75, 91))) g.FillRectangle(tl, 360, 0, 6, 36);
+                var fp = tr.AnalyzeFishFrame(prime, defRod, true, 1.00, true);
+                Assert(FishingTracker.IsUsable(fp, cfg), "Translucent track prime failed");
+            }
+            // Now fish darts outside -> bar dims off-target to (102,102,102) AND deep dim (76,76,76) (dist ~24 RGB, 0% TrackCoverage!)
+            double dimTime = 1.12;
+            foreach (int dimVal in new[] { 102, 76 })
+            {
+                using (var dimSnow = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+                using (var g = Graphics.FromImage(dimSnow))
+                {
+                    g.Clear(Color.FromArgb(62, 62, 62));
+                    using (var bx = new SolidBrush(Color.FromArgb(dimVal, dimVal, dimVal))) g.FillRectangle(bx, 250, 4, 220, 28);
+                    using (var tl = new SolidBrush(Color.FromArgb(67, 75, 91))) g.FillRectangle(tl, 140, 0, 6, 36);
+                    var fd = tr.AnalyzeFishFrame(dimSnow, defRod, false, dimTime, true);
+                    dimTime += 0.04;
+                    Assert(FishingTracker.IsUsable(fd, cfg) && Math.Abs(fd.BoxCenterX - 359.5) <= 6.0 && Math.Abs(fd.TargetLineX - 142.5) <= 6.0,
+                        string.Format("Off-target dimmed bar (val={0}) over translucent snow track lost! box={1} tgt={2} cx={3:0.1} mode={4}",
+                            dimVal, fd.BoxFound, fd.TargetFound, fd.BoxCenterX, fd.TrackingMode));
+                }
+            }
+            // Wide 82% control bar (only 18% track visible < 20%!) dimmed off-target to 40% during active fight
+            var trWide = new FishingTracker();
+            using (var widePrime = DefaultFrame(70, 636, 388, 241))
+                Assert(trWide.AnalyzeFishFrame(widePrime, defRod, true, 1.00, true).BoxFound, "Wide 82% prime failed");
+            using (var wideDim = DefaultFrame(70, 636, 30, 96))
+            {
+                var fw = trWide.AnalyzeFishFrame(wideDim, defRod, false, 1.15, true);
+                Assert(FishingTracker.IsUsable(fw, cfg) && Math.Abs(fw.BoxCenterX - 387.5) <= 6.0,
+                    "Wide 82% off-target dimmed bar failed! box=" + fw.BoxFound + " mode=" + fw.TrackingMode);
+            }
+        }
+
+        // 4. Boss bar color-overrides on Custom UIs (Onirifalx, Astraeus Serenade, Fabulous Rod)
+        {
+            // Onirifalx hit by Mosslurker light green & Bellona red bar
+            foreach (Color bossCol in new[] { Color.FromArgb(105, 235, 115), Color.FromArgb(230, 42, 46) })
+            {
+                using (var bmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.FromArgb(18, 18, 20)); // Onirifalx track #121214
+                    using (var bx = new SolidBrush(bossCol)) g.FillRectangle(bx, 210, 3, 340, 30); // Center = 379.5
+                    using (var tl = new SolidBrush(Color.FromArgb(6, 6, 6))) g.FillRectangle(tl, 320, 0, 6, 36);
+                    var f = new FishingTracker().AnalyzeFishFrame(bmp, oniRod, true, 1.0, true);
+                    Assert(FishingTracker.IsUsable(f, cfg) && Math.Abs(f.BoxCenterX - 379.5) <= 6.0 && Math.Abs(f.TargetLineX - 322.5) <= 6.0,
+                        string.Format("Onirifalx boss-tinted ({0}) failed! box={1} tgt={2} cx={3:0.1} mode={4}", bossCol, f.BoxFound, f.TargetFound, f.BoxCenterX, f.TrackingMode));
+                }
+            }
+            // Astraeus Serenade hit by Apex Leviathan cyan & Boss red bar on dark Astraeus track
+            foreach (Color bossCol in new[] { Color.FromArgb(40, 225, 240), Color.FromArgb(230, 42, 46) })
+            {
+                using (var bmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.FromArgb(37, 30, 46)); // Astraeus track #251E2E
+                    using (var bx = new SolidBrush(bossCol)) g.FillRectangle(bx, 200, 3, 320, 30); // Center = 359.5
+                    using (var tl = new SolidBrush(Color.FromArgb(140, 122, 130))) g.FillRectangle(tl, 420, 0, 5, 36);
+                    var f = new FishingTracker().AnalyzeFishFrame(bmp, astRod, true, 1.0, true);
+                    Assert(FishingTracker.IsUsable(f, cfg) && Math.Abs(f.BoxCenterX - 359.5) <= 6.0 && Math.Abs(f.TargetLineX - 422.0) <= 6.0,
+                        string.Format("Astraeus boss-tinted ({0}) failed! box={1} tgt={2} cx={3:0.1} mode={4}", bossCol, f.BoxFound, f.TargetFound, f.BoxCenterX, f.TrackingMode));
+                }
+            }
+            // Fabulous Rod hit by Apex Leviathan cyan bar
+            using (var bmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.FromArgb(31, 28, 31));
+                using (var bx = new SolidBrush(Color.FromArgb(40, 225, 240))) g.FillRectangle(bx, 240, 4, 240, 28);
+                using (var tl = new SolidBrush(Color.FromArgb(232, 193, 209))) g.FillRectangle(tl, 160, 0, 6, 36);
+                var f = new FishingTracker().AnalyzeFishFrame(bmp, fabRod, true, 1.0, true);
+                Assert(FishingTracker.IsUsable(f, cfg) && Math.Abs(f.BoxCenterX - 359.5) <= 6.0 && Math.Abs(f.TargetLineX - 162.5) <= 6.0,
+                    "Fabulous Rod boss-tinted cyan failed! mode=" + f.TrackingMode);
+            }
+        }
+
+        // 5. Dynamic Boss Bar Shrink (-70% Profane Leviathan Whip) & Restore on Default UI + Onirifalx
+        {
+            var tr = new FishingTracker();
+            using (var wide = DefaultFrame(20, 360, 100, 241))
+            {
+                var f0 = tr.AnalyzeFishFrame(wide, defRod, true, 1.00, true);
+                Assert(f0.BoxFound && Math.Abs(f0.BoxLengthPx - 360.0) <= 4.0, "Shrink prime failed");
+            }
+            // Sustained 3-frame -70% shrink near left side (360px -> 108px, dimmed off-target)
+            using (var shrunk = DefaultFrame(20, 108, 74, 96))
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    var fs = tr.AnalyzeFishFrame(shrunk, defRod, false, 1.15 + i * 0.02, true);
+                    Assert(fs.BoxFound && Math.Abs(fs.BoxLengthPx - 108.0) <= 6.0, "Shrunk bar frame failed");
+                }
+            }
+            // Now slide the shrunk 108px bar smoothly 28px into the left edge (visible 0..79 -> true center = 25.5, NOT -100!)
+            using (var shrunkClip = DefaultFrame(0, 80, 40, 96))
+            {
+                var fc = tr.AnalyzeFishFrame(shrunkClip, defRod, false, 1.22, true);
+                Assert(fc.BoxFound && Math.Abs(fc.BoxCenterX - 25.5) <= 8.0,
+                    string.Format("Stale pre-shrink width distorted clipped center! found={0} got {1:0.0} (len={2:0.0}) vs 25.5", fc.BoxFound, fc.BoxCenterX, fc.BoxLengthPx));
+            }
+            // Debuff expires (108px -> 360px): adapts smoothly back to 360px after 3 unclipped frames
+            using (var restored = DefaultFrame(120, 360, 240, 241))
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    var fr = tr.AnalyzeFishFrame(restored, defRod, true, 1.40 + i * 0.02, true);
+                    Assert(fr.BoxFound && Math.Abs(fr.BoxLengthPx - 360.0) <= 6.0, "Restored bar frame failed");
+                }
+            }
+
+            // Onirifalx sustained -60% Leviathan shrink (380px -> 152px) must recover after 3 frames instead of locking out!
+            var trOni = new FishingTracker();
+            Action<int, int, double, bool> drawOni = (left, width, t, expectBox) =>
+            {
+                using (var bmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.FromArgb(18, 18, 20));
+                    for (int x = left; x < left + width; x++)
+                    {
+                        double u = (double)(x - left) / Math.Max(1, width - 1);
+                        int r = (int)Math.Round(180 * (1 - u) + 102 * u);
+                        int gg = (int)Math.Round(222 * (1 - u) + 137 * u);
+                        int b = (int)Math.Round(246 * (1 - u) + 181 * u);
+                        using (var pen = new Pen(Color.FromArgb(r, gg, b))) g.DrawLine(pen, x, 2, x, 33);
+                    }
+                    using (var tb = new SolidBrush(Color.FromArgb(8, 8, 8))) g.FillRectangle(tb, left + width / 2, 0, 6, 36);
+                    var f = trOni.AnalyzeFishFrame(bmp, oniRod, true, t, true);
+                    if (expectBox)
+                        Assert(f.BoxFound && Math.Abs(f.BoxLengthPx - width) <= 8.0,
+                            string.Format("Onirifalx shrink failed at width={0}, t={1:0.2}: found={2} len={3:0.1}", width, t, f.BoxFound, f.BoxLengthPx));
+                }
+            };
+            drawOni(190, 380, 1.00, true);
+            drawOni(304, 152, 1.02, false); // confirm 1
+            drawOni(304, 152, 1.04, false); // confirm 2
+            drawOni(304, 152, 1.06, true);  // confirm 3 -> adapted to 152px!
+        }
+
+        // 6. Boss Stagger/Freeze liveness grace (Elder Mossjaw 1.8s stagger / Frostwyrm freeze never aborts live fight!)
+        {
+            var guard = new FishingLivenessGuard();
+            // Live motion first (box moves 40px) -> marks fight live
+            var fStart = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxLeftX = 240, BoxRightX = 472, BoxCenterX = 356, BoxLengthPx = 232, TargetLineX = 420 };
+            var fMoved = new TrackingFrameResult { FrameWidth = 776, BoxFound = true, TargetFound = true, BoxLeftX = 280, BoxRightX = 512, BoxCenterX = 396, BoxLengthPx = 232, TargetLineX = 420 };
+            Assert(!guard.Update(fStart, true, 1.00, 2.8), "Initial frame tripped");
+            Assert(!guard.Update(fMoved, true, 1.10, 2.8), "Moved frame tripped");
+            // Boss freezes input for 3.6s (exceeds 2.8s static threshold, stays below 5.5s live grace!)
+            for (int i = 1; i <= 324; i++)
+                Assert(!guard.Update(fMoved, true, 1.10 + i * (1.0 / 90.0), 2.8), "Boss freeze prematurely aborted live fight at i=" + i);
+            // Permanent dead stall eventually still exits safely after 5.5s
+            bool eventualAbort = false;
+            for (int i = 325; i <= 540; i++)
+            {
+                if (guard.Update(fMoved, true, 1.10 + i * (1.0 / 90.0), 2.8)) { eventualAbort = true; break; }
+            }
+            Assert(eventualAbort, "Live fight permanent freeze never exited after 5.5s safety cap");
+        }
+
+        // 7. Extra negative safeguards: thin 20px vivid RED/CYAN HUD meters & stray 28px red slash on empty dark track MUST reject!
+        foreach (Color hudCol in new[] { Color.FromArgb(230, 42, 46), Color.FromArgb(40, 225, 240), Color.FromArgb(105, 235, 115) })
+        {
+            using (var thinHud = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+            using (var g = Graphics.FromImage(thinHud))
+            {
+                g.Clear(Color.FromArgb(38, 40, 46));
+                using (var br = new SolidBrush(hudCol)) g.FillRectangle(br, 40, 8, 360, 20); // Only 20/36 = 55.6% tall!
+                using (var tl = new SolidBrush(Color.FromArgb(67, 75, 91))) g.FillRectangle(tl, 350, 0, 5, 36);
+                foreach (bool active in new[] { false, true })
+                {
+                    var f = new FishingTracker().AnalyzeFishFrame(thinHud, defRod, false, 1.0, active);
+                    Assert(!FishingTracker.IsUsable(f, cfg),
+                        string.Format("Thin 20px {0} HUD meter (active={1}) falsely matched as boss bar! mode={2}", hudCol, active, f.TrackingMode));
+                }
+            }
+        }
+        using (var straySlash = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(straySlash))
+        {
+            g.Clear(Color.FromArgb(38, 40, 46));
+            using (var red = new SolidBrush(Color.FromArgb(240, 25, 25))) g.FillRectangle(red, 350, 0, 28, 36); // Narrow 28px slash
+            using (var tl = new SolidBrush(Color.FromArgb(67, 75, 91))) g.FillRectangle(tl, 520, 0, 5, 36);
+            var f = new FishingTracker().AnalyzeFishFrame(straySlash, defRod, false, 1.0, false);
+            Assert(!FishingTracker.IsUsable(f, cfg), "Stray 28px red slash on empty dark track cold-started FISHING!");
+        }
+
+        // 8. Audit hardening regressions (#1-#9):
+        // 8a (#1): Narrow 50px (-70% Leviathan shrunk + dimmed) bar (<8% width) still locks via p97!
+        {
+            var trNar = new FishingTracker();
+            using (var p = DefaultFrame(270, 232, 386, 241))
+                Assert(trNar.AnalyzeFishFrame(p, defRod, true, 1.00, true).BoxFound, "Narrow prime failed");
+            using (var tiny = DefaultFrame(360, 50, 385, 96))
+            {
+                var fn = trNar.AnalyzeFishFrame(tiny, defRod, false, 1.04, true);
+                Assert(fn.BoxFound && Math.Abs(fn.BoxCenterX - 384.5) <= 6.0,
+                    string.Format("Audit #1: 50px shrunk dimmed bar lost! found={0} cx={1:0.0} mode={2}", fn.BoxFound, fn.BoxCenterX, fn.TrackingMode));
+            }
+        }
+        // 8b (#2): Edge dark-fish shadow (0..130) + bright cyan ocean (131..775) MUST reject on IDLE, fresh active, & right after catch!
+        using (var edgeOcean = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(edgeOcean))
+        {
+            g.Clear(Color.FromArgb(80, 232, 250));
+            using (var fish = new SolidBrush(Color.FromArgb(38, 57, 64))) g.FillRectangle(fish, 0, 0, 130, 36);
+            using (var fin = new SolidBrush(Color.FromArgb(67, 75, 91))) g.FillRectangle(fin, 420, 0, 5, 36);
+            foreach (bool active in new[] { false, true })
+            {
+                var f = new FishingTracker().AnalyzeFishFrame(edgeOcean, defRod, false, 1.0, active);
+                Assert(!FishingTracker.IsUsable(f, cfg) && !FishingTracker.IsBarPresent(f),
+                    string.Format("Audit #2: Edge dark-fish + cyan ocean matched (active={0})! mode={1}", active, f.TrackingMode));
+            }
+            var trAfter = new FishingTracker();
+            using (var live = DefaultFrame(260, 232, 376, 241))
+                Assert(trAfter.AnalyzeFishFrame(live, defRod, true, 1.00, true).BoxFound, "After-catch prime failed");
+            var fAfter = trAfter.AnalyzeFishFrame(edgeOcean, defRod, false, 1.05, true);
+            Assert(!FishingTracker.IsBarPresent(fAfter),
+                "Audit #2: Edge dark-fish + cyan ocean stayed IsBarPresent right after catch! mode=" + fAfter.TrackingMode);
+        }
+        // 8c (#3): Wide 62% (480px) boss-recolored Astraeus bar locks cleanly, AND thin 20px purple Power bar rejects on Astraeus & Onirifalx!
+        using (var wideAst = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(wideAst))
+        {
+            g.Clear(Color.FromArgb(37, 30, 46)); // TrackCoverage = 38% < 55%!
+            using (var cyan = new SolidBrush(Color.FromArgb(40, 225, 240))) g.FillRectangle(cyan, 148, 3, 480, 30);
+            using (var tl = new SolidBrush(Color.FromArgb(140, 122, 130))) g.FillRectangle(tl, 390, 0, 5, 36);
+            var fa = new FishingTracker().AnalyzeFishFrame(wideAst, astRod, true, 1.0, true);
+            Assert(FishingTracker.IsUsable(fa, cfg) && Math.Abs(fa.BoxCenterX - 387.5) <= 6.0,
+                "Audit #3: Wide 62% boss-recolored Astraeus bar failed! box=" + fa.BoxFound + " mode=" + fa.TrackingMode);
+        }
+        using (var powerDark = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(powerDark))
+        {
+            g.Clear(Color.FromArgb(30, 26, 40)); // Matches both Astraeus dark purple & Onirifalx dark track
+            using (var purple = new SolidBrush(Color.FromArgb(148, 108, 245))) g.FillRectangle(purple, 40, 8, 310, 20); // 20/36 = 55.6% tall!
+            using (var txt = new SolidBrush(Color.FromArgb(140, 122, 130))) g.FillRectangle(txt, 260, 0, 5, 36);
+            foreach (var r in new[] { astRod, oniRod })
+            foreach (bool active in new[] { false, true })
+            {
+                var fp = new FishingTracker().AnalyzeFishFrame(powerDark, r, false, 1.0, active);
+                Assert(!FishingTracker.IsUsable(fp, cfg),
+                    string.Format("Audit #3/#6: Thin 20px Power bar falsely matched on {0} (active={1})! mode={2}", r.Name, active, fp.TrackingMode));
+            }
+        }
+        // 8d (#4): Wide 78% Dreadfin black bar on #26282E & Live-Regression A (dark biome dimmed white bar at left wall MUST NOT invert!)
+        using (var dreadWide = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(dreadWide))
+        {
+            g.Clear(Color.FromArgb(38, 40, 46));
+            using (var blk = new SolidBrush(Color.FromArgb(14, 14, 18))) g.FillRectangle(blk, 85, 3, 605, 30); // 78% wide!
+            using (var tl = new SolidBrush(Color.FromArgb(190, 200, 215))) g.FillRectangle(tl, 385, 0, 5, 36);
+            var fw = new FishingTracker().AnalyzeFishFrame(dreadWide, defRod, true, 1.0, true);
+            Assert(FishingTracker.IsUsable(fw, cfg) && Math.Abs(fw.BoxCenterX - 387.0) <= 6.0,
+                string.Format("Audit #4: Wide 78% Dreadfin black bar failed! box={0} cx={1:0.0} mode={2}", fw.BoxFound, fw.BoxCenterX, fw.TrackingMode));
+        }
+        // Live-Regression A: Night / Atlantis / Olympus dark track (19,20,23) + dimmed white bar (92,92,92) at LEFT WALL (x=0..231):
+        // MUST lock onto x=0..231 (cx~115.5) and NEVER invert onto the empty right track!
+        {
+            var trDarkWall = new FishingTracker();
+            using (var prime = DefaultFrame(20, 232, 380, 241))
+                Assert(trDarkWall.AnalyzeFishFrame(prime, defRod, false, 1.00, true).BoxFound, "Dark-wall prime failed");
+            using (var darkWall = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+            using (var g = Graphics.FromImage(darkWall))
+            {
+                g.Clear(Color.FromArgb(19, 20, 23));
+                using (var dimBar = new SolidBrush(Color.FromArgb(92, 92, 92))) g.FillRectangle(dimBar, 0, 4, 232, 28);
+                using (var tl = new SolidBrush(Color.FromArgb(67, 75, 91))) g.FillRectangle(tl, 378, 0, 5, 36);
+                var fd = trDarkWall.AnalyzeFishFrame(darkWall, defRod, false, 1.04, true);
+                Assert(FishingTracker.IsUsable(fd, cfg) && Math.Abs(fd.BoxCenterX - 115.5) <= 6.0,
+                    string.Format("Live-Reg A: Dimmed white bar at left wall over dark biome inverted! box={0} cx={1:0.0} mode={2}", fd.BoxFound, fd.BoxCenterX, fd.TrackingMode));
+            }
+        }
+        // Live-Regression B: Semi-transparent track (42,44,50) with 90px dark avatar/rock shadow (18,18,22) behind left end:
+        // MUST lock onto the real dimmed bar (x=260..479, cx~369.5) and NEVER merge the track into a 680px frozen slab!
+        using (var shadowTrack = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(shadowTrack))
+        {
+            g.Clear(Color.FromArgb(42, 44, 50));
+            using (var sh = new SolidBrush(Color.FromArgb(18, 18, 22))) g.FillRectangle(sh, 0, 0, 90, 36);
+            using (var dimBar = new SolidBrush(Color.FromArgb(105, 105, 105))) g.FillRectangle(dimBar, 260, 4, 220, 28);
+            using (var tl = new SolidBrush(Color.FromArgb(67, 75, 91))) g.FillRectangle(tl, 540, 0, 5, 36);
+            var fs = new FishingTracker().AnalyzeFishFrame(shadowTrack, defRod, false, 1.0, true);
+            Assert(FishingTracker.IsUsable(fs, cfg) && Math.Abs(fs.BoxCenterX - 369.5) <= 6.0 && Math.Abs(fs.BoxLengthPx - 220.0) <= 8.0,
+                string.Format("Live-Reg B: 90px shadow under translucent track hijacked bg! cx={0:0.0} len={1:0.0} mode={2}", fs.BoxCenterX, fs.BoxLengthPx, fs.TrackingMode));
+        }
+        // Live-Regression C: Dark Atlantis/Olympus IDLE scenery (dark floor + glowing rock + pillar edge, NO real bar)
+        // MUST stay 100% idle (BoxFound=false, IsUsable=false) so Auto-Cast NEVER gets blocked!
+        using (var idleDark = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(idleDark))
+        {
+            g.Clear(Color.FromArgb(44, 48, 56));
+            using (var rock = new SolidBrush(Color.FromArgb(165, 145, 110))) g.FillRectangle(rock, 240, 0, 220, 36);
+            using (var pillar = new SolidBrush(Color.FromArgb(20, 22, 26))) g.FillRectangle(pillar, 600, 0, 5, 36);
+            var fi = new FishingTracker().AnalyzeFishFrame(idleDark, defRod, false, 1.0, false);
+            Assert(!fi.BoxFound && !FishingTracker.IsUsable(fi, cfg),
+                string.Format("Live-Reg C: Dark Atlantis/Olympus IDLE scenery blocked Auto-Cast! box={0} mode={1}", fi.BoxFound, fi.TrackingMode));
+        }
+        // 8e (#5): Active fishing followed by narrow 28px red slash on empty dark track must NOT hijack BossTintContrast!
+        {
+            var trSl = new FishingTracker();
+            using (var live = DefaultFrame(260, 232, 376, 241))
+                Assert(trSl.AnalyzeFishFrame(live, defRod, true, 1.00, true).BoxFound, "Slash prime failed");
+            using (var emptyRedSlash = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+            using (var g = Graphics.FromImage(emptyRedSlash))
+            {
+                g.Clear(Color.FromArgb(38, 40, 46));
+                using (var red = new SolidBrush(Color.FromArgb(245, 22, 26))) g.FillRectangle(red, 360, 0, 28, 36);
+                var fs = trSl.AnalyzeFishFrame(emptyRedSlash, defRod, false, 1.04, true);
+                Assert(!fs.BoxFound, "Audit #5: 28px red slash on empty dark track hijacked BossTintContrast! mode=" + fs.TrackingMode);
+            }
+        }
+        // 8f (#6): Onirifalx boss-tinted bar 12px from left wall must NOT let #121214 wall sliver steal black target!
+        using (var oniWall = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(oniWall))
+        {
+            g.Clear(Color.FromArgb(18, 18, 20));
+            using (var green = new SolidBrush(Color.FromArgb(105, 235, 115))) g.FillRectangle(green, 12, 3, 340, 30);
+            using (var blk = new SolidBrush(Color.FromArgb(4, 4, 4))) g.FillRectangle(blk, 240, 0, 6, 36);
+            var fo = new FishingTracker().AnalyzeFishFrame(oniWall, oniRod, true, 1.0, true);
+            Assert(FishingTracker.IsUsable(fo, cfg) && Math.Abs(fo.TargetLineX - 242.5) <= 6.0,
+                string.Format("Audit #6: Onirifalx wall sliver stole target! tx={0:0.0}", fo.TargetLineX));
+        }
+        // 8g (#7): Vertically padded 50px FishArea around a 28px cyan boss bar locks cleanly!
+        using (var padded = new Bitmap(776, 50, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(padded))
+        {
+            g.Clear(Color.FromArgb(30, 95, 145)); // Ocean padding above & below the 28px bar band
+            using (var trk = new SolidBrush(Color.FromArgb(38, 40, 46))) g.FillRectangle(trk, 0, 11, 776, 28);
+            using (var cyan = new SolidBrush(Color.FromArgb(40, 225, 240))) g.FillRectangle(cyan, 250, 11, 240, 28);
+            using (var tl = new SolidBrush(Color.FromArgb(67, 75, 91))) g.FillRectangle(tl, 370, 11, 5, 28);
+            foreach (bool active in new[] { false, true })
+            {
+                var fp = new FishingTracker().AnalyzeFishFrame(padded, defRod, true, 1.0, active);
+                Assert(FishingTracker.IsUsable(fp, cfg) && Math.Abs(fp.BoxCenterX - 369.5) <= 6.0,
+                    string.Format("Audit #7: Padded 50px FishArea boss bar failed (active={0})! box={1} mode={2}", active, fp.BoxFound, fp.TrackingMode));
+            }
+        }
+        // 8h (#9): Shrunk 110px cyan boss bar crossed by a 28px Rage RED slash stays locked!
+        using (var bossSlash = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(bossSlash))
+        {
+            g.Clear(Color.FromArgb(38, 40, 46));
+            using (var cyan = new SolidBrush(Color.FromArgb(40, 225, 240))) g.FillRectangle(cyan, 330, 4, 110, 28);
+            using (var red = new SolidBrush(Color.FromArgb(245, 22, 26))) g.FillRectangle(red, 370, 0, 28, 36);
+            using (var tl = new SolidBrush(Color.FromArgb(67, 75, 91))) g.FillRectangle(tl, 180, 0, 5, 36);
+            var fbs = new FishingTracker().AnalyzeFishFrame(bossSlash, defRod, true, 1.0, true);
+            Assert(FishingTracker.IsUsable(fbs, cfg) && Math.Abs(fbs.BoxCenterX - 384.5) <= 6.0,
+                string.Format("Audit #9: 28px red slash broke 110px cyan boss bar! box={0} cx={1:0.0} mode={2}", fbs.BoxFound, fbs.BoxCenterX, fbs.TrackingMode));
         }
     }
 }

@@ -53,7 +53,7 @@ namespace FischMacro
 
     public sealed class MacroConfig
     {
-        public const string AppVersion = "1.0.11";
+        public const string AppVersion = "1.0.12";
 
         public int ConfigVersion { get; set; }
 

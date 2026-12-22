@@ -42,6 +42,10 @@ namespace FischMacro
         private bool _anchorHold;
         private int _staticFrames;
         private double _lastProgress = -1.0;
+        private bool _hasInitialPose;
+        private double _initialBoxX;
+        private double _initialTargetX;
+        private bool _sawLiveMotion;
 
         public void Reset()
         {
@@ -52,6 +56,10 @@ namespace FischMacro
             _anchorHold = false;
             _staticFrames = 0;
             _lastProgress = -1.0;
+            _hasInitialPose = false;
+            _initialBoxX = 0.0;
+            _initialTargetX = 0.0;
+            _sawLiveMotion = false;
         }
 
         public void NotifyProgress(double progress)
@@ -69,6 +77,7 @@ namespace FischMacro
                 _anchored = false;
                 _staticFrames = 0;
                 _lastProgress = progress;
+                _sawLiveMotion = true;
             }
         }
 
@@ -79,6 +88,18 @@ namespace FischMacro
                 _anchored = false;
                 _staticFrames = 0;
                 return false;
+            }
+
+            if (!_hasInitialPose)
+            {
+                _hasInitialPose = true;
+                _initialBoxX = frame.BoxCenterX;
+                _initialTargetX = frame.TargetLineX;
+            }
+            else if (!_sawLiveMotion &&
+                (Math.Abs(frame.BoxCenterX - _initialBoxX) >= 24.0 || Math.Abs(frame.TargetLineX - _initialTargetX) >= 24.0))
+            {
+                _sawLiveMotion = true;
             }
 
             double boxLeft = frame.BoxRightX > frame.BoxLeftX
@@ -119,7 +140,11 @@ namespace FischMacro
             }
 
             _staticFrames++;
-            return _staticFrames >= 20 && (nowSec - _anchorSec) >= stallSeconds;
+            // Once live bar/target motion or catch progress has been observed in this fight, allow 5.5s stall grace
+            // so Boss staggers (Elder Mossjaw 1.8s), freezes (Frostwyrm), and flings (Kraken) never abort a real boss fight,
+            // while unproven static false-locks still exit cleanly at stallSeconds (2.8s)!
+            double effectiveStallSec = _sawLiveMotion ? Math.Max(stallSeconds, 5.5) : stallSeconds;
+            return _staticFrames >= 20 && (nowSec - _anchorSec) >= effectiveStallSec;
         }
     }
 

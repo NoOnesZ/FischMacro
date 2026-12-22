@@ -75,7 +75,7 @@ namespace FischMacro
             // dominate the background histogram. Never learn arbitrary colors from a flash.
             var f = new FishingTracker().AnalyzeFishBuffer(buf, width, height, stride, bpp, BlueGradient, false, 1, false);
             var profile = BlueGradient;
-            if (!f.BoxFound)
+            if (!f.BoxFound || (f.TrackingMode != "OnirifalxGradient" && f.TrackingMode != "OnirifalxDimmed"))
             {
                 f = new FishingTracker().AnalyzeFishBuffer(buf, width, height, stride, bpp, Astraeus, false, 1, false);
                 if (f.TrackingMode != "AstraeusRails" || !f.TargetFound) return false;
