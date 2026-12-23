@@ -19,3 +19,9 @@ __pycache__/
 .env.*
 .vs/
 .vscode/
+
+# Local AI agent instructions
+AGENTS.md
+AGENT.md
+agents.md
+agent.md
