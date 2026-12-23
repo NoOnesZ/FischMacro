@@ -19,8 +19,9 @@ namespace FischMacro
             };
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
             string cfgPath = Path.Combine(exeDir, "fischmacro-config.json");
-            var cfg = MacroConfig.Load(cfgPath);
-            var engine = new MacroEngine(cfg);
+            string notice;
+            var cfg = MacroConfig.Load(cfgPath, out notice);
+            var engine = new MacroEngine(cfg) { StartupNotice = notice };
 
             var theme = cfg.DarkTheme ? MacroTheme.CreateDark() : MacroTheme.CreateLight();
             var view = new FischMacroView(

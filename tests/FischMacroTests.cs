@@ -10,6 +10,8 @@ public static class FischMacroTests
 {
     private static int _passed;
     private static int _failed, _skipped;
+    // FischMacroTests.exe "Custom UI" runs only the tests with that text in their name.
+    private static readonly string _only = Environment.GetCommandLineArgs().Skip(1).FirstOrDefault();
 
     private static Bitmap DefaultFrame(int left, int width, int line, int value)
     {
@@ -28,6 +30,9 @@ public static class FischMacroTests
     [STAThread]
     public static int Main()
     {
+        // These play minutes of pretend fishing each, so they run next to the other tests.
+        var loops = new Action[] { TestLoopCatchesFish, TestLoopPausesWithoutFocus, TestLoopSurvivesRobloxRestart, TestLoopLeavesOtherRobloxAlone, TestLoopGivesUpWithoutBites }
+            .ToDictionary(test => test.Method.Name, test => _only == null || _only.StartsWith("Whole") ? System.Threading.Tasks.Task.Run(test) : null);
         Run("Pure v1.0.9 PD handles narrow & boss-shrunk bars using learned accel without NarrowRecovery override", () =>
         {
             var cfg = new MacroConfig { Kp = 1.9, Kd = 0.34, MinSwitchIntervalMs = 48 };
@@ -204,6 +209,19 @@ public static class FischMacroTests
         Run("Persisted physics accel, pending duplicate-frame dwell flip, WallBrake & snow-immune Shake", TestPersistedAccelPendingDupAndWallBrake);
         Run("v1.0.10 Audit fixes: EdgeSave, NarrowRecovery C2/C4/C5/M1, LivenessGuard C3, CastMeter M10, OCR M9, Config v6 & UI", TestV1010AuditAndSafeguards);
         Run("Boss gimmicks & off-target dimming: Apex tints, Dreadfin black, translucent tracks, -70% shrink & stagger guard", TestBossGimmicksAndOffTargetDimming);
+        Run("Halibut Harpoon dual-skin tracking (indigo + emerald), edge-groove immunity & '!' dual-cover gimmick", TestHalibutHarpoonTrackingAndGimmick);
+        Run("Stellarwave Melody gradient bar, white note target (piano-immune) & 12-sign Zodiac Wheel solver", TestStellarwaveTrackingAndZodiacSolver);
+        Run("Calibrated Custom UI library (Nevermoor, Lemonade, Polaris, Darkheart, placeholders) & Config v7 migration", TestCalibratedCustomUiLibraryProfiles);
+        Run("Auto-Find Box (client defaults, visual bar snap, idle rejection, Shake expand & Config v8)", TestBoxAutoFinderAndConfigV8);
+        Run("Auto-Find Box ignores bait text and only locks on a level bar", TestAutoFindIgnoresTextAndTilt);
+        Run("Custom UI: bait text and scenery do not start a fight, drawn bars do", TestCustomBarCheck);
+        Run("Settings: a damaged file comes back from the last good save", TestDamagedSettingsComeBack);
+        Run("Whole loop: catches fish while the bar shakes and never casts during a fight", () => loops["TestLoopCatchesFish"].GetAwaiter().GetResult());
+        Run("Whole loop: pauses without Roblox in front and goes on afterwards", () => loops["TestLoopPausesWithoutFocus"].GetAwaiter().GetResult());
+        Run("Whole loop: goes on by itself after Roblox was closed and opened again", () => loops["TestLoopSurvivesRobloxRestart"].GetAwaiter().GetResult());
+        Run("Whole loop: leaves another open Roblox alone when Fisch is closed", () => loops["TestLoopLeavesOtherRobloxAlone"].GetAwaiter().GetResult());
+        Run("Whole loop: slows down and then stops when nothing ever bites", () => loops["TestLoopGivesUpWithoutBites"].GetAwaiter().GetResult());
+        Run("Moving bar: tilted, shifted and clawed Default UI bar stays readable (720p/1080p/1440p)", TestMovingBarStaysReadable);
 
         Console.WriteLine();
         Console.WriteLine(string.Format("=== FischMacroTests: {0} passed, {1} failed, {2} skipped ===", _passed, _failed, _skipped));
@@ -212,6 +230,7 @@ public static class FischMacroTests
 
     private static void Run(string name, Action test)
     {
+        if (_only != null && !name.Contains(_only)) return;
         try
         {
             if ((test == TestRealWikiCustomUiImages && ResolveWikiAsset("ui_images") == null) ||
@@ -648,7 +667,7 @@ public static class FischMacroTests
         };
         oldCfg.MigrateIfNeeded();
         oldCfg.Sanitize();
-        Assert(oldCfg.ConfigVersion == 6, "ConfigVersion should upgrade to 6");
+        Assert(oldCfg.ConfigVersion == 8, "ConfigVersion should upgrade to 8");
         Assert(oldCfg.FishArea.X == 573 && oldCfg.FishArea.Width == 776, "Calibrated FishArea must be preserved");
         Assert(Math.Abs(oldCfg.CastHoldSeconds - 0.95) < 0.01, "Short 0.55s CastHoldSeconds should upgrade to 0.95s");
         Assert(Math.Abs(oldCfg.NoBiteRecastTimeoutSeconds - 7.5) < 0.01, "NoBiteRecastTimeoutSeconds should default to 7.5s");
@@ -1620,7 +1639,11 @@ public static class FischMacroTests
         }
 
         // 2. Global Tolerance Boost (+10 RGB shader shift) rescues tight-tolerance Custom UI during active fishing!
-        var chrysalis = RodCatalog.GetBuiltInDefaultByName("Chrysalis"); // tight BoxTol=10
+        var chrysalis = RodCatalog.GetBuiltInDefaultByName("Chrysalis");
+        chrysalis.BoxColor1 = 0xEBADF6;
+        chrysalis.BoxColor2 = 0xC4ACF4;
+        chrysalis.BoxColor3 = 0;
+        chrysalis.BoxColorTolerance = 10;
         var trBoost = new FishingTracker();
         using (var shifted = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
         using (var g = Graphics.FromImage(shifted))
@@ -2197,7 +2220,7 @@ public static class FischMacroTests
             {
                 File.WriteAllText(tmp, "{\"ConfigVersion\":5,\"FreezeDetectKey\":\"F9\",\"EmergencyStopKey\":\"F12\",\"RefreshRod\":true,\"RodHotbarSlot\":99,\"AutoZoomOutSteps\":0,\"RodSafeguardFailedCasts\":99}");
                 var loaded = MacroConfig.Load(tmp);
-                Assert(loaded.ConfigVersion == 6, "ConfigVersion should migrate to 6");
+                Assert(loaded.ConfigVersion == 8, "ConfigVersion should migrate to 8");
                 Assert(loaded.FreezeDetectKey == "F7", "Legacy F9 should migrate to F7, got " + loaded.FreezeDetectKey);
                 Assert(loaded.EmergencyStopKey == "End", "Legacy F12 should migrate to End, got " + loaded.EmergencyStopKey);
                 Assert(loaded.RodSafeguard == RodSafeguardMode.BeforeEveryCast, "Legacy RefreshRod=true should map to BeforeEveryCast");
@@ -2768,5 +2791,691 @@ public static class FischMacroTests
             Assert(FishingTracker.IsUsable(f, cfg) && Math.Abs(f.BoxLengthPx - 286.0) <= 10.0,
                 string.Format("Reg 9d: Snow top/bottom border bloated bar length to {0:0.0}px (expected 286px)!", f.BoxLengthPx));
         }
+    }
+
+    private static void TestHalibutHarpoonTrackingAndGimmick()
+    {
+        var cfg = new MacroConfig();
+        var halibut = RodCatalog.GetBuiltInDefaultByName("Halibut Harpoon");
+        Assert(halibut != null && halibut.BoxColor1 == 0x5348A0 && halibut.BoxColor3 == 0,
+            "Halibut Harpoon profile colors not calibrated");
+
+        // 1. Base indigo/purple Halibut Harpoon (normal + dimmed) with black outer margins & black barbed harpoon
+        using (var bmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.Black);
+            using (var tr = new SolidBrush(Color.FromArgb(42, 38, 117))) g.FillRectangle(tr, 24, 0, 728, 36);
+            using (var bar = new SolidBrush(Color.FromArgb(83, 72, 160))) g.FillRectangle(bar, 230, 3, 280, 30);
+            using (var hp = new SolidBrush(Color.FromArgb(11, 11, 16))) g.FillRectangle(hp, 380, 0, 6, 36);
+            var f = new FishingTracker().AnalyzeFishFrame(bmp, halibut, false, 1.0, false);
+            Assert(FishingTracker.IsUsable(f, cfg) && f.TrackingMode == "HalibutIndigo",
+                "Base Halibut Harpoon failed: mode=" + f.TrackingMode + " box=" + f.BoxFound + " tgt=" + f.TargetFound);
+            Assert(Math.Abs(f.BoxCenterX - 369.5) <= 6.0 && Math.Abs(f.TargetLineX - 382.5) <= 5.0,
+                string.Format("Base Halibut coords off: box={0:0.0} tgt={1:0.0}", f.BoxCenterX, f.TargetLineX));
+        }
+
+        // 2. Emerald/forest-green mastery skin (Flak Krakenling) with 2px dark inner vertical grooves at bar edges!
+        using (var bmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.FromArgb(29, 50, 78)); // Deep navy track
+            using (var bar = new SolidBrush(Color.FromArgb(22, 43, 36))) g.FillRectangle(bar, 210, 4, 340, 28);
+            using (var rim = new SolidBrush(Color.FromArgb(20, 80, 57)))
+            {
+                g.FillRectangle(rim, 210, 0, 340, 4);
+                g.FillRectangle(rim, 210, 32, 340, 4);
+            }
+            // Dark inner vertical grooves right inside left/right edges (must NOT steal fish target!)
+            using (var groove = new SolidBrush(Color.FromArgb(5, 25, 20)))
+            {
+                g.FillRectangle(groove, 212, 2, 2, 32);
+                g.FillRectangle(groove, 546, 2, 2, 32);
+            }
+            // Real black barbed harpoon at x=420
+            using (var hp = new SolidBrush(Color.FromArgb(4, 8, 6))) g.FillRectangle(hp, 418, 0, 5, 36);
+
+            var f = new FishingTracker().AnalyzeFishFrame(bmp, halibut, true, 1.0, true);
+            Assert(FishingTracker.IsUsable(f, cfg) && f.TrackingMode == "HalibutEmerald",
+                "Halibut Emerald skin failed: mode=" + f.TrackingMode);
+            Assert(Math.Abs(f.BoxCenterX - 379.5) <= 6.0 && Math.Abs(f.TargetLineX - 420.0) <= 5.0,
+                string.Format("Halibut Emerald coords off (edge groove?): box={0:0.0} tgt={1:0.0}", f.BoxCenterX, f.TargetLineX));
+        }
+
+        // 3. '!' Harpoon landing zone badge detection + electric-cyan flying harpoon rejection
+        var fishArea = new ScreenRect(200, 800, 600, 32);
+        double expCy;
+        var badgeRect = HalibutHarpoonGimmick.ComputeBadgeScanRect(fishArea, out expCy);
+        using (var roi = new Bitmap(badgeRect.Width, badgeRect.Height, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(roi))
+        {
+            g.Clear(Color.FromArgb(25, 30, 38));
+            // Fake electric-cyan flying harpoon with indigo halo at x=120 (must reject!)
+            using (var halo = new SolidBrush(Color.FromArgb(42, 55, 160))) g.FillEllipse(halo, 108, (int)expCy - 14, 24, 24);
+            using (var core = new SolidBrush(Color.FromArgb(55, 165, 205))) g.FillEllipse(core, 114, (int)expCy - 8, 12, 12);
+            // Real royal-indigo '!' badge at x=410 with dark '!' cutout!
+            using (var disc = new SolidBrush(Color.FromArgb(45, 58, 175))) g.FillEllipse(disc, 396, (int)expCy - 14, 28, 28);
+            using (var excl = new SolidBrush(Color.FromArgb(5, 8, 35)))
+            {
+                g.FillRectangle(excl, 408, (int)expCy - 8, 4, 10);
+                g.FillRectangle(excl, 408, (int)expCy + 4, 4, 4);
+            }
+            byte[] buf; int stride, bpp;
+            Assert(FishingTracker.CopyBitmapBytes(roi, out buf, out stride, out bpp), "CopyBitmapBytes failed");
+            double lx, ly;
+            bool hit = HalibutHarpoonGimmick.DetectExclamationBadge(buf, roi.Width, roi.Height, stride, bpp, fishArea.Width, expCy, out lx, out ly);
+            Assert(hit && Math.Abs(lx - 410.0) <= 4.0, string.Format("Expected '!' badge at x=410, got hit={0} lx={1:0.0}", hit, lx));
+        }
+
+        // 4. Dual-cover target offset: covers BOTH fish & '!' when within bar width, and clamps safely when far away!
+        double effClose = HalibutHarpoonGimmick.ComputeDualCoverTargetX(300.0, 260.0, 420.0, 776);
+        Assert(Math.Abs(effClose - 360.0) <= 1.0, "Dual-cover should center midpoint 360 when both fit: got " + effClose);
+        double effFar = HalibutHarpoonGimmick.ComputeDualCoverTargetX(300.0, 260.0, 740.0, 776);
+        // Half-box = 130, safeMargin = 36 -> maxShift = 94 -> fish stays >=36px inside bar edge!
+        Assert(effFar >= 385.0 && effFar <= 395.0, "Dual-cover must clamp to safe fish margin (~394): got " + effFar);
+    }
+
+    private static void TestStellarwaveTrackingAndZodiacSolver()
+    {
+        var cfg = new MacroConfig();
+        var stellar = RodCatalog.GetBuiltInDefaultByName("Stellarwave Melody");
+        Assert(stellar != null && stellar.HasWikiColors && stellar.BoxColor1 == 0x9EC6DA,
+            "Stellarwave Melody profile not calibrated");
+
+        // 1. Pastel cyan->pink->lavender gradient bar with hollow Zodiac gaps & center piano keys
+        using (var bmp = new Bitmap(776, 36, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.FromArgb(18, 7, 20)); // Night vignette plum track
+            using (var c1 = new SolidBrush(Color.FromArgb(158, 198, 218))) g.FillRectangle(c1, 140, 2, 175, 32);
+            using (var c2 = new SolidBrush(Color.FromArgb(200, 125, 170))) g.FillRectangle(c2, 315, 2, 175, 32);
+            using (var c3 = new SolidBrush(Color.FromArgb(126, 92, 159))) g.FillRectangle(c3, 490, 2, 175, 32);
+            // Center black piano keys attached to control bar center (x=402) — must NOT steal fish target!
+            using (var pk = new SolidBrush(Color.FromArgb(18, 10, 22))) g.FillRectangle(pk, 392, 5, 20, 26);
+            // Real white-lavender fish capsule at x=540
+            using (var ed = new SolidBrush(Color.FromArgb(95, 88, 102))) g.FillRectangle(ed, 535, 0, 11, 36);
+            using (var cp = new SolidBrush(Color.FromArgb(192, 182, 204))) g.FillRectangle(cp, 538, 0, 5, 36);
+
+            var tracker = new FishingTracker();
+            var f = tracker.AnalyzeFishFrame(bmp, stellar, false, 1.0, false);
+            Assert(FishingTracker.IsUsable(f, cfg) && f.TrackingMode == "StellarwaveBar",
+                "Stellarwave bar failed: mode=" + f.TrackingMode + " box=" + f.BoxFound + " tgt=" + f.TargetFound);
+            Assert(Math.Abs(f.BoxCenterX - 402.0) <= 6.0 && Math.Abs(f.TargetLineX - 540.0) <= 6.0,
+                string.Format("Stellarwave coords off: box={0:0.0} tgt={1:0.0}", f.BoxCenterX, f.TargetLineX));
+
+            // 2. White floating '♪' note head detector above FishArea refines TargetLineX cleanly
+            using (var noteBand = new Bitmap(776, 32, PixelFormat.Format24bppRgb))
+            using (var ng = Graphics.FromImage(noteBand))
+            {
+                ng.Clear(Color.FromArgb(16, 8, 22));
+                using (var wh = new SolidBrush(Color.FromArgb(245, 245, 252))) ng.FillEllipse(wh, 595, 12, 10, 10);
+                byte[] nb; int ns, nbpp;
+                Assert(FishingTracker.CopyBitmapBytes(noteBand, out nb, out ns, out nbpp), "Note copy failed");
+                double nx; int npx;
+                bool ok = StellarwaveZodiacSolver.DetectWhiteNoteTargetX(nb, 776, 32, ns, nbpp, 540.0, out nx, out npx);
+                Assert(ok && Math.Abs(nx - 600.0) <= 3.0, string.Format("White note target failed: ok={0} x={1:0.0}", ok, nx));
+                Assert(tracker.ApplyExternalTargetHint(f, nx, npx, 1.08, true) && Math.Abs(f.TargetLineX - 600.0) <= 3.0,
+                    "External note target hint failed to apply");
+            }
+        }
+
+        // 3. Closed-loop Zodiac solver verification against real captured HD frame if available locally
+        string shotDir = @"C:\Users\ASUS\.gemini\antigravity\brain\49a3e08c-615d-4f72-82aa-1bb139f283d5\browser_sandbox\screenshots";
+        string c1Path = Path.Combine(shotDir, "step_379_shot_3_cw_clean_2.png");
+        string c2Path = Path.Combine(shotDir, "step_388_shot_4_cw_41_3.png");
+        if (File.Exists(c1Path) && File.Exists(c2Path))
+        {
+            var fishRect = new ScreenRect(274, 436, 464, 24);
+            var capRect = StellarwaveZodiacSolver.ComputeZodiacCaptureRect(fishRect, 1024, 640);
+            using (var full1 = new Bitmap(c1Path))
+            using (var crop1 = full1.Clone(new Rectangle(capRect.X, capRect.Y, capRect.Width, capRect.Height), PixelFormat.Format24bppRgb))
+            {
+                byte[] b1; int s1, bpp1;
+                Assert(FishingTracker.CopyBitmapBytes(crop1, out b1, out s1, out bpp1), "Zodiac crop1 copy failed");
+                var solver = new StellarwaveZodiacSolver();
+                var z1 = solver.AnalyzeAndDecide(b1, crop1.Width, crop1.Height, s1, bpp1, capRect, fishRect, 30, 356, 258, 1.0);
+                Assert(z1.HasZodiacUi && z1.LitStars == 0 && z1.ShouldClick && z1.NextSignIndex == 0 && z1.ClickSlotIndex == 11,
+                    string.Format("Real Catch1 Zodiac expected Aries at slot 11, got lit={0} click={1} slot={2} ({3})",
+                        z1.LitStars, z1.ShouldClick, z1.ClickSlotIndex, z1.StatusNote));
+            }
+            using (var full2 = new Bitmap(c2Path))
+            using (var crop2 = full2.Clone(new Rectangle(capRect.X, capRect.Y, capRect.Width, capRect.Height), PixelFormat.Format24bppRgb))
+            {
+                byte[] b2; int s2, bpp2;
+                Assert(FishingTracker.CopyBitmapBytes(crop2, out b2, out s2, out bpp2), "Zodiac crop2 copy failed");
+                var solver2 = new StellarwaveZodiacSolver();
+                var z2 = solver2.AnalyzeAndDecide(b2, crop2.Width, crop2.Height, s2, bpp2, capRect, fishRect, 50, 427, 207, 1.0);
+                // First call settles (activeSlots=9 == 12-3 -> settled immediately!) -> Cancer (index 3) is at slot 7!
+                Assert(z2.HasZodiacUi && z2.LitStars == 3 && z2.ShouldClick && z2.NextSignIndex == 3 && z2.ClickSlotIndex == 7,
+                    string.Format("Real Catch2 Zodiac expected Cancer at slot 7, got lit={0} click={1} slot={2} ({3})",
+                        z2.LitStars, z2.ShouldClick, z2.ClickSlotIndex, z2.StatusNote));
+                // Verify failed-click rejection blacklist prevents infinite retry loop on same slot
+                solver2.NotifyClickSent(3, 7, 1.0);
+                var zRetry = solver2.AnalyzeAndDecide(b2, crop2.Width, crop2.Height, s2, bpp2, capRect, fishRect, 50, 427, 207, 1.35);
+                Assert(!zRetry.ShouldClick || zRetry.ClickSlotIndex != 7, "Zodiac solver failed to blacklist unconfirmed slot 7");
+            }
+        }
+    }
+
+    private static void TestCalibratedCustomUiLibraryProfiles()
+    {
+        var cat = RodCatalog.BuildMergedCatalog(null);
+        // Verify new rods & skins added + key broken colors fixed + all non-Onirifalx Custom UIs have UseContrastFallback=true
+        var nevermoor = cat.FirstOrDefault(r => r.Name == "Nevermoor");
+        Assert(nevermoor != null && nevermoor.HasWikiColors && nevermoor.TrackColor == 0x0A1229 && nevermoor.BoxColor1 == 0xA0E4FF,
+            "Nevermoor missing or wrong colors");
+        var flak = cat.FirstOrDefault(r => r.Name == "Flak Krakenling");
+        Assert(flak != null && HalibutHarpoonGimmick.IsHalibutRod(flak), "Flak Krakenling skin missing");
+        var lemonade = cat.FirstOrDefault(r => r.Name == "Lemonade Serenade");
+        Assert(lemonade != null && lemonade.TrackColor == 0x633715 && lemonade.BoxColor1 == 0xFFDA5E,
+            "Lemonade Serenade still has broken green/white colors");
+        var polaris = cat.FirstOrDefault(r => r.Name == "Polaris Serenade");
+        Assert(polaris != null && polaris.TrackColor == 0x165C71 && polaris.UseContrastFallback,
+            "Polaris Serenade still has white track or disabled contrast fallback");
+        var darkheart = cat.FirstOrDefault(r => r.Name == "Darkheart");
+        Assert(darkheart != null && darkheart.TrackColor == 0x2F2F31 && darkheart.BoxColor1 == 0x131313,
+            "Darkheart inverted bar colors not calibrated");
+        var pinion = cat.FirstOrDefault(r => r.Name == "Pinion's Aria");
+        Assert(pinion != null && pinion.HasWikiColors && pinion.BoxColor1 == 0x7CE8BE,
+            "Pinion's Aria colors not updated");
+        int missingFallback = cat.Count(r => r.HasCustomUi && r.Name != "Onirifalx" && !r.UseContrastFallback);
+        Assert(missingFallback == 0, "Expected all non-Onirifalx Custom UI rods to enable UseContrastFallback, found " + missingFallback + " disabled");
+
+        // Verify Config v6 -> v8 auto-enables EnableRodGimmicks & EnableShakeBox, keeps AutoFindBoxOnStart OFF by default, and marks FirstRunSetupCompleted for upgrading users
+        var v6 = new MacroConfig { ConfigVersion = 6, EnableRodGimmicks = false, AutoFindBoxOnStart = true, EnableShakeBox = false, FirstRunSetupCompleted = false };
+        v6.MigrateIfNeeded();
+        Assert(v6.ConfigVersion == 8 && v6.EnableRodGimmicks && !v6.AutoFindBoxOnStart && v6.EnableShakeBox && v6.FirstRunSetupCompleted,
+            "Config v6->v8 migration must set EnableRodGimmicks=true, AutoFindBoxOnStart=false, EnableShakeBox=true, FirstRunSetupCompleted=true");
+    }
+
+    // Draws the Default UI fishing bar the way Fisch shows it: translucent dark track, white control bar with
+    // grey arrows, slate fish line, thin progress bar below. tilt is in degrees, dx/dy in 720p pixels.
+    private static byte[] DrawFischScene(int cw, int ch, bool bar, bool baitText, double tilt, double dx, double dy,
+        double barLeft, double fishX, bool claws, out int stride)
+    {
+        float k = ch / 720f;
+        using (var bmp = new Bitmap(cw, ch, PixelFormat.Format24bppRgb))
+        {
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                g.Clear(Color.FromArgb(84, 88, 80));
+                using (var plank = new SolidBrush(Color.FromArgb(70, 82, 74)))
+                    for (int i = 0; i < 12; i++) g.FillRectangle(plank, 0, i * 64 * k, cw, 8 * k);
+                if (baitText)
+                {
+                    using (var big = new Font("Arial", 17 * k, FontStyle.Italic, GraphicsUnit.Pixel))
+                    using (var bold = new Font("Arial", 16 * k, FontStyle.Bold, GraphicsUnit.Pixel))
+                    using (var orange = new SolidBrush(Color.FromArgb(240, 170, 80)))
+                    {
+                        g.DrawString("Current Bait: Instant Catcher [x6,446]", big, Brushes.White, 486 * k, 594 * k);
+                        g.DrawString("Raised chances for utility catches", bold, orange, 516 * k, 616 * k);
+                        g.DrawString("Press (G) To Open", bold, Brushes.White, 580 * k, 636 * k);
+                    }
+                }
+                if (bar)
+                {
+                    g.TranslateTransform((float)((640 + dx) * k), (float)((611.5 + dy) * k));
+                    g.RotateTransform((float)tilt);
+                    using (var track = new SolidBrush(Color.FromArgb(225, 10, 12, 18)))
+                    using (var white = new SolidBrush(Color.FromArgb(241, 241, 241)))
+                    using (var grey = new Pen(Color.FromArgb(132, 132, 132), 4 * k))
+                    using (var slate = new SolidBrush(Color.FromArgb(67, 75, 91)))
+                    using (var green = new SolidBrush(Color.FromArgb(130, 215, 60)))
+                    {
+                        g.FillRectangle(track, -258 * k, -11 * k, 516 * k, 22 * k);
+                        float l = (float)(barLeft - 640);
+                        g.FillRectangle(white, l * k, -13.5f * k, 200 * k, 27 * k);
+                        g.DrawLine(grey, (l + 22) * k, 0, (l + 42) * k, 0);
+                        g.DrawLine(grey, (l + 22) * k, 0, (l + 31) * k, -9 * k);
+                        g.DrawLine(grey, (l + 22) * k, 0, (l + 31) * k, 9 * k);
+                        if (claws)
+                            for (int i = 0; i < 3; i++)
+                                g.FillPolygon(green, new[] { new PointF((l + 70 + i * 34) * k, -26 * k), new PointF((l + 86 + i * 34) * k, -20 * k), new PointF((l + 80 + i * 34) * k, 20 * k) });
+                        g.FillRectangle(slate, (float)((fishX - 640 - 4) * k), -22 * k, 8 * k, 44 * k);
+                        g.FillRectangle(track, -140 * k, 35 * k, 280 * k, 7 * k);
+                        g.FillRectangle(Brushes.White, -140 * k, 35 * k, 90 * k, 7 * k);
+                    }
+                }
+            }
+            var d = bmp.LockBits(new Rectangle(0, 0, cw, ch), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            stride = d.Stride;
+            var buf = new byte[stride * ch];
+            System.Runtime.InteropServices.Marshal.Copy(d.Scan0, buf, 0, buf.Length);
+            bmp.UnlockBits(d);
+            return buf;
+        }
+    }
+
+    private static byte[] CropBuffer(byte[] src, int stride, ScreenRect r)
+    {
+        var dst = new byte[r.Width * r.Height * 3];
+        for (int y = 0; y < r.Height; y++)
+            Buffer.BlockCopy(src, (r.Y + y) * stride + r.X * 3, dst, y * r.Width * 3, r.Width * 3);
+        return dst;
+    }
+
+    private static void TestCustomBarCheck()
+    {
+        var cfg = new MacroConfig();
+        var area = new ScreenRect(381, 598, 517, 28);
+        var around = CustomBarCheck.ComputeAroundRect(area);
+        var rods = RodCatalog.BuildMergedCatalog(null).Where(r => r.HasCustomUi).ToList();
+        int stride;
+        byte[] text = DrawFischScene(1280, 720, false, true, 0, 0, 0, 0, 0, false, out stride);
+        var texts = new[] { 18, 21, 24, 27 }.SelectMany(size => new[] { Color.FromArgb(43, 45, 60), Color.FromArgb(18, 20, 34), Color.FromArgb(67, 75, 91) }
+            .Select(water => DrawBaitText(size, water))).ToArray();
+        int fooled = 0, sceneryFooled = 0, barsRead = 0;
+        var refused = new List<string>();
+        var wrong = new List<string>();
+        foreach (var rod in rods)
+        {
+            Func<byte[], TrackingFrameResult> read = s => new FishingTracker().AnalyzeFishBuffer(CropBuffer(s, stride, area), area.Width, area.Height, area.Width * 3, 3, rod, false, 1.0, false, 0, true, false);
+            Func<byte[], TrackingFrameResult, bool> real = (s, f) => new CustomBarCheck().IsRealBar(f, CropBuffer(s, stride, around), around.Width * 3, 3, around, area, false);
+
+            foreach (byte[] bait in texts)
+            {
+                var onText = read(bait);
+                if (!FishingTracker.IsUsable(onText, cfg)) continue;
+                fooled++;
+                if (real(bait, onText)) wrong.Add(rod.Name + " took text for a bar");
+            }
+
+            foreach (bool scenery in new[] { false, true })
+            {
+                byte[] drawn = DrawCustomBar(text, stride, rod, scenery);
+                var f = read(drawn);
+                if (!FishingTracker.IsUsable(f, cfg)) continue; // a few rods need more than two colours to be read
+                if (scenery)
+                {
+                    sceneryFooled++;
+                    if (real(drawn, f)) wrong.Add(rod.Name + " took scenery for a bar");
+                    continue;
+                }
+                barsRead++;
+                if (real(drawn, f)) continue;
+                refused.Add(rod.Name);
+
+                // A bar in the colour of the water is refused at first, but not once it moves or the catch progress shows.
+                var check = new CustomBarCheck();
+                var crop = CropBuffer(drawn, stride, around);
+                Assert(check.IsRealBar(f, crop, around.Width * 3, 3, around, area, true), rod.Name + ": refused although the catch progress shows");
+                check.IsRealBar(f, crop, around.Width * 3, 3, around, area, false);
+                f.BoxCenterX += 20;
+                Assert(check.IsRealBar(f, crop, around.Width * 3, 3, around, area, false), rod.Name + ": refused although the bar moved");
+            }
+        }
+        Assert(fooled >= 10 && sceneryFooled >= 50, "the pictures fool nobody, so they prove nothing: " + fooled + ", " + sceneryFooled);
+        Assert(barsRead >= rods.Count * 9 / 10 && refused.Count <= 2, barsRead + " bars read, at first refused: " + string.Join(", ", refused));
+        Assert(wrong.Count == 0, wrong.Count + " wrong, for example " + string.Join("; ", wrong.Take(6)));
+    }
+
+    private static byte[] DrawBaitText(int size, Color water)
+    {
+        using (var bmp = new Bitmap(1280, 720, PixelFormat.Format24bppRgb))
+        {
+            using (var g = Graphics.FromImage(bmp))
+            using (var font = new Font("Arial", size, FontStyle.Bold | FontStyle.Italic, GraphicsUnit.Pixel))
+            {
+                g.Clear(water);
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                for (int line = 0; line < 3; line++)
+                {
+                    g.DrawString("Current Bait: Instant Catcher [x6,446]", font, Brushes.Black, 432, 590 + line * size);
+                    g.DrawString("Current Bait: Instant Catcher [x6,446]", font, Brushes.White, 430, 588 + line * size);
+                }
+            }
+            var d = bmp.LockBits(new Rectangle(0, 0, 1280, 720), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            var s = new byte[d.Stride * 720];
+            System.Runtime.InteropServices.Marshal.Copy(d.Scan0, s, 0, s.Length);
+            bmp.UnlockBits(d);
+            return s;
+        }
+    }
+
+    // A bar in the rod's own colours; as scenery the same colours fill the picture from top to bottom.
+    private static byte[] DrawCustomBar(byte[] scene, int stride, RodProfile rod, bool scenery)
+    {
+        var s = (byte[])scene.Clone();
+        Func<int, Color> rgb = c => Color.FromArgb(c >> 16 & 255, c >> 8 & 255, c & 255);
+        var a = rgb(rod.BoxColor1);
+        var b = rod.BoxColor2 == 0 ? a : rgb(rod.BoxColor2);
+        for (int y = scenery ? 540 : 598; y < (scenery ? 690 : 625); y++)
+        {
+            for (int x = 382; x < 898; x++)
+            {
+                double at = (x - 500) / 200.0;
+                Color c = at < 0 || at > 1 ? Color.FromArgb(12, 12, 18)
+                    : x >= 566 && x < 572 ? rgb(rod.TargetLineColor)
+                    : Color.FromArgb((int)(a.R + (b.R - a.R) * at), (int)(a.G + (b.G - a.G) * at), (int)(a.B + (b.B - a.B) * at));
+                int i = y * stride + x * 3;
+                s[i] = c.B; s[i + 1] = c.G; s[i + 2] = c.R;
+            }
+        }
+        return s;
+    }
+
+    private static void TestDamagedSettingsComeBack()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "FischMacroTests-" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(dir, "fischmacro-config.json");
+        try
+        {
+            string notice;
+            Assert(MacroConfig.Load(path, out notice).Kp > 0 && notice == null, "a first start must not warn");
+
+            var cfg = new MacroConfig { Kp = 1.11 };
+            cfg.Save(path);
+            cfg.Kp = 1.22; cfg.Save(path);
+            Assert(MacroConfig.Load(path, out notice).Kp == 1.22 && notice == null, "good settings must load without a warning");
+
+            string good = File.ReadAllText(path);
+            foreach (string broken in new[] { good.Substring(0, good.Length / 2), "", new string('\0', 900) })
+            {
+                cfg.Kp = 1.11; cfg.Save(path);
+                cfg.Kp = 1.22; cfg.Save(path);
+                File.WriteAllText(path, broken);
+                Assert(MacroConfig.Load(path, out notice).Kp == 1.11, "the backup was not used");
+                Assert(notice != null && notice.Contains("damaged"), "nobody was told about the damaged file");
+                Assert(File.ReadAllText(path + ".damaged") == broken, "the damaged file was not kept");
+                Assert(MacroConfig.Load(path, out notice).Kp == 1.11 && notice == null, "the main file was not repaired");
+            }
+
+            // Saving over a file that broke while the macro was open must not push the damage into the backup.
+            cfg.Kp = 1.33; cfg.Save(path);
+            File.WriteAllText(path, "{broken");
+            cfg.Kp = 1.44; cfg.Save(path);
+            File.WriteAllText(path, "{broken");
+            Assert(MacroConfig.Load(path, out notice).Kp == 1.11, "a damaged file replaced the good backup");
+
+            // Both unreadable: start with defaults, keep the damaged file and say so.
+            File.WriteAllText(path, "{broken");
+            File.WriteAllText(path + ".bak", "{broken");
+            Assert(MacroConfig.Load(path, out notice).Kp == new MacroConfig().Kp && notice != null, "defaults expected, with a warning");
+            Assert(File.Exists(path + ".damaged"), "the damaged file is gone");
+            Assert(Directory.GetFiles(dir, "*.tmp").Length == 0, "temporary files were left behind");
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
+    private static MacroConfig LoopConfig()
+    {
+        return new MacroConfig
+        {
+            FishArea = new ScreenRect(381, 598, 517, 28),
+            ShakeArea = new ScreenRect(212, 120, 794, 396),
+            EnableShakeBox = false,
+            AutoZoomIn = false,
+            NoBiteRecastTimeoutSeconds = 5.0
+        };
+    }
+
+    private static void TestLoopCatchesFish()
+    {
+        for (int seed = 1; seed <= 3; seed++)
+        {
+            var game = new PretendGame(seed) { StopAt = 121 };
+            var log = game.Play(LoopConfig());
+            string got = string.Format("seed {0}: {1} caught, {2} lost, {3} casts, {4} casts during a fight", seed, game.Caught, game.Lost, game.Casts, game.CastsInFight);
+            Assert(game.CastsInFight == 0, got);
+            Assert(game.Caught >= 8 && game.Lost <= 1, got + Environment.NewLine + string.Join(Environment.NewLine, log.Skip(Math.Max(0, log.Count - 12))));
+        }
+    }
+
+    private static void TestLoopPausesWithoutFocus()
+    {
+        var game = new PretendGame(4) { StopAt = 80 };
+        bool heldWhileAway = false;
+        game.OnTime = g =>
+        {
+            if (g.Now >= 30 && g.Now < 45) g.Focused = false;
+            else if (g.Now >= 45 && g.Now < 46) g.Focused = true;
+            if (g.Now >= 30.3 && g.Now < 45 && g.IsLeftMouseDown()) heldWhileAway = true;
+        };
+        game.Play(LoopConfig());
+        Assert(game.FocusTaken == 0, "it pulled Roblox to the front while the user was in another window");
+        Assert(!heldWhileAway, "the mouse was held while another window was in front");
+        Assert(!game.CastTimes.Any(t => t > 30.2 && t < 45), "it cast while another window was in front");
+        Assert(game.CastTimes.Any(t => t > 45 && t < 60), "it did not go on after Roblox came back");
+    }
+
+    private static void TestLoopSurvivesRobloxRestart()
+    {
+        var game = new PretendGame(5) { StopAt = 90 };
+        game.OnTime = g =>
+        {
+            if (g.Now >= 30 && g.Now < 42) g.Window = IntPtr.Zero;
+            else if (g.Now >= 42) g.Window = new IntPtr(2002);
+            g.HomePage = g.Now >= 42 && g.Now < 55;
+        };
+        var log = game.Play(LoopConfig());
+        Assert(!game.CastTimes.Any(t => t > 30.2 && t < 55), "it clicked without Roblox or on the Roblox home page");
+        Assert(game.CastTimes.Any(t => t > 55 && t < 75), "it stayed paused after Roblox was opened again:" + Environment.NewLine + string.Join(Environment.NewLine, log.Skip(Math.Max(0, log.Count - 5))));
+    }
+
+    private static void TestLoopLeavesOtherRobloxAlone()
+    {
+        // Fisch closes while a second Roblox (another account) is open: that one must not get any clicks.
+        var game = new PretendGame(8) { StopAt = 70 };
+        game.OnTime = g => { if (g.Now >= 30) { g.Window = new IntPtr(3003); } };
+        game.Play(LoopConfig());
+        Assert(game.CastTimes.Any(t => t < 30) && !game.CastTimes.Any(t => t > 30.2), "it went on fishing in the other Roblox window");
+    }
+
+    private static void TestLoopGivesUpWithoutBites()
+    {
+        var game = new PretendGame(6) { Bites = false, StopAt = 4 * 3600, SlowestStepMs = 250 };
+        var log = game.Play(LoopConfig());
+        Assert(game.CastTimes.Count >= 20 && game.CastTimes.Count <= 80, "casts without a single bite: " + game.CastTimes.Count);
+        double early = game.CastTimes[5] - game.CastTimes[4], late = game.CastTimes[game.CastTimes.Count - 1] - game.CastTimes[game.CastTimes.Count - 2];
+        Assert(early < 12 && late >= 45, "it did not slow down: " + early + " s, later " + late + " s");
+        Assert(game.Now < 2 * 3600, "it was still trying after " + game.Now + " s");
+        Assert(log.Any(l => l.Contains("no fish bar for")), "the log does not say why it stopped");
+
+        // One catch in between starts the count again.
+        var later = new PretendGame(7) { Bites = false, StopAt = 400 };
+        later.OnTime = g => { g.Bites = g.Now > 230; };
+        later.Play(LoopConfig());
+        Assert(later.Caught >= 3, "it did not get back to normal after bites returned: " + later.Caught);
+    }
+
+    private static void TestAutoFindIgnoresTextAndTilt()
+    {
+        // Measured on 720p game pictures: bar at y 598..624, track x 382..898.
+        ScreenRect fish720, shake720;
+        BoxAutoFinder.ComputeClientDefaultAreas(new ScreenRect(0, 0, 1280, 720), out fish720, out shake720);
+        Assert(Math.Abs(fish720.X - 381) <= 2 && Math.Abs(fish720.Y - 598) <= 2 && Math.Abs(fish720.Y + fish720.Height - 625) <= 2,
+            "720p client default FishArea is off the bar: " + fish720);
+        var client720 = new ScreenRect(0, 0, 1280, 720);
+        var search720 = BoxAutoFinder.ComputeFishSearchRect(client720);
+        int strideText;
+        // Custom UI colours also match text around the bar, so a find away from the bar's place must be dropped.
+        var customRod = RodCatalog.CreateDefaultUiProfile();
+        customRod.HasCustomUi = true;
+        foreach (int dy in new[] { 0, -40 })
+        {
+            ScreenRect hit;
+            var scene = CropBuffer(DrawFischScene(1280, 720, true, false, 0, 0, dy, 460, 600, false, out strideText), strideText, search720);
+            bool ok = BoxAutoFinder.TryFindFishBarInBuffer(scene, search720.Width, search720.Height, search720.Width * 3, 3,
+                search720, client720, customRod, new MacroConfig(), new FishingTracker(), out hit);
+            Assert(ok == (dy == 0), "Custom UI bar at offset " + dy + ": found=" + ok + " " + hit);
+        }
+        var rod = RodCatalog.CreateDefaultUiProfile();
+        var cfg = new MacroConfig();
+        int[][] sizes = { new[] { 1280, 720 }, new[] { 1920, 1080 }, new[] { 2560, 1440 } };
+        foreach (var size in sizes)
+        {
+            int cw = size[0], ch = size[1], stride;
+            double k = ch / 720.0;
+            var client = new ScreenRect(0, 0, cw, ch);
+            var search = BoxAutoFinder.ComputeFishSearchRect(client);
+            ScreenRect found;
+            var text = CropBuffer(DrawFischScene(cw, ch, false, true, 0, 0, 0, 0, 0, false, out stride), stride, search);
+            Assert(!BoxAutoFinder.TryFindFishBarInBuffer(text, search.Width, search.Height, search.Width * 3, 3, search, client, rod, cfg, new FishingTracker(), out found),
+                ch + "p: bait text was taken for the fishing bar: " + found);
+            var tilted = CropBuffer(DrawFischScene(cw, ch, true, false, 1.6, 0, -14, 460, 600, false, out stride), stride, search);
+            Assert(!BoxAutoFinder.TryFindFishBarInBuffer(tilted, search.Width, search.Height, search.Width * 3, 3, search, client, rod, cfg, new FishingTracker(), out found),
+                ch + "p: the box was locked on a bar that is shaking: " + found);
+            var level = CropBuffer(DrawFischScene(cw, ch, true, true, 0, 0, 0, 460, 600, false, out stride), stride, search);
+            Assert(BoxAutoFinder.TryFindFishBarInBuffer(level, search.Width, search.Height, search.Width * 3, 3, search, client, rod, cfg, new FishingTracker(), out found),
+                ch + "p: a level bar was not found");
+            Assert(Math.Abs(found.X - 382 * k) <= 5 * k && Math.Abs(found.Width - 516 * k) <= 10 * k && Math.Abs(found.Y - 598 * k) <= 4 * k && Math.Abs(found.Y + found.Height - 625 * k) <= 4 * k,
+                ch + "p: box is off the bar: " + found);
+        }
+    }
+
+    private static void TestMovingBarStaysReadable()
+    {
+        var rod = RodCatalog.CreateDefaultUiProfile();
+        var cfg = new MacroConfig();
+        int[][] sizes = { new[] { 1280, 720 }, new[] { 1920, 1080 }, new[] { 2560, 1440 } };
+        double[][] poses = { new double[] { 0, 0, 0 }, new double[] { 1.6, 0, -6 }, new double[] { -1.6, -12, 5 }, new double[] { 2.2, 14, -22 }, new double[] { 0, 0, 24 } };
+        foreach (var size in sizes)
+        {
+            int cw = size[0], ch = size[1], stride;
+            double k = ch / 720.0;
+            var area = new ScreenRect((int)(381 * k), (int)(598 * k), (int)(517 * k), (int)(28 * k));
+            var wide = FishingTracker.ComputeMovingBarRect(area, new ScreenRect(0, 0, cw, ch));
+            foreach (var pose in poses)
+                foreach (bool claws in new[] { false, true })
+                {
+                    var buf = CropBuffer(DrawFischScene(cw, ch, true, true, pose[0], pose[1], pose[2], 460, 640, claws, out stride), stride, wide);
+                    var tracker = new FishingTracker();
+                    var res = tracker.AnalyzeFishRegion(buf, wide, area, wide.Width * 3, 3, rod, false, 1.0, true, 0, true, false);
+                    string at = ch + "p tilt " + pose[0] + " dx " + pose[1] + " dy " + pose[2] + " claws " + claws;
+                    Assert(FishingTracker.IsUsable(res, cfg), at + ": bar not readable (" + res.TrackingMode + ")");
+                    Assert(Math.Abs(res.BoxCenterX - (560 + pose[1] - 381) * k) <= 5 * k, at + ": bar centre off, got " + res.BoxCenterX);
+                    Assert(Math.Abs(res.TargetLineX - (640 + pose[1] - 381) * k) <= 4 * k, at + ": fish line off, got " + res.TargetLineX);
+                }
+            var idle = CropBuffer(DrawFischScene(cw, ch, false, true, 0, 0, 0, 0, 0, false, out stride), stride, wide);
+            foreach (bool fighting in new[] { false, true })
+            {
+                var res = new FishingTracker().AnalyzeFishRegion(idle, wide, area, wide.Width * 3, 3, rod, false, 1.0, fighting, 0, true, false);
+                Assert(!FishingTracker.IsUsable(res, cfg) && !FishingTracker.IsBarPresent(res), ch + "p: bait text was read as a bar");
+            }
+        }
+    }
+
+    private static void TestBoxAutoFinderAndConfigV8()
+    {
+        // 1. Client-relative default areas for 1080p fullscreen and offset RoMulti/windowed tile
+        ScreenRect fish1080, shake1080;
+        BoxAutoFinder.ComputeClientDefaultAreas(new ScreenRect(0, 0, 1920, 1080), out fish1080, out shake1080);
+        Assert(Math.Abs(fish1080.X - 572) <= 3 && Math.Abs(fish1080.Y - 907) <= 3 &&
+               Math.Abs(fish1080.Width - 776) <= 4 && Math.Abs(fish1080.Height - 37) <= 3,
+               "1080p client default FishArea off: " + fish1080);
+        Assert(shake1080.Y + shake1080.Height < fish1080.Y, "ShakeArea must sit strictly above FishArea");
+
+        ScreenRect tile = new ScreenRect(240, 110, 1280, 720);
+        ScreenRect fishTile, shakeTile;
+        BoxAutoFinder.ComputeClientDefaultAreas(tile, out fishTile, out shakeTile);
+        Assert(BoxAutoFinder.IsRectInsideClient(fishTile, tile) && BoxAutoFinder.IsRectInsideClient(shakeTile, tile),
+            "Windowed/RoMulti tile areas must stay inside client rect: " + fishTile + " / " + shakeTile);
+        Assert(Math.Abs((fishTile.X + fishTile.Width / 2) - (tile.X + tile.Width / 2)) <= 2,
+            "Windowed tile FishArea must stay horizontally centered");
+
+        // 2. Visual Fish Bar auto-detection on a shifted bar inside lower 1080p search band
+        var client1080 = new ScreenRect(0, 0, 1920, 1080);
+        var search1080 = BoxAutoFinder.ComputeFishSearchRect(client1080);
+        var cfg = new MacroConfig();
+        var defRod = RodCatalog.CreateDefaultUiProfile();
+        var scratch = new FishingTracker();
+
+        int sw = search1080.Width, sh = search1080.Height, stride = sw * 3;
+        var waterBuf = new byte[sh * stride];
+        for (int y = 0; y < sh; y++)
+            for (int x = 0; x < sw; x++)
+            {
+                int o = y * stride + x * 3;
+                waterBuf[o] = 175; waterBuf[o + 1] = 135; waterBuf[o + 2] = 65; // bright teal ocean water
+            }
+
+        // Idle open-water scene (no fishing bar) MUST be rejected with 0 false positives!
+        ScreenRect idleFound;
+        Assert(!BoxAutoFinder.TryFindFishBarInBuffer(waterBuf, sw, sh, stride, 3, search1080, client1080, defRod, cfg, scratch, out idleFound),
+            "BoxAutoFinder falsely detected a bar on empty ocean water: " + idleFound);
+
+        // Draw a real Default UI fishing bar shifted +18px lower than expected (screen y=924..954, x=582..1338)
+        int trueScreenX0 = 582, trueScreenX1 = 1338, trueScreenY0 = 924, trueScreenY1 = 954;
+        int lx0 = trueScreenX0 - search1080.X, lx1 = trueScreenX1 - search1080.X;
+        int ly0 = trueScreenY0 - search1080.Y, ly1 = trueScreenY1 - search1080.Y;
+        for (int y = ly0; y <= ly1; y++)
+        {
+            for (int x = lx0; x <= lx1; x++)
+            {
+                int o = y * stride + x * 3;
+                // Track color #26282E
+                waterBuf[o] = 0x2E; waterBuf[o + 1] = 0x28; waterBuf[o + 2] = 0x26;
+            }
+            // Bright white control bar (#F1F1F1) in middle-left
+            for (int x = lx0 + 180; x <= lx0 + 410; x++)
+            {
+                int o = y * stride + x * 3;
+                waterBuf[o] = 0xF1; waterBuf[o + 1] = 0xF1; waterBuf[o + 2] = 0xF1;
+            }
+            // Dark slate fish target line (#434B5B) inside bar
+            for (int x = lx0 + 295; x <= lx0 + 303; x++)
+            {
+                int o = y * stride + x * 3;
+                waterBuf[o] = 0x5B; waterBuf[o + 1] = 0x4B; waterBuf[o + 2] = 0x43;
+            }
+        }
+
+        ScreenRect visFound;
+        bool visOk = BoxAutoFinder.TryFindFishBarInBuffer(waterBuf, sw, sh, stride, 3, search1080, client1080, defRod, cfg, scratch, out visFound);
+        Assert(visOk && visFound != null, "BoxAutoFinder failed to detect shifted live Default UI bar");
+        Assert(Math.Abs(visFound.Y - (trueScreenY0 - 2)) <= 5 && Math.Abs((visFound.Y + visFound.Height) - (trueScreenY1 + 2)) <= 6,
+            "BoxAutoFinder Y snap inaccurate: expected ~922..956, got " + visFound);
+        Assert(Math.Abs(visFound.X - trueScreenX0) <= 10 && Math.Abs(visFound.Width - (trueScreenX1 - trueScreenX0)) <= 20,
+            "BoxAutoFinder X/Width snap inaccurate: expected ~756+582, got " + visFound);
+
+        // 3. Shake area expansion when Shake button spawns near left edge
+        var smallShake = new ScreenRect(500, 300, 900, 400);
+        var expanded = BoxAutoFinder.ExpandShakeAreaForHit(smallShake, client1080, 290, 260);
+        Assert(expanded.X <= 290 && expanded.Y <= 260 && expanded.Width > smallShake.Width,
+            "ExpandShakeAreaForHit failed to expand to enclose Shake hit: " + expanded);
+
+        // 4. Fresh-download defaults & Config v8 persistence:
+        //    - Fresh install: AutoFindBoxOnStart=false (OFF), EnableShakeBox=true, FirstRunSetupCompleted=false (mini-tutorial shown)
+        //    - Enabling AutoFindBoxOnStart, closing Shake Box, and skipping tutorial persist cleanly across Save/Load!
+        string tmp = Path.Combine(Path.GetTempPath(), "fisch_v8_" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            var fresh = MacroConfig.Load(tmp); // file does not exist -> first download
+            Assert(fresh.ConfigVersion == 8 && !fresh.AutoFindBoxOnStart && fresh.EnableShakeBox && !fresh.FirstRunSetupCompleted,
+                "Fresh download must default to AutoFindBoxOnStart=false, EnableShakeBox=true, FirstRunSetupCompleted=false");
+
+            // Verify WPF Mini-Tutorial shows on fresh install and hides/saves on Skip
+            using (var eng = new MacroEngine(fresh))
+            using (var view = new FischMacroView(eng, tmp, MacroTheme.CreateDark(), () => IntPtr.Zero, null))
+            {
+                var cardField = typeof(FischMacroView).GetField("_firstRunTutorialCard",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var card = (System.Windows.Controls.Border)cardField.GetValue(view);
+                Assert(card != null && card.Visibility == System.Windows.Visibility.Visible,
+                    "First-run mini-tutorial card must be visible on fresh download");
+
+                var dismissMethod = typeof(FischMacroView).GetMethod("DismissFirstRunTutorial",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                dismissMethod.Invoke(view, new object[] { true });
+                Assert(card.Visibility == System.Windows.Visibility.Collapsed,
+                    "Skipping mini-tutorial must collapse the tutorial card immediately");
+                Assert(eng.GetConfigSnapshot().FirstRunSetupCompleted,
+                    "Skipping mini-tutorial must set FirstRunSetupCompleted=true");
+            }
+
+            var afterSkip = MacroConfig.Load(tmp);
+            Assert(afterSkip.FirstRunSetupCompleted && !afterSkip.AutoFindBoxOnStart,
+                "Skipped first-run state must persist cleanly on reload");
+
+            afterSkip.AutoFindBoxOnStart = true;
+            afterSkip.EnableShakeBox = false;
+            afterSkip.Save(tmp);
+            var reloaded = MacroConfig.Load(tmp);
+            Assert(reloaded.ConfigVersion == 8 && reloaded.AutoFindBoxOnStart && !reloaded.EnableShakeBox && reloaded.FirstRunSetupCompleted,
+                "AutoFindBoxOnStart=true, EnableShakeBox=false, FirstRunSetupCompleted=true must persist after Save/Load");
+        }
+        finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }
 }

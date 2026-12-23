@@ -37,13 +37,19 @@ $commonRefs = @(
 
 $coreSources = @(
     "NativeMethods",
+    "GameIo",
     "RodCatalog",
     "RodCatalogData",
     "MacroConfig",
+    "BarLocator",
+    "CustomBarCheck",
     "FishingTracker",
+    "RodGimmicks",
+    "BoxAutoFinder",
     "BarImageAnalyzer",
     "RodOcrDetector",
     "MacroEngine",
+    "MacroRun",
     "CastMeter",
     "AreaOverlayWindow",
     "UiTheme",
@@ -51,7 +57,11 @@ $coreSources = @(
 ) | ForEach-Object { Join-Path $root "src\$_.cs" }
 
 # 1. Build Standalone FischMacro.exe
-$standaloneExe = Join-Path $outDir "FischMacro.exe"
+# Everything is made in a work folder first. The files in build\ are only replaced after the tests pass.
+$workDir = Join-Path $outDir "_work"
+if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force }
+[IO.Directory]::CreateDirectory($workDir) | Out-Null
+$standaloneExe = Join-Path $workDir "FischMacro.exe"
 $standaloneSources = $coreSources + (Join-Path $root "src\Program.cs")
 Write-Host "Building standalone $standaloneExe ..."
 & $csc /nologo /target:winexe /platform:x64 /optimize+ /debug- /warn:4 /warnaserror "/out:$standaloneExe" @commonRefs @standaloneSources
@@ -59,7 +69,21 @@ if ($LASTEXITCODE -ne 0) { throw "Standalone FischMacro.exe build failed." }
 $exeInfo = Get-Item -LiteralPath $standaloneExe
 Write-Host "  OK: $($exeInfo.FullName) ($([Math]::Round($exeInfo.Length / 1KB, 1)) KB)"
 
-# 1b. Export shared rod catalog JSON (data\rod_catalog.json) for cross-platform / mobile builds
+# 2. Run Unit Tests
+if ($SkipTests) {
+    Write-Warning "Tests skipped: this build is not checked."
+}
+else {
+    $testExe = Join-Path $workDir "FischMacroTests.exe"
+    $testSources = @("FischMacroTests", "PretendGame") | ForEach-Object { Join-Path $root "tests\$_.cs" }
+    Write-Host "Compiling & running unit tests ..."
+    & $csc /nologo /target:exe /platform:x64 /warn:4 /warnaserror "/out:$testExe" "/r:$standaloneExe" @commonRefs @testSources
+    if ($LASTEXITCODE -ne 0) { throw "Unit test compile failed. Nothing in build\ was changed." }
+    & $testExe
+    if ($LASTEXITCODE -ne 0) { throw "Unit tests failed. Nothing in build\ was changed." }
+}
+
+# 3. Export shared rod catalog JSON (data\rod_catalog.json) for cross-platform / mobile builds
 $catalogJsonPath = Join-Path $root "data\rod_catalog.json"
 $exportCmd = "[void][Reflection.Assembly]::LoadFrom('$standaloneExe'); [void][FischMacro.RodCatalog]::ExportCatalogJson('$catalogJsonPath')"
 & powershell -NoProfile -ExecutionPolicy Bypass -Command $exportCmd
@@ -67,9 +91,9 @@ if ($LASTEXITCODE -ne 0) { throw "Shared rod catalog JSON export failed." }
 $catInfo = Get-Item -LiteralPath $catalogJsonPath
 Write-Host "  OK: $($catInfo.FullName) ($([Math]::Round($catInfo.Length / 1KB, 1)) KB)"
 
-# 2. Build RoMulti Extension FischMacro.dll + Zip package
+# 4. Build RoMulti Extension FischMacro.dll + Zip package
 if (Test-Path -LiteralPath $RoMultiExe -PathType Leaf) {
-    $extDll = Join-Path $outDir "FischMacro.dll"
+    $extDll = Join-Path $workDir "FischMacro.dll"
     $extSources = $coreSources + (Join-Path $root "src\FischExtension.cs")
     $extRefs = @("/r:$RoMultiExe") + $commonRefs
     Write-Host "Building RoMulti Extension $extDll ..."
@@ -80,10 +104,8 @@ if (Test-Path -LiteralPath $RoMultiExe -PathType Leaf) {
 
     # Package manual-install zip (manifest.json + FischMacro.dll)
     $version = (Get-Content -LiteralPath (Join-Path $root "manifest.json") -Raw | ConvertFrom-Json).version
-    $zipPath = Join-Path $outDir "FischMacro-Extension-$version.zip"
-    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-    $stageDir = Join-Path $outDir "_pkg_stage"
-    if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+    $zipPath = Join-Path $workDir "FischMacro-Extension-$version.zip"
+    $stageDir = Join-Path $workDir "_pkg_stage"
     [IO.Directory]::CreateDirectory($stageDir) | Out-Null
     Copy-Item -LiteralPath (Join-Path $root "manifest.json") -Destination (Join-Path $stageDir "manifest.json")
     Copy-Item -LiteralPath $extDll -Destination (Join-Path $stageDir "FischMacro.dll")
@@ -97,16 +119,9 @@ else {
     Write-Warning "RoMulti.exe not found at $RoMultiExe — skipped RoMulti Extension DLL build."
 }
 
-# 3. Run Unit Tests
-if (-not $SkipTests) {
-    $testCs = Join-Path $root "tests\FischMacroTests.cs"
-    if (Test-Path -LiteralPath $testCs -PathType Leaf) {
-        $testExe = Join-Path $outDir "FischMacroTests.exe"
-        Write-Host "Compiling & running unit tests ..."
-        & $csc /nologo /target:exe /platform:x64 /warn:4 /warnaserror "/out:$testExe" "/r:$standaloneExe" @commonRefs $testCs
-        if ($LASTEXITCODE -ne 0) { throw "Unit test compile failed." }
-        & $testExe
-        if ($LASTEXITCODE -ne 0) { throw "Unit tests failed." }
-        Remove-Item -LiteralPath $testExe -Force -ErrorAction SilentlyContinue
-    }
+# 5. Put the finished files in build\
+Get-ChildItem -LiteralPath $workDir -File | Where-Object { $_.Name -ne "FischMacroTests.exe" } | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $outDir $_.Name) -Force
+    Write-Host "Done: $(Join-Path $outDir $_.Name)"
 }
+Remove-Item -LiteralPath $workDir -Recurse -Force

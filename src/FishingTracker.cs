@@ -264,6 +264,78 @@ namespace FischMacro
             return AnalyzeFishBuffer(buf, w, h, stride, bpp, rod, isHoldingNow, nowSec, allowContrastFallback, globalTolBoost, enhancedTracking, screenDimmed);
         }
 
+        /// <summary>
+        /// Capture region around the Fish Box. Fisch shakes, tilts and slides the bar during a fight, so the
+        /// thin box alone loses it. Stays inside the Roblox window when that is known.
+        /// </summary>
+        public static ScreenRect ComputeMovingBarRect(ScreenRect fishArea, ScreenRect clientRect)
+        {
+            int padX = Math.Max(8, fishArea.Width / 20);
+            int padY = Math.Max(12, fishArea.Width / 11);
+            int x0 = fishArea.X - padX, y0 = fishArea.Y - padY;
+            int x1 = fishArea.X + fishArea.Width + padX, y1 = fishArea.Y + fishArea.Height + padY;
+            if (clientRect != null && clientRect.IsValid)
+            {
+                x0 = Math.Min(fishArea.X, Math.Max(x0, clientRect.X));
+                y0 = Math.Min(fishArea.Y, Math.Max(y0, clientRect.Y));
+                x1 = Math.Max(fishArea.X + fishArea.Width, Math.Min(x1, clientRect.X + clientRect.Width));
+                y1 = Math.Max(fishArea.Y + fishArea.Height, Math.Min(y1, clientRect.Y + clientRect.Height));
+            }
+            return new ScreenRect(x0, y0, x1 - x0, y1 - y0);
+        }
+
+        /// <summary>
+        /// Reads the bar from a capture of ComputeMovingBarRect. Positions in the result are relative to fishArea.
+        /// </summary>
+        public TrackingFrameResult AnalyzeFishRegion(byte[] buf, ScreenRect region, ScreenRect fishArea, int stride, int bpp,
+            RodProfile rod, bool isHoldingNow, double nowSec, bool allowContrastFallback,
+            int globalTolBoost, bool enhancedTracking, bool screenDimmed)
+        {
+            int w = fishArea.Width, h = fishArea.Height, offX = fishArea.X - region.X, offY = fishArea.Y - region.Y;
+            if (buf == null || offX < 0 || offY < 0 || offX + w > region.Width || offY + h > region.Height ||
+                buf.Length < (region.Height - 1) * stride + region.Width * bpp)
+                return new TrackingFrameResult { TrackingMode = "None", FrameWidth = w, FrameHeight = h };
+            if (_stripBuffer == null || _stripBuffer.Length != w * h * bpp) _stripBuffer = new byte[w * h * bpp];
+            for (int y = 0; y < h; y++)
+                Buffer.BlockCopy(buf, (offY + y) * stride + offX * bpp, _stripBuffer, y * w * bpp, w * bpp);
+            var res = AnalyzeFishBuffer(_stripBuffer, w, h, w * bpp, bpp, rod, isHoldingNow, nowSec, allowContrastFallback,
+                globalTolBoost, enhancedTracking, screenDimmed);
+            if (rod == null || rod.HasCustomUi || (res.BoxFound && res.TargetFound)) return res;
+
+            BarPose pose;
+            if (!BarLocator.TryLocate(buf, region.Width, region.Height, stride, bpp, BarLocator.ThicknessForTrack(w), out pose))
+                return res;
+            double left = pose.Left - offX, right = pose.Right - offX, center = (left + right) * 0.5;
+            if (center < 0 || center > w - 1) return res;
+            res.BoxFound = true;
+            res.BoxLeftX = Math.Max(0, left);
+            res.BoxRightX = Math.Min(w - 1, right);
+            res.BoxLengthPx = pose.Right - pose.Left + 1;
+            res.BoxCenterX = center;
+            res.BoxPixelCount = pose.BrightPixels;
+            res.TrackingMode = "MovingBar";
+            if (!_hasKnownBoxCenter) UpdateEstimatedBoxLength(res.BoxLengthPx, 0.14);
+            _lastKnownBoxCenterX = center;
+            _hasKnownBoxCenter = true;
+            _lastBoxTimestampSec = nowSec;
+            _boxJumpConfirmCount = 0;
+
+            double fish = pose.FishX - offX;
+            if (pose.FishFound && fish >= 0 && fish <= w - 1 && AcceptTarget(fish, nowSec, w, allowContrastFallback))
+            {
+                res.TargetFound = true;
+                res.TargetLineX = fish;
+                res.TargetPixelCount = pose.FishPixels;
+                _lastKnownTargetX = fish;
+                _hasKnownTarget = true;
+                _lastTargetTimestampSec = nowSec;
+                _targetJumpConfirmCount = 0;
+            }
+            return res;
+        }
+
+        private byte[] _stripBuffer;
+
         public TrackingFrameResult AnalyzeFishBuffer(byte[] buf, int w, int h, int stride, int bpp,
             RodProfile rod, bool isHoldingNow, double nowSec, bool allowContrastFallback = true,
             int globalTolBoost = 0, bool enhancedTracking = true, bool screenDimmed = false)
@@ -305,6 +377,22 @@ namespace FischMacro
                     TryRecoverBossTintedBarForSpecialRod(buf, w, h, stride, bpp, rod, nowSec, allowContrastFallback, enhancedTracking, true, blackLimit, res);
                 }
                 return res;
+            }
+
+            // Dedicated dual-skin detector for Halibut Harpoon (base slate-purple on royal-indigo track
+            // AND dark-forest-green/emerald mastery skin, with edge-groove-safe black barbed harpoon target line).
+            if (UsesHalibutHarpoonProfile(rod) && h >= 8 && w >= 60)
+            {
+                if (AnalyzeHalibutHarpoon(buf, w, h, stride, bpp, rod, nowSec, allowContrastFallback, enhancedTracking, res))
+                    return res;
+            }
+
+            // Dedicated detector for Stellarwave Melody (pastel cyan->pink->lavender gradient bar with hollow
+            // Zodiac glyph overlay + center piano keys excluded from fish target detection).
+            if (UsesStellarwaveProfile(rod) && h >= 8 && w >= 60)
+            {
+                if (AnalyzeStellarwave(buf, w, h, stride, bpp, rod, nowSec, allowContrastFallback, enhancedTracking, res))
+                    return res;
             }
 
             byte tr, tg, tb; RodProfile.SplitRgb(rod.TargetLineColor, out tr, out tg, out tb);
@@ -826,8 +914,9 @@ namespace FischMacro
                     bool requireBothOuterSides = !usedDarkBar && boxFromBossTint && (!allowContrastFallback || res.TrackCoverage < 0.15);
                     bool idleBossEdgeReject = !allowContrastFallback && boxFromBossTint && (cl <= 8 || cr >= w - 9);
                     bool allowColoredOuter = rod.HasCustomUi;
+                    double customTrackMaxLuma = ComputeOuterTrackMaxLuma(rod, allowColoredOuter);
                     bool contrastTrackOk = !idleBossEdgeReject && ((!boxFromBossTint && res.TrackCoverage >= 0.20) ||
-                        HasUniformOuterTrack(buf, w, h, stride, bpp, cl, cr, allowColoredOuter, requireBothOuterSides));
+                        HasUniformOuterTrack(buf, w, h, stride, bpp, cl, cr, allowColoredOuter, requireBothOuterSides, customTrackMaxLuma));
                     // On Default UI with no direct #26282E track visible (translucent snow or post-catch water),
                     // also reject a dark-bar candidate that shrunk abruptly on non-track gray ground/dock!
                     bool darkBarOnNonTrackOk = !usedDarkBar || res.TrackCoverage >= 0.12 ||
@@ -1033,7 +1122,8 @@ namespace FischMacro
                 // Require real track evidence on Default UI AND Custom UI (either >=10-12% TrackCoverage, wide >=78% bar,
                 // or a smooth uniform dark/glowing outer track) so post-catch ocean/snow NEVER fabricates a target!
                 bool outerTrackOk = res.BoxFound &&
-                    HasUniformOuterTrack(buf, w, h, stride, bpp, (int)Math.Round(res.BoxLeftX), (int)Math.Round(res.BoxRightX), rod.HasCustomUi || boxFromBossTint);
+                    HasUniformOuterTrack(buf, w, h, stride, bpp, (int)Math.Round(res.BoxLeftX), (int)Math.Round(res.BoxRightX),
+                        rod.HasCustomUi || boxFromBossTint, false, ComputeOuterTrackMaxLuma(rod, rod.HasCustomUi || boxFromBossTint));
                 bool customTrackOk = res.TrackCoverage >= 0.10 ||
                     (rod.HasCustomUi && (res.BoxLengthPx >= w * 0.78 || outerTrackOk));
                 bool defaultContrastTrackOk = res.TrackCoverage >= 0.12 || outerTrackOk;
@@ -1075,6 +1165,385 @@ namespace FischMacro
             }
 
             return res;
+        }
+
+        internal static bool UsesHalibutHarpoonProfile(RodProfile rod)
+        {
+            return HalibutHarpoonGimmick.IsHalibutRod(rod);
+        }
+
+        internal static bool UsesStellarwaveProfile(RodProfile rod)
+        {
+            return StellarwaveZodiacSolver.IsStellarwaveRod(rod);
+        }
+
+        private bool AnalyzeHalibutHarpoon(byte[] buf, int w, int h, int stride, int bpp,
+            RodProfile rod, double nowSec, bool allowContrastFallback, bool enhancedTracking, TrackingFrameResult res)
+        {
+            int y0 = Math.Max(0, h / 5);
+            int y1 = Math.Min(h, Math.Max(y0 + 2, h - Math.Max(1, h / 5)));
+            int rows = y1 - y0;
+            if (rows < 2) return false;
+
+            var medR = new int[w];
+            var medG = new int[w];
+            var medB = new int[w];
+            var colLum = new double[w];
+            var indigoCols = new bool[w];
+            var greenBarCols = new bool[w];
+            var tmpR = new int[rows];
+            var tmpG = new int[rows];
+            var tmpB = new int[rows];
+
+            int indigoCount = 0;
+            int greenCount = 0;
+            var indigoRs = new int[w];
+            var indigoGs = new int[w];
+
+            for (int x = 0; x < w; x++)
+            {
+                double lumSum = 0.0;
+                for (int y = 0; y < h; y++)
+                {
+                    int off = y * stride + x * bpp;
+                    lumSum += 0.299 * buf[off + 2] + 0.587 * buf[off + 1] + 0.114 * buf[off];
+                }
+                colLum[x] = lumSum / h;
+
+                for (int i = 0; i < rows; i++)
+                {
+                    int off = (y0 + i) * stride + x * bpp;
+                    tmpB[i] = buf[off];
+                    tmpG[i] = buf[off + 1];
+                    tmpR[i] = buf[off + 2];
+                }
+                Array.Sort(tmpR);
+                Array.Sort(tmpG);
+                Array.Sort(tmpB);
+                int mr = tmpR[rows / 2], mg = tmpG[rows / 2], mb = tmpB[rows / 2];
+                medR[x] = mr; medG[x] = mg; medB[x] = mb;
+
+                if (mb > mr + 16 && mb > mg + 8 && mb >= 50)
+                {
+                    indigoCols[x] = true;
+                    indigoRs[indigoCount] = mr;
+                    indigoGs[indigoCount] = mg;
+                    indigoCount++;
+                }
+                if (mg >= mb + 3 && mg >= 28 && mr <= 55 && mg <= 125)
+                {
+                    greenBarCols[x] = true;
+                    greenCount++;
+                }
+            }
+
+            res.TrackCoverage = (double)indigoCount / w;
+            bool isEmeraldSkin = greenCount >= Math.Max(22, (int)(w * 0.08)) && indigoCount >= Math.Max(14, (int)(w * 0.08));
+            bool isBaseIndigo = !isEmeraldSkin && indigoCount >= Math.Max(30, (int)(w * 0.25));
+
+            if (!isEmeraldSkin && !isBaseIndigo)
+            {
+                // During active fight with a boss bar override, allow BossTintContrast recovery; otherwise fall through
+                if (allowContrastFallback && _hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.22)
+                {
+                    TryRecoverBossTintedBarForSpecialRod(buf, w, h, stride, bpp, rod, nowSec, allowContrastFallback, enhancedTracking, false, 0, res);
+                    return res.BoxFound;
+                }
+                return false;
+            }
+
+            var barMask = new bool[w];
+            if (isEmeraldSkin)
+            {
+                for (int x = 0; x < w; x++) barMask[x] = greenBarCols[x];
+            }
+            else
+            {
+                Array.Sort(indigoRs, 0, indigoCount);
+                Array.Sort(indigoGs, 0, indigoCount);
+                int trR = indigoRs[(indigoCount * 22) / 100];
+                int trG = indigoGs[(indigoCount * 22) / 100];
+                int deltaThresh = allowContrastFallback ? 18 : 24;
+                for (int x = 0; x < w; x++)
+                {
+                    if (indigoCols[x] && ((medR[x] - trR) + (medG[x] - trG)) >= deltaThresh)
+                        barMask[x] = true;
+                }
+            }
+
+            int bridge = Math.Max(16, w / 36);
+            int bestL = 0, bestR = 0, bestLen = 0;
+            int pos = 0;
+            while (pos < w)
+            {
+                if (!barMask[pos]) { pos++; continue; }
+                int s = pos, last = pos, gap = 0;
+                while (pos < w)
+                {
+                    if (barMask[pos]) { last = pos; gap = 0; }
+                    else
+                    {
+                        gap++;
+                        if (gap > bridge) break;
+                    }
+                    pos++;
+                }
+                int ln = last - s + 1;
+                if (ln > bestLen)
+                {
+                    bestLen = ln; bestL = s; bestR = last;
+                }
+            }
+
+            if (bestLen >= Math.Max(20, (int)(w * 0.07)) && bestLen <= (int)(w * 0.94))
+            {
+                double cLeft = bestL, cRight = bestR;
+                bool clipped = TryCompensateBoxEdges(w, nowSec, enhancedTracking, null, 0, ref cLeft, ref cRight);
+                res.BoxFound = true;
+                res.BoxLeftX = cLeft;
+                res.BoxRightX = cRight;
+                res.BoxLengthPx = Math.Max(1.0, cRight - cLeft + 1.0);
+                res.BoxCenterX = (cLeft + cRight) * 0.5;
+                res.BoxPixelCount = bestLen * rows;
+                res.TrackingMode = isEmeraldSkin ? "HalibutEmerald" : "HalibutIndigo";
+                if (!clipped) UpdateEstimatedBoxLength(res.BoxLengthPx, 0.14);
+                _lastKnownBoxCenterX = res.BoxCenterX;
+                _hasKnownBoxCenter = true;
+                _lastBoxTimestampSec = nowSec;
+                _boxJumpConfirmCount = 0;
+            }
+            else if (allowContrastFallback && (res.TrackCoverage >= 0.12 || (_hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.22)))
+            {
+                TryRecoverBossTintedBarForSpecialRod(buf, w, h, stride, bpp, rod, nowSec, allowContrastFallback, enhancedTracking, false, 0, res);
+            }
+
+            if (!res.BoxFound && res.TrackCoverage < 0.20)
+                return false;
+
+            // Jet-black barbed harpoon target line:
+            // Must be flanked on BOTH sides (+/-7..12px) by genuine brighter track/bar columns (rejects outer black borders!),
+            // AND strictly masks out the 2px dark inner vertical edge grooves at [boxLeft+-5] and [boxRight+-5]!
+            int edgeMask = Math.Max(5, (int)Math.Round(w * 0.014));
+            int flank = Math.Max(7, Math.Min(14, (int)Math.Round(w * 0.016)));
+            double preferX = (allowContrastFallback && _hasKnownTarget && (nowSec - _lastTargetTimestampSec) < 0.22) ? _lastKnownTargetX : -1.0;
+            double bestScore = 0.0;
+            int bestTx = -1;
+
+            for (int x = flank; x < w - flank; x++)
+            {
+                if (res.BoxFound && (Math.Abs(x - res.BoxLeftX) <= edgeMask || Math.Abs(x - res.BoxRightX) <= edgeMask))
+                    continue;
+                if (colLum[x] > 38.0) continue;
+
+                double leftLum = Math.Max(colLum[x - flank], colLum[Math.Max(0, x - flank - 2)]);
+                double rightLum = Math.Max(colLum[x + flank], colLum[Math.Min(w - 1, x + flank + 2)]);
+                double minFlank = Math.Min(leftLum, rightLum);
+                double contrast = minFlank - colLum[x];
+                if (minFlank < 26.0 || contrast < 16.0) continue;
+
+                double sc = contrast + Math.Max(0.0, 28.0 - colLum[x]) * 0.8;
+                if (preferX >= 0.0 && Math.Abs(x - preferX) <= Math.Max(36.0, w * 0.08))
+                    sc *= 1.30;
+                if (sc > bestScore)
+                {
+                    bestScore = sc;
+                    bestTx = x;
+                }
+            }
+
+            if (bestTx >= 0)
+            {
+                // Refine to weighted centroid of adjacent dark harpoon shaft columns
+                double wx = 0.0, wsum = 0.0;
+                int darkPx = 0;
+                for (int x = Math.Max(0, bestTx - 4); x <= Math.Min(w - 1, bestTx + 4); x++)
+                {
+                    if (colLum[x] <= colLum[bestTx] + 18.0 && colLum[x] <= 42.0)
+                    {
+                        double wt = Math.Max(1.0, 45.0 - colLum[x]);
+                        wx += x * wt;
+                        wsum += wt;
+                        darkPx += h;
+                    }
+                }
+                double tx = wsum > 0.0 ? (wx / wsum) : bestTx;
+                if (AcceptTarget(tx, nowSec, w, allowContrastFallback))
+                {
+                    res.TargetFound = true;
+                    res.TargetLineX = tx;
+                    res.TargetPixelCount = Math.Max(Math.Max(8, h), darkPx / 2);
+                    _lastKnownTargetX = tx;
+                    _hasKnownTarget = true;
+                    _lastTargetTimestampSec = nowSec;
+                    _targetJumpConfirmCount = 0;
+                }
+            }
+
+            return res.BoxFound || res.TargetFound;
+        }
+
+        private bool AnalyzeStellarwave(byte[] buf, int w, int h, int stride, int bpp,
+            RodProfile rod, double nowSec, bool allowContrastFallback, bool enhancedTracking, TrackingFrameResult res)
+        {
+            int y0 = Math.Max(1, h / 5);
+            int y1 = Math.Min(h - 1, Math.Max(y0 + 2, h - Math.Max(1, h / 5)));
+            int rows = y1 - y0;
+            if (rows < 2) return false;
+
+            var colP75 = new double[w];
+            var colSat = new int[w];
+            var colVals = new double[rows];
+            int darkTrackCols = 0;
+            int pastelBarCols = 0;
+
+            for (int x = 0; x < w; x++)
+            {
+                int satSum = 0;
+                for (int i = 0; i < rows; i++)
+                {
+                    int off = (y0 + i) * stride + x * bpp;
+                    int pb = buf[off], pg = buf[off + 1], pr = buf[off + 2];
+                    colVals[i] = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+                    int mx = pr > pg ? (pr > pb ? pr : pb) : (pg > pb ? pg : pb);
+                    int mn = pr < pg ? (pr < pb ? pr : pb) : (pg < pb ? pg : pb);
+                    satSum += (mx - mn);
+                }
+                Array.Sort(colVals);
+                double p75 = colVals[(rows * 75) / 100];
+                colP75[x] = p75;
+                colSat[x] = satSum / rows;
+
+                // Night vignette plum-black track (#160918) or daylight dark plum (#30262E)
+                if (p75 <= 68.0 && colSat[x] <= 38) darkTrackCols++;
+                // Pastel cyan -> pink -> lavender bar (luma 84..235, blue/pink tinted)
+                if (p75 >= 82.0 && p75 <= 242.0) pastelBarCols++;
+            }
+
+            res.TrackCoverage = (double)darkTrackCols / w;
+            if (pastelBarCols < Math.Max(24, (int)(w * 0.12)) && res.TrackCoverage < 0.20)
+                return false;
+
+            // Longest contiguous bright pastel bar run bridging <= 4.5% width hollow Zodiac glyph & piano gaps
+            int bridge = Math.Max(14, (int)Math.Round(w * 0.045));
+            double barThresh = allowContrastFallback ? 76.0 : 82.0;
+            int bestL = 0, bestR = 0, bestLen = 0;
+            int pos = 0;
+            while (pos < w)
+            {
+                if (colP75[pos] <= barThresh) { pos++; continue; }
+                int s = pos, last = pos, gap = 0;
+                while (pos < w)
+                {
+                    if (colP75[pos] > barThresh) { last = pos; gap = 0; }
+                    else
+                    {
+                        gap++;
+                        if (gap > bridge) break;
+                    }
+                    pos++;
+                }
+                int ln = last - s + 1;
+                if (ln > bestLen)
+                {
+                    bestLen = ln; bestL = s; bestR = last;
+                }
+            }
+
+            // Require dark track presence OR wide bar (>=55% width on +0.3 Zodiac buff) so post-catch bright scenery never false-locks!
+            bool trackOrWideOk = res.TrackCoverage >= 0.12 ||
+                (bestLen >= (int)(w * 0.55) && HasUniformOuterTrack(buf, w, h, stride, bpp, bestL, bestR, true, false, 130.0));
+            if (bestLen >= Math.Max(30, (int)(w * 0.15)) && bestLen <= (int)(w * 0.96) && trackOrWideOk)
+            {
+                double cLeft = bestL, cRight = bestR;
+                bool clipped = TryCompensateBoxEdges(w, nowSec, enhancedTracking, null, 0, ref cLeft, ref cRight);
+                res.BoxFound = true;
+                res.BoxLeftX = cLeft;
+                res.BoxRightX = cRight;
+                res.BoxLengthPx = Math.Max(1.0, cRight - cLeft + 1.0);
+                res.BoxCenterX = (cLeft + cRight) * 0.5;
+                res.BoxPixelCount = bestLen * rows;
+                res.TrackingMode = "StellarwaveBar";
+                if (!clipped) UpdateEstimatedBoxLength(res.BoxLengthPx, 0.14);
+                _lastKnownBoxCenterX = res.BoxCenterX;
+                _hasKnownBoxCenter = true;
+                _lastBoxTimestampSec = nowSec;
+                _boxJumpConfirmCount = 0;
+            }
+            else if (allowContrastFallback && (res.TrackCoverage >= 0.12 || (_hasKnownBoxCenter && (nowSec - _lastBoxTimestampSec) < 0.22)))
+            {
+                TryRecoverBossTintedBarForSpecialRod(buf, w, h, stride, bpp, rod, nowSec, allowContrastFallback, enhancedTracking, false, 0, res);
+            }
+
+            if (!res.BoxFound) return false;
+
+            // Strip-only fallback target detector (vertical lavender-white capsule bordered by 1px dark edges,
+            // strictly excluding the bar's center piano keyboard [barCenter +- 3.2% width] and bar outer edges!).
+            // Note: Live MacroEngine further upgrades TargetLineX with the ultra-clean floating white '♪' note above FishArea.
+            int skipEdge = Math.Max(6, (int)Math.Round(w * 0.015));
+            int pianoSkip = Math.Max(10, (int)Math.Round(w * 0.032));
+            double preferX = (allowContrastFallback && _hasKnownTarget && (nowSec - _lastTargetTimestampSec) < 0.22) ? _lastKnownTargetX : -1.0;
+            double bestScore = 0.0;
+            int bestTx = -1;
+            int minCapH = Math.Max(4, (int)(h * 0.50));
+
+            for (int x = 4; x < w - 4; x++)
+            {
+                if (Math.Abs(x - res.BoxLeftX) <= skipEdge || Math.Abs(x - res.BoxRightX) <= skipEdge) continue;
+                if (Math.Abs(x - res.BoxCenterX) <= pianoSkip) continue;
+
+                int whiteHits = 0;
+                for (int y = 0; y < h; y++)
+                {
+                    int off = y * stride + x * bpp;
+                    int pb = buf[off], pg = buf[off + 1], pr = buf[off + 2];
+                    int mx = pr > pg ? (pr > pb ? pr : pb) : (pg > pb ? pg : pb);
+                    int mn = pr < pg ? (pr < pb ? pr : pb) : (pg < pb ? pg : pb);
+                    if (pr >= 158 && pg >= 148 && pb >= 175 && (mx - mn) <= 46)
+                        whiteHits++;
+                }
+                if (whiteHits < minCapH) continue;
+
+                // Require sharp 1px dark vertical border flanking the narrow capsule (~3-5px away)
+                double localEdgeDrop = Math.Max(0.0, colP75[x] - Math.Min(colP75[Math.Max(0, x - 4)], colP75[Math.Min(w - 1, x + 4)]));
+                double sc = whiteHits * 2.0 + localEdgeDrop;
+                if (preferX >= 0.0 && Math.Abs(x - preferX) <= Math.Max(36.0, w * 0.08))
+                    sc *= 1.35;
+                if (sc > bestScore)
+                {
+                    bestScore = sc;
+                    bestTx = x;
+                }
+            }
+
+            if (bestTx >= 0 && AcceptTarget(bestTx, nowSec, w, allowContrastFallback))
+            {
+                res.TargetFound = true;
+                res.TargetLineX = bestTx;
+                res.TargetPixelCount = Math.Max(8, h);
+                _lastKnownTargetX = bestTx;
+                _hasKnownTarget = true;
+                _lastTargetTimestampSec = nowSec;
+                _targetJumpConfirmCount = 0;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Allows MacroEngine to apply Stellarwave Melody's ultra-clean floating white '♪' note target
+        /// (captured just above FishArea) through the exact same AcceptTarget temporal continuity guard.
+        /// </summary>
+        public bool ApplyExternalTargetHint(TrackingFrameResult res, double localX, int massPx, double nowSec, bool allowJumpConfirm)
+        {
+            if (res == null || res.FrameWidth < 40 || localX < 0 || localX >= res.FrameWidth) return false;
+            if (!AcceptTarget(localX, nowSec, res.FrameWidth, allowJumpConfirm)) return false;
+            res.TargetFound = true;
+            res.TargetLineX = localX;
+            res.TargetPixelCount = Math.Max(Math.Max(8, res.FrameHeight), massPx);
+            _lastKnownTargetX = localX;
+            _hasKnownTarget = true;
+            _lastTargetTimestampSec = nowSec;
+            _targetJumpConfirmCount = 0;
+            return true;
         }
 
         internal static bool UsesAstraeusPalette(RodProfile rod)
@@ -2864,14 +3333,28 @@ namespace FischMacro
             return true;
         }
 
+        private static double ComputeOuterTrackMaxLuma(RodProfile rod, bool allowColoredTrack)
+        {
+            if (!allowColoredTrack) return 108.0;
+            if (rod != null && rod.HasCustomUi && rod.TrackColor > 0)
+            {
+                byte kr, kg, kb;
+                RodProfile.SplitRgb(rod.TrackColor, out kr, out kg, out kb);
+                double trLum = 0.299 * kr + 0.587 * kg + 0.114 * kb;
+                if (trLum > 100.0)
+                    return Math.Min(245.0, trLum + 38.0);
+            }
+            return 125.0;
+        }
+
         /// <summary>
         /// Checks whether the strip outside the slider box forms a dark, vertically flat horizontal UI track:
         ///  - Handles translucent Default UI gray tracks (~#3A3A3A-#494949 over bright snow/water) & one-sided slash tints
-        ///  - Handles glowing Custom UI buff tracks (e.g. Fabulous 3-slash lilac aura)
+        ///  - Handles glowing Custom UI buff tracks (e.g. Fabulous 3-slash lilac aura) and bright Custom UI tracks
         ///  - Rejects bright white snow, cyan ocean water, blue sea foam, and mixed dark-fish + snow scenery!
         /// </summary>
         private static bool HasUniformOuterTrack(byte[] buf, int w, int h, int stride, int bpp,
-            int boxLeft, int boxRight, bool allowColoredTrack, bool requireBothSides = false)
+            int boxLeft, int boxRight, bool allowColoredTrack, bool requireBothSides = false, double maxLumaOverride = -1.0)
         {
             if (w < 60 || h < 8) return false;
             int leftEnd = Math.Max(-1, boxLeft - 8);
@@ -2881,8 +3364,8 @@ namespace FischMacro
             bool hasRight = EvaluateOuterTrackSide(buf, h, stride, bpp, rightStart, w - 1, out rL, out rSat, out rStd, out rSpr);
             if (!hasLeft && !hasRight) return false;
 
-            double maxLuma = allowColoredTrack ? 125.0 : 108.0;
-            double maxSat = allowColoredTrack ? 90.0 : 28.0;
+            double maxLuma = maxLumaOverride > 0.0 ? maxLumaOverride : (allowColoredTrack ? 125.0 : 108.0);
+            double maxSat = allowColoredTrack ? (maxLuma > 135.0 ? 150.0 : 90.0) : 28.0;
 
             bool leftClean = hasLeft && lL <= maxLuma && lSat <= maxSat && lStd <= 16.0 && lSpr <= 24.0;
             bool rightClean = hasRight && rL <= maxLuma && rSat <= maxSat && rStd <= 16.0 && rSpr <= 24.0;

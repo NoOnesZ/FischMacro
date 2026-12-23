@@ -41,9 +41,12 @@ namespace FischMacro
             _host = host;
             string dataDir = (host != null && !string.IsNullOrWhiteSpace(host.ExtensionDataDir)) ? host.ExtensionDataDir : ".";
             _configPath = Path.Combine(dataDir, "fischmacro-config.json");
-            var cfg = MacroConfig.Load(_configPath);
-            _engine = new MacroEngine(cfg, ResolveMainRobloxHwnd);
+            string notice;
+            var cfg = MacroConfig.Load(_configPath, out notice);
+            _engine = new MacroEngine(cfg, ResolveMainRobloxHwnd) { StartupNotice = notice };
+            _engine.LogMessage += OnEngineLogWithoutView;
             _engine.RunningStateChanged += OnEngineRunningStateChanged;
+            _engine.AreasAutoUpdated += OnEngineAreasAutoUpdated;
 
             if (_host != null)
             {
@@ -51,6 +54,7 @@ namespace FischMacro
                 string ocrTag = "unavailable";
                 try { ocrTag = RodOcrDetector.GetAvailableLanguageTag() ?? "unavailable"; } catch { }
                 _host.Log("INFO", "Fisch Macro v" + Version + " ready (OCR: " + ocrTag + ").");
+                if (notice != null) _host.Log("WARN", notice);
             }
 
             // Lightweight background hotkey poller so Start/Stop & Emergency Stop work in RoMulti
@@ -108,6 +112,30 @@ namespace FischMacro
             }
             _prevBgStartDown = startDown;
             _prevBgEmergDown = emergDown;
+        }
+
+        // The view writes the engine's messages to the RoMulti log. Before it is opened (started with the hotkey), this does.
+        private void OnEngineLogWithoutView(string message)
+        {
+            var host = _host;
+            if (_view == null && !_disposed && host != null) host.Log("INFO", message);
+        }
+
+        private void OnEngineAreasAutoUpdated(ScreenRect fishArea, ScreenRect shakeArea, bool shakeIncluded)
+        {
+            FischMacroView v;
+            MacroEngine eng;
+            lock (_lock)
+            {
+                if (_disposed) return;
+                v = _view;
+                eng = _engine;
+            }
+            // If the user started FischMacro headless via global hotkey before opening the tab, persist immediately here.
+            if (v == null && eng != null)
+            {
+                try { eng.GetConfigSnapshot().Save(_configPath); } catch { }
+            }
         }
 
         private void OnEngineRunningStateChanged(bool running)
@@ -187,6 +215,7 @@ namespace FischMacro
             if (eng != null)
             {
                 try { eng.RunningStateChanged -= OnEngineRunningStateChanged; } catch { }
+                try { eng.AreasAutoUpdated -= OnEngineAreasAutoUpdated; } catch { }
             }
             if (bgTimer != null)
             {

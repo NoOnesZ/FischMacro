@@ -152,6 +152,14 @@ namespace FischMacro
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
         [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll")]
         public static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
         [DllImport("user32.dll")]
@@ -367,6 +375,43 @@ namespace FischMacro
             return IntPtr.Zero;
         }
 
+        /// <summary>
+        /// Returns the physical screen rectangle of a window's drawable client area (excluding titlebar
+        /// and DWM borders), falling back to GetWindowRect if client query fails.
+        /// </summary>
+        public static bool GetClientScreenRect(IntPtr hwnd, out ScreenRect rect)
+        {
+            rect = null;
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || IsIconic(hwnd)) return false;
+            RECT cr;
+            if (GetClientRect(hwnd, out cr))
+            {
+                int cw = cr.Right - cr.Left;
+                int ch = cr.Bottom - cr.Top;
+                if (cw >= 200 && ch >= 150)
+                {
+                    POINT pt = new POINT { X = cr.Left, Y = cr.Top };
+                    if (ClientToScreen(hwnd, ref pt))
+                    {
+                        rect = new ScreenRect(pt.X, pt.Y, cw, ch);
+                        return true;
+                    }
+                }
+            }
+            RECT wr;
+            if (GetWindowRect(hwnd, out wr))
+            {
+                int ww = wr.Right - wr.Left;
+                int wh = wr.Bottom - wr.Top;
+                if (ww >= 200 && wh >= 150)
+                {
+                    rect = new ScreenRect(wr.Left, wr.Top, ww, wh);
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public static void EnablePerMonitorDpiAwareness()
         {
             try { SetProcessDpiAwareness(2); }
@@ -555,7 +600,7 @@ namespace FischMacro
         /// Zero-allocation reusable Win32 GDI BitBlt + DIBSection screen capturer.
         /// Eliminates per-frame Bitmap/Graphics/LockBits allocations (~5-10x lower capture latency at 90-144 FPS).
         /// </summary>
-        public sealed class FastScreenCapture : IDisposable
+        public sealed class FastScreenCapture : IScreenCapture
         {
             private IntPtr _screenDc;
             private IntPtr _memDc;

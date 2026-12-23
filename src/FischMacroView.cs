@@ -117,8 +117,19 @@ namespace FischMacro
         private string _verifiedSettings;
         private RodProfile _labMatchedCatalogRod;
 
+        // First-Run Quick Setup Mini-Tutorial (shown automatically on first download, skippable anytime)
+        private Border _firstRunTutorialCard;
+        private TextBlock _tutStepBadgeText, _tutTitleText, _tutBodyText, _tutStatusText;
+        private WrapPanel _tutActionButtonsPanel;
+        private Button _tutBackBtn, _tutNextBtn;
+        private int _tutStepIndex;
+        private bool _tutForceVisible;
+        private bool _tutBoxAlignedHint;
+
         // Tab 3: Advanced (Collapsible Power-User Settings)
-        private TextBlock _advSafeguardSummaryText, _advRodSummaryText, _advCastSummaryText, _advPdSummaryText;
+        private TextBlock _advFindBoxSummaryText, _advSafeguardSummaryText, _advRodSummaryText, _advCastSummaryText, _advPdSummaryText;
+        private CheckBox _autoFindBoxOnStartCheck, _enableShakeBoxCheck;
+        private TextBlock _findBoxCoordsText, _findBoxFeedbackText;
         private CheckBox _autoZoomCheck;
         private TextBox _zoomOutStepsBox, _rodSlotBox, _rodFailedCastsBox, _refreshDelayBox;
         private ComboBox _rodSafeguardCombo;
@@ -141,7 +152,7 @@ namespace FischMacro
         private TextBox _kpBox, _kdBox, _dSmoothBox, _deadzoneBox, _minSwitchMsBox, _pdClampBox, _boundaryBox;
         private TextBox _minTargetPxBox, _minBoxPxBox, _lostCooldownBox;
         private TextBox _globalFpsBox, _globalTolBoostBox;
-        private CheckBox _globalOverrideFpsCheck, _globalEnhancedTrackingCheck;
+        private CheckBox _globalOverrideFpsCheck, _globalEnhancedTrackingCheck, _enableRodGimmicksCheck;
 
         private bool _testCastBusy, _testZoomBusy, _labOcrBusy, _hotbarOcrBusy;
         private MacroTelemetry _pendingTelemetry;
@@ -176,6 +187,7 @@ namespace FischMacro
             _engine.TelemetryUpdated += OnEngineTelemetry;
             _engine.LogMessage += OnEngineLog;
             _engine.RunningStateChanged += OnEngineRunningChanged;
+            _engine.AreasAutoUpdated += OnEngineAreasAutoUpdated;
 
             _hotkeyTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
             _hotkeyTimer.Tick += OnHotkeyPollTick;
@@ -185,6 +197,7 @@ namespace FischMacro
             try { ocrTag = RodOcrDetector.GetAvailableLanguageTag() ?? "unavailable"; } catch { }
             AppendLog("FischMacro ready. Profiles: Default UI + " +
                 _catalog.Count(r => r.HasCustomUi) + " Custom UIs. OCR: " + ocrTag + ".");
+            AppendLog(_engine.StartupNotice);
         }
 
         public void SetAlwaysOnTop(bool value)
@@ -304,6 +317,7 @@ namespace FischMacro
             var root = new Grid { Margin = new Thickness(14, 10, 14, 12) };
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Command Header
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Integrated Nav + View Toggles
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Optional First-Run Quick Setup Mini-Tutorial
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Body
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Global Optional Monitor & Log
 
@@ -446,6 +460,11 @@ namespace FischMacro
             Grid.SetRow(navStrip, 1);
             root.Children.Add(navStrip);
 
+            // --- FIRST-RUN QUICK SETUP MINI-TUTORIAL (Auto-shown on fresh download, skippable) ---
+            _firstRunTutorialCard = BuildFirstRunTutorialCard();
+            Grid.SetRow(_firstRunTutorialCard, 2);
+            root.Children.Add(_firstRunTutorialCard);
+
             // --- TAB CONTENT HOST ---
             var contentHost = new Grid();
             _tabViews.Add(BuildQuickFishTab());
@@ -458,16 +477,262 @@ namespace FischMacro
                 contentHost.Children.Add(_tabViews[i]);
             }
 
-            Grid.SetRow(contentHost, 2);
+            Grid.SetRow(contentHost, 3);
             root.Children.Add(contentHost);
 
             // --- GLOBAL OPTIONAL BOTTOM PANELS (Monitor & Log — Visible Across All Tabs) ---
             _bottomPanelsGrid = BuildGlobalBottomPanels();
-            Grid.SetRow(_bottomPanelsGrid, 3);
+            Grid.SetRow(_bottomPanelsGrid, 4);
             root.Children.Add(_bottomPanelsGrid);
 
             Content = root;
             UpdateHeaderHotkeyLabels();
+            RefreshFirstRunTutorialCard();
+        }
+
+        private Border BuildFirstRunTutorialCard()
+        {
+            var card = new Border
+            {
+                Background = _theme.BgSurface,
+                BorderBrush = _theme.Accent,
+                BorderThickness = new Thickness(1.2),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(12, 9, 12, 9),
+                Margin = new Thickness(0, 0, 0, 10),
+                Visibility = Visibility.Collapsed
+            };
+
+            var stack = new StackPanel();
+
+            // Row 1: Step badge + Title (left) | Skip + Visible X close (right)
+            var hdrGrid = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var titleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var stepPill = new Border
+            {
+                Background = _theme.AccentBg,
+                BorderBrush = _theme.Accent,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(999),
+                Padding = new Thickness(8, 1.5, 8, 1.5),
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            _tutStepBadgeText = new TextBlock
+            {
+                Text = "QUICK SETUP · 1/3",
+                Foreground = _theme.Accent,
+                FontWeight = FontWeights.Bold,
+                FontSize = 10
+            };
+            stepPill.Child = _tutStepBadgeText;
+            titleRow.Children.Add(stepPill);
+
+            _tutTitleText = new TextBlock
+            {
+                Text = "Align Your Rod Box First",
+                Foreground = _theme.TextPrimary,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 12.5,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            titleRow.Children.Add(_tutTitleText);
+            Grid.SetColumn(titleRow, 0);
+            hdrGrid.Children.Add(titleRow);
+
+            var rightHdr = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var skipBtn = UiFactory.MakeButton(_theme, "Skip", WpfBrushes.Transparent, _theme.TextSecondary, (s, e) => DismissFirstRunTutorial(true), 0, 6);
+            skipBtn.BorderThickness = new Thickness(0);
+            skipBtn.Padding = new Thickness(8, 2, 8, 2);
+            skipBtn.FontSize = 11;
+            skipBtn.ToolTip = "Skip quick setup tutorial (you can replay it anytime under Advanced → Auto-Find Box Settings).";
+            rightHdr.Children.Add(skipBtn);
+
+            var closeBtn = UiFactory.MakeButton(_theme, "✕", _theme.BgElevated, _theme.TextSecondary, (s, e) => DismissFirstRunTutorial(true), 24, 6);
+            closeBtn.Padding = new Thickness(0, 1, 0, 1);
+            closeBtn.FontSize = 11;
+            closeBtn.Margin = new Thickness(4, 0, 0, 0);
+            closeBtn.ToolTip = "Close quick setup";
+            rightHdr.Children.Add(closeBtn);
+            Grid.SetColumn(rightHdr, 1);
+            hdrGrid.Children.Add(rightHdr);
+            stack.Children.Add(hdrGrid);
+
+            // Row 2: Short clear explanation
+            _tutBodyText = new TextBlock
+            {
+                Foreground = _theme.TextSecondary,
+                FontSize = 11.3,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 7)
+            };
+            stack.Children.Add(_tutBodyText);
+
+            // Row 3: Interactive step action buttons (left) + Back / Next navigation (right)
+            var footerGrid = new Grid();
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var leftFooter = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            _tutActionButtonsPanel = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            leftFooter.Children.Add(_tutActionButtonsPanel);
+
+            _tutStatusText = new TextBlock
+            {
+                Foreground = _theme.Green,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 0, 2)
+            };
+            leftFooter.Children.Add(_tutStatusText);
+            Grid.SetColumn(leftFooter, 0);
+            footerGrid.Children.Add(leftFooter);
+
+            var navBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _tutBackBtn = UiFactory.MakeButton(_theme, "Back", _theme.BgElevated, _theme.TextPrimary, (s, e) =>
+            {
+                if (_tutStepIndex > 0) { _tutStepIndex--; RefreshFirstRunTutorialCard(); }
+            }, 0, 6);
+            _tutBackBtn.Padding = new Thickness(10, 4, 10, 4);
+            _tutBackBtn.FontSize = 11;
+            _tutBackBtn.Margin = new Thickness(6, 0, 6, 0);
+            navBtns.Children.Add(_tutBackBtn);
+
+            _tutNextBtn = UiFactory.MakeButton(_theme, "Next →", _theme.AccentBg, _theme.Accent, (s, e) =>
+            {
+                if (_tutStepIndex < 2) { _tutStepIndex++; RefreshFirstRunTutorialCard(); }
+                else DismissFirstRunTutorial(false);
+            }, 0, 6);
+            _tutNextBtn.BorderBrush = _theme.Accent;
+            _tutNextBtn.Padding = new Thickness(12, 4, 12, 4);
+            _tutNextBtn.FontSize = 11;
+            navBtns.Children.Add(_tutNextBtn);
+            Grid.SetColumn(navBtns, 1);
+            footerGrid.Children.Add(navBtns);
+
+            stack.Children.Add(footerGrid);
+            card.Child = stack;
+            return card;
+        }
+
+        private void RefreshFirstRunTutorialCard()
+        {
+            if (_firstRunTutorialCard == null) return;
+            bool show = _tutForceVisible || !_cfg.FirstRunSetupCompleted;
+            _firstRunTutorialCard.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            if (!show) return;
+
+            if (_tutStepIndex < 0) _tutStepIndex = 0;
+            if (_tutStepIndex > 2) _tutStepIndex = 2;
+
+            _tutStepBadgeText.Text = string.Format(CultureInfo.InvariantCulture, "QUICK SETUP · {0}/3", _tutStepIndex + 1);
+            _tutActionButtonsPanel.Children.Clear();
+            _tutStatusText.Text = "";
+
+            if (_tutStepIndex == 0)
+            {
+                _tutTitleText.Text = "Step 1: Align Your Rod Box First";
+                _tutBodyText.Text = string.Format(CultureInfo.InvariantCulture,
+                    "Line up the Red Fish Bar Box over Roblox's fishing bar with '{0}' — once locked, it stays saved. You can also click 'Find Box Now' or enable Auto-Find on Start (OFF by default).",
+                    _cfg.ToggleOverlayKey);
+
+                var bAlign = UiFactory.MakeButton(_theme, "Align Box (" + _cfg.ToggleOverlayKey + ")", _theme.AccentBg, _theme.Accent, (s, e) => ToggleOverlays(), 0, 6);
+                bAlign.BorderBrush = _theme.Accent;
+                bAlign.Padding = new Thickness(10, 4, 10, 4);
+                bAlign.FontSize = 11;
+                bAlign.Margin = new Thickness(0, 0, 6, 2);
+                _tutActionButtonsPanel.Children.Add(bAlign);
+
+                var bFind = UiFactory.MakeButton(_theme, "Find Box Now", _theme.BgElevated, _theme.TextPrimary, OnFindBoxNowClick, 0, 6);
+                bFind.Padding = new Thickness(10, 4, 10, 4);
+                bFind.FontSize = 11;
+                bFind.Margin = new Thickness(0, 0, 6, 2);
+                _tutActionButtonsPanel.Children.Add(bFind);
+
+                string autoLabel = _cfg.AutoFindBoxOnStart ? "Auto-Find on Start: ON ✓" : "Enable Auto-Find on Start";
+                var bAuto = UiFactory.MakeButton(_theme, autoLabel,
+                    _cfg.AutoFindBoxOnStart ? _theme.GreenBg : _theme.BgElevated,
+                    _cfg.AutoFindBoxOnStart ? _theme.Green : _theme.TextSecondary,
+                    (s, e) =>
+                    {
+                        _cfg.AutoFindBoxOnStart = !_cfg.AutoFindBoxOnStart;
+                        PersistAndApplyConfig();
+                        SyncControlsFromConfig();
+                        RefreshFirstRunTutorialCard();
+                    }, 0, 6);
+                bAuto.Padding = new Thickness(10, 4, 10, 4);
+                bAuto.FontSize = 11;
+                bAuto.Margin = new Thickness(0, 0, 6, 2);
+                _tutActionButtonsPanel.Children.Add(bAuto);
+
+                if (_tutBoxAlignedHint)
+                    _tutStatusText.Text = "✓ Box saved (" + _cfg.FishArea + ")";
+            }
+            else if (_tutStepIndex == 1)
+            {
+                _tutTitleText.Text = "Step 2: Choose Your Rod Profile";
+                _tutBodyText.Text = "Keep 'Default UI' for standard rods. Using a Custom UI rod (Halibut Harpoon, Stellarwave Melody, Astraeus, etc.)? Click '+ Add Rods...' or auto-detect from your Roblox hotbar.";
+
+                var bAdd = UiFactory.MakeButton(_theme, "+ Add Rods...", _theme.AccentBg, _theme.Accent, OnManageCustomRodsClick, 0, 6);
+                bAdd.BorderBrush = _theme.Accent;
+                bAdd.Padding = new Thickness(10, 4, 10, 4);
+                bAdd.FontSize = 11;
+                bAdd.Margin = new Thickness(0, 0, 6, 2);
+                _tutActionButtonsPanel.Children.Add(bAdd);
+
+                var bOcr = UiFactory.MakeButton(_theme, "Auto-Detect Rod (OCR)", _theme.BgElevated, _theme.TextPrimary, OnDetectRodOcrClick, 0, 6);
+                bOcr.Padding = new Thickness(10, 4, 10, 4);
+                bOcr.FontSize = 11;
+                bOcr.Margin = new Thickness(0, 0, 6, 2);
+                _tutActionButtonsPanel.Children.Add(bOcr);
+            }
+            else
+            {
+                _tutTitleText.Text = "Step 3: Focus Roblox & Press " + _cfg.StartStopKey;
+                _tutBodyText.Text = string.Format(CultureInfo.InvariantCulture,
+                    "Click into Roblox and press {0} (or Start) to begin fishing. Press {1} anytime for instant emergency stop. Toggle Shake Box or Auto-Find anytime in Advanced → Auto-Find Box Settings.",
+                    _cfg.StartStopKey, _cfg.EmergencyStopKey);
+
+                var bAdv = UiFactory.MakeButton(_theme, "Open Find Box Settings", _theme.BgElevated, _theme.TextPrimary, (s, e) => SwitchTab(2), 0, 6);
+                bAdv.Padding = new Thickness(10, 4, 10, 4);
+                bAdv.FontSize = 11;
+                bAdv.Margin = new Thickness(0, 0, 6, 2);
+                _tutActionButtonsPanel.Children.Add(bAdv);
+
+                var bDone = UiFactory.MakeButton(_theme, "Done — Let's Fish!", _theme.GreenBg, _theme.Green, (s, e) => DismissFirstRunTutorial(false), 0, 6);
+                bDone.BorderBrush = _theme.Green;
+                bDone.Padding = new Thickness(11, 4, 11, 4);
+                bDone.FontSize = 11;
+                bDone.Margin = new Thickness(0, 0, 6, 2);
+                _tutActionButtonsPanel.Children.Add(bDone);
+            }
+
+            _tutBackBtn.Visibility = _tutStepIndex > 0 ? Visibility.Visible : Visibility.Collapsed;
+            _tutNextBtn.Content = _tutStepIndex < 2 ? "Next →" : "Finish";
+            _tutNextBtn.Background = _tutStepIndex < 2 ? _theme.AccentBg : _theme.GreenBg;
+            _tutNextBtn.Foreground = _tutStepIndex < 2 ? _theme.Accent : _theme.Green;
+            _tutNextBtn.BorderBrush = _tutStepIndex < 2 ? _theme.Accent : _theme.Green;
+        }
+
+        private void DismissFirstRunTutorial(bool skipped)
+        {
+            _tutForceVisible = false;
+            bool needSave = !_cfg.FirstRunSetupCompleted;
+            _cfg.FirstRunSetupCompleted = true;
+            if (needSave) PersistAndApplyConfig();
+            RefreshFirstRunTutorialCard();
+            AppendLog(skipped ? "Quick setup skipped (replay anytime in Advanced → Auto-Find Box Settings)." : "Quick setup completed — ready to fish!");
+        }
+
+        private void OnReplaySetupGuideClick(object sender, RoutedEventArgs e)
+        {
+            _tutStepIndex = 0;
+            _tutForceVisible = true;
+            SwitchTab(0);
+            RefreshFirstRunTutorialCard();
         }
 
         private Grid BuildGlobalBottomPanels()
@@ -1284,6 +1549,57 @@ namespace FischMacro
             };
             stack.Children.Add(intro);
 
+            // --- EXPANDER -1: AUTO-FIND BOX & AREA SETTINGS ---
+            var findBoxAdv = new StackPanel();
+            _autoFindBoxOnStartCheck = UiFactory.MakeToggle(_theme, "Enabled (OFF by default — finds & saves once per Start)", _cfg.AutoFindBoxOnStart);
+            _autoFindBoxOnStartCheck.Checked += OnFindBoxSettingsChanged;
+            _autoFindBoxOnStartCheck.Unchecked += OnFindBoxSettingsChanged;
+
+            _enableShakeBoxCheck = UiFactory.MakeToggle(_theme, "Enabled (Uncheck to close/hide Shake Box)", _cfg.EnableShakeBox);
+            _enableShakeBoxCheck.Checked += OnFindBoxSettingsChanged;
+            _enableShakeBoxCheck.Unchecked += OnFindBoxSettingsChanged;
+
+            findBoxAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Auto-Find Box on Start",
+                "Off by default so your manually aligned box stays fixed. Turn ON to auto-detect the Roblox window & visually snap Fish Bar (and Shake Box) once on Start, then save & lock.", _autoFindBoxOnStartCheck));
+            findBoxAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Show & Auto-Find Shake Box",
+                "Includes the Blue Shake Area box in Auto-Find and Align Box. Turn OFF to close/hide the Shake Box and only align/find the Red Fish Bar.", _enableShakeBoxCheck));
+
+            _findBoxCoordsText = new TextBlock
+            {
+                Foreground = _theme.TextSecondary,
+                FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                FontSize = 11,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 8)
+            };
+            findBoxAdv.Children.Add(_findBoxCoordsText);
+
+            var findBoxBtns = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            var findNowBtn = UiFactory.MakeButton(_theme, "Find Box Now", _theme.AccentBg, _theme.Accent, OnFindBoxNowClick);
+            findNowBtn.BorderBrush = _theme.Accent;
+            findNowBtn.Margin = new Thickness(0, 0, 8, 4);
+            findBoxBtns.Children.Add(findNowBtn);
+
+            var alignNowBtn = UiFactory.MakeButton(_theme, "Align Box (" + _cfg.ToggleOverlayKey + ")", _theme.BgElevated, _theme.TextPrimary, (s, e) => ToggleOverlays());
+            alignNowBtn.Margin = new Thickness(0, 0, 8, 4);
+            findBoxBtns.Children.Add(alignNowBtn);
+
+            var resetNowBtn = UiFactory.MakeButton(_theme, "Reset to Screen", _theme.BgElevated, _theme.TextPrimary, OnResetAreasClick);
+            resetNowBtn.Margin = new Thickness(0, 0, 8, 4);
+            findBoxBtns.Children.Add(resetNowBtn);
+
+            var setupGuideBtn = UiFactory.MakeButton(_theme, "Setup Guide", _theme.BgElevated, _theme.TextSecondary, OnReplaySetupGuideClick);
+            setupGuideBtn.Margin = new Thickness(0, 0, 10, 4);
+            setupGuideBtn.ToolTip = "Re-open the 3-step Quick Setup mini-tutorial.";
+            findBoxBtns.Children.Add(setupGuideBtn);
+
+            _findBoxFeedbackText = new TextBlock { Foreground = _theme.Green, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) };
+            findBoxBtns.Children.Add(_findBoxFeedbackText);
+            findBoxAdv.Children.Add(findBoxBtns);
+
+            stack.Children.Add(MakeCollapsibleCard("Auto-Find Box & Area Settings",
+                "Optional Auto-Find on Start (OFF by default), close/hide the Blue Shake Box, or replay Quick Setup.", findBoxAdv, true, out _advFindBoxSummaryText));
+
             // --- EXPANDER 0: CAMERA & SESSION SAFEGUARDS (OPTIONAL) ---
             var safeAdv = new StackPanel();
             _autoZoomCheck = UiFactory.MakeToggle(_theme, "Enabled (Optional — zooms once on Start)", false);
@@ -1499,11 +1815,13 @@ namespace FischMacro
             }
             _globalOverrideFpsCheck = UiFactory.MakeToggle(_theme, "Apply to all Custom UIs", true);
             _globalEnhancedTrackingCheck = UiFactory.MakeToggle(_theme, "Enabled (Recommended)", true);
+            _enableRodGimmicksCheck = UiFactory.MakeToggle(_theme, "Enabled (Halibut ! & Stellarwave Zodiac)", true);
             _globalTolBoostBox = UiFactory.MakeTextBox(_theme, "0", 80);
 
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Global Scan Speed (FPS)", "High-speed capture rate shared across Default UI + all Custom UI rods (90 or 120 recommended).", fpsPanel));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Override Per-Rod 60 FPS Cap", "Ensures all built-in Custom UI rods run at least at Global Scan Speed.", _globalOverrideFpsCheck));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Universal Enhanced Tracking (All Rods)", "Enables RGB-segment gradient lock, edge-clip width recovery, slash-split target lock & VFX immunity for every Custom UI.", _globalEnhancedTrackingCheck));
+            pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Auto Rod Gimmicks (Halibut & Stellarwave)", "Auto-aligns Halibut Harpoon '!' landing zones with the fish and auto-clicks Stellarwave Melody's 12 Zodiac signs in order.", _enableRodGimmicksCheck));
             pdAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Global Color Tolerance Boost (+RGB)", "Extra active-fishing RGB headroom (0-18) applied globally across all Custom UIs (0 = exact defaults).", _globalTolBoostBox));
             pdAdv.Children.Add(new Border { Height = 1, Background = _theme.BorderSubtle, Margin = new Thickness(0, 6, 0, 8) });
 
@@ -1891,6 +2209,10 @@ namespace FischMacro
                 msg += " · Rod Safeguard (Slot " + _cfg.RodHotbarSlot + ")";
             if (_selectedRod != null && _selectedRod.SkipShake && _cfg.AutoShake && _cfg.ShakeMode != ShakeMode.NoShake)
                 msg += " · Rod Skip-Shake ON";
+            if (_cfg.EnableRodGimmicks && HalibutHarpoonGimmick.IsHalibutRod(_selectedRod))
+                msg += " · Gimmick: Auto ! Harpoon Dual-Cover ON";
+            else if (_cfg.EnableRodGimmicks && StellarwaveZodiacSolver.IsStellarwaveRod(_selectedRod))
+                msg += " · Gimmick: Auto 12-Sign Zodiac Wheel ON";
             _quickFeedbackText.Text = msg;
         }
 
@@ -1953,6 +2275,7 @@ namespace FischMacro
                 if (_globalFpsBox != null) _globalFpsBox.Text = _cfg.TargetFps.ToString(CultureInfo.InvariantCulture);
                 if (_globalOverrideFpsCheck != null) _globalOverrideFpsCheck.IsChecked = _cfg.GlobalOverrideFps;
                 if (_globalEnhancedTrackingCheck != null) _globalEnhancedTrackingCheck.IsChecked = _cfg.GlobalEnhancedTracking;
+                if (_enableRodGimmicksCheck != null) _enableRodGimmicksCheck.IsChecked = _cfg.EnableRodGimmicks;
                 if (_globalTolBoostBox != null) _globalTolBoostBox.Text = _cfg.GlobalToleranceBoost.ToString(CultureInfo.InvariantCulture);
 
                 _kpBox.Text = _cfg.Kp.ToString("0.00", CultureInfo.InvariantCulture);
@@ -1966,6 +2289,10 @@ namespace FischMacro
                 _minTargetPxBox.Text = _cfg.MinTargetLinePixelsToStart.ToString(CultureInfo.InvariantCulture);
                 _minBoxPxBox.Text = _cfg.MinBoxPixelsToStart.ToString(CultureInfo.InvariantCulture);
                 _lostCooldownBox.Text = _cfg.TargetLostCooldownSeconds.ToString("0.00", CultureInfo.InvariantCulture);
+
+                if (_autoFindBoxOnStartCheck != null) _autoFindBoxOnStartCheck.IsChecked = _cfg.AutoFindBoxOnStart;
+                if (_enableShakeBoxCheck != null) _enableShakeBoxCheck.IsChecked = _cfg.EnableShakeBox;
+                UpdateFindBoxSummaryUi();
 
                 if (_advSafeguardSummaryText != null)
                 {
@@ -2439,6 +2766,7 @@ namespace FischMacro
             if (_globalFpsBox != null) _cfg.TargetFps = ParseI(_globalFpsBox.Text, _cfg.TargetFps);
             if (_globalOverrideFpsCheck != null) _cfg.GlobalOverrideFps = _globalOverrideFpsCheck.IsChecked == true;
             if (_globalEnhancedTrackingCheck != null) _cfg.GlobalEnhancedTracking = _globalEnhancedTrackingCheck.IsChecked == true;
+            if (_enableRodGimmicksCheck != null) _cfg.EnableRodGimmicks = _enableRodGimmicksCheck.IsChecked == true;
             if (_globalTolBoostBox != null) _cfg.GlobalToleranceBoost = ParseI(_globalTolBoostBox.Text, _cfg.GlobalToleranceBoost);
 
             _cfg.Kp = ParseD(_kpBox.Text, _cfg.Kp);
@@ -3238,19 +3566,129 @@ namespace FischMacro
             else ShowOverlays();
         }
 
+        private void UpdateFindBoxSummaryUi()
+        {
+            if (_advFindBoxSummaryText != null)
+            {
+                string af = _cfg.AutoFindBoxOnStart ? "Auto-Find ON" : "Auto-Find OFF";
+                string sb = _cfg.EnableShakeBox ? "Shake Box ON" : "Shake Box Closed";
+                _advFindBoxSummaryText.Text = af + " · " + sb;
+            }
+            if (_findBoxCoordsText != null)
+            {
+                string shakeStr = _cfg.EnableShakeBox
+                    ? _cfg.ShakeArea.ToString()
+                    : "Closed / Hidden (watchdog uses Roblox center)";
+                _findBoxCoordsText.Text = "Saved Fish Box: " + _cfg.FishArea + "   |   Shake Box: " + shakeStr;
+            }
+        }
+
+        private void OnFindBoxSettingsChanged(object sender, RoutedEventArgs e)
+        {
+            if (_suppressUiEvents || IsDisposed) return;
+            bool prevShakeEnabled = _cfg.EnableShakeBox;
+            if (_autoFindBoxOnStartCheck != null) _cfg.AutoFindBoxOnStart = _autoFindBoxOnStartCheck.IsChecked == true;
+            if (_enableShakeBoxCheck != null) _cfg.EnableShakeBox = _enableShakeBoxCheck.IsChecked == true;
+            PersistAndApplyConfig();
+            UpdateFindBoxSummaryUi();
+
+            // Immediately close or open the Blue Shake Box overlay if Align Box overlays are currently visible
+            if (_overlaysVisible && prevShakeEnabled != _cfg.EnableShakeBox)
+            {
+                if (!_cfg.EnableShakeBox && _shakeOverlay != null)
+                {
+                    try
+                    {
+                        _shakeOverlay.Closed -= OnAnyOverlayClosedExternally;
+                        _shakeOverlay.Close();
+                    }
+                    catch { }
+                    _shakeOverlay = null;
+                }
+                else if (_cfg.EnableShakeBox && _shakeOverlay == null)
+                {
+                    _shakeOverlay = new AreaOverlayWindow("SHAKE / WATCHDOG AREA  (Covers middle screen)", WpfColor.FromRgb(59, 130, 246), _cfg.ShakeArea, r => { _cfg.ShakeArea = r; });
+                    _shakeOverlay.Closed += OnAnyOverlayClosedExternally;
+                    _shakeOverlay.Show();
+                }
+            }
+
+            if (_findBoxFeedbackText != null)
+            {
+                _findBoxFeedbackText.Foreground = _theme.Green;
+                _findBoxFeedbackText.Text = "Saved.";
+            }
+            AppendLog(string.Format("Find Box settings updated: Auto-Find on Start={0}, Shake Box={1}.",
+                _cfg.AutoFindBoxOnStart ? "ON" : "OFF", _cfg.EnableShakeBox ? "ON" : "Closed"));
+        }
+
+        private void OnFindBoxNowClick(object sender, RoutedEventArgs e)
+        {
+            if (IsDisposed) return;
+            if (_overlaysVisible) HideOverlays(true);
+            ScreenRect foundFish, foundShake;
+            bool visual;
+            string msg;
+            bool ok = _engine.RunAutoFindBoxesNow(out foundFish, out foundShake, out visual, out msg);
+            if (_findBoxFeedbackText != null)
+            {
+                _findBoxFeedbackText.Foreground = ok ? _theme.Green : _theme.Amber;
+                _findBoxFeedbackText.Text = msg;
+            }
+            if (ok)
+            {
+                _tutBoxAlignedHint = true;
+                RefreshFirstRunTutorialCard();
+            }
+            UpdateFindBoxSummaryUi();
+        }
+
+        private void OnEngineAreasAutoUpdated(ScreenRect fishArea, ScreenRect shakeArea, bool shakeIncluded)
+        {
+            if (IsDisposed) return;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (IsDisposed) return;
+                bool changed = false;
+                if (fishArea != null && fishArea.IsValid)
+                {
+                    _cfg.FishArea = fishArea.Clone();
+                    changed = true;
+                    if (_fishOverlay != null && _fishOverlay.IsLoaded) _fishOverlay.ApplyPhysicalRect(fishArea);
+                }
+                if (shakeIncluded && shakeArea != null && shakeArea.IsValid)
+                {
+                    _cfg.ShakeArea = shakeArea.Clone();
+                    changed = true;
+                    if (_shakeOverlay != null && _shakeOverlay.IsLoaded) _shakeOverlay.ApplyPhysicalRect(shakeArea);
+                }
+                if (changed)
+                {
+                    _cfg.Sanitize();
+                    try { _cfg.Save(_configPath); } catch (Exception ex) { AppendLog("Config save error: " + ex.Message); }
+                    UpdateFindBoxSummaryUi();
+                }
+            }));
+        }
+
         private void ShowOverlays()
         {
             if (_overlaysVisible) return;
             _cfg.Sanitize();
             _fishOverlay = new AreaOverlayWindow("FISH BAR BOX  (Drag edges to match fishing bar)", WpfColor.FromRgb(239, 68, 68), _cfg.FishArea, r => { _cfg.FishArea = r; });
-            _shakeOverlay = new AreaOverlayWindow("SHAKE / WATCHDOG AREA  (Covers middle screen)", WpfColor.FromRgb(59, 130, 246), _cfg.ShakeArea, r => { _cfg.ShakeArea = r; });
             _fishOverlay.Closed += OnAnyOverlayClosedExternally;
-            _shakeOverlay.Closed += OnAnyOverlayClosedExternally;
             _fishOverlay.Show();
-            _shakeOverlay.Show();
+            if (_cfg.EnableShakeBox)
+            {
+                _shakeOverlay = new AreaOverlayWindow("SHAKE / WATCHDOG AREA  (Covers middle screen)", WpfColor.FromRgb(59, 130, 246), _cfg.ShakeArea, r => { _cfg.ShakeArea = r; });
+                _shakeOverlay.Closed += OnAnyOverlayClosedExternally;
+                _shakeOverlay.Show();
+            }
             _overlaysVisible = true;
             _overlayBtn.Content = "Lock Boxes (" + _cfg.ToggleOverlayKey + ")";
-            AppendLog("Overlay boxes shown — align Red Box over the fishing bar, then press " + _cfg.ToggleOverlayKey + " to lock.");
+            AppendLog(_cfg.EnableShakeBox
+                ? "Overlay boxes shown — align Red Box over the fishing bar, then press " + _cfg.ToggleOverlayKey + " to lock."
+                : "Red Fish Box shown (Shake Box closed in Find Box Settings) — press " + _cfg.ToggleOverlayKey + " to lock.");
         }
 
         private void OnAnyOverlayClosedExternally(object sender, EventArgs e)
@@ -3290,8 +3728,13 @@ namespace FischMacro
             if (!saveAndLog) return;
             _cfg.Sanitize();
             PersistAndApplyConfig();
+            UpdateFindBoxSummaryUi();
+            _tutBoxAlignedHint = true;
+            RefreshFirstRunTutorialCard();
             if (_overlayBtn != null) _overlayBtn.Content = "Align Box (" + _cfg.ToggleOverlayKey + ")";
-            AppendLog("Box areas saved: Fish=" + _cfg.FishArea + ", Shake=" + _cfg.ShakeArea);
+            AppendLog(_cfg.EnableShakeBox
+                ? "Box areas saved: Fish=" + _cfg.FishArea + ", Shake=" + _cfg.ShakeArea
+                : "Fish Box saved: Fish=" + _cfg.FishArea + " (Shake Box closed)");
         }
 
         private void OnResetAreasClick(object sender, RoutedEventArgs e)
@@ -3299,8 +3742,9 @@ namespace FischMacro
             if (_overlaysVisible) HideOverlays(true);
             var fresh = new MacroConfig();
             _cfg.FishArea = fresh.FishArea;
-            _cfg.ShakeArea = fresh.ShakeArea;
+            if (_cfg.EnableShakeBox) _cfg.ShakeArea = fresh.ShakeArea;
             PersistAndApplyConfig();
+            UpdateFindBoxSummaryUi();
             AppendLog("Box areas reset to current screen resolution: Fish=" + _cfg.FishArea);
         }
 
@@ -3503,6 +3947,7 @@ namespace FischMacro
                 _labSubtitleText.Text = "Align the red box with " + _cfg.ToggleOverlayKey + ". Use Burst while the fish moves to compare colors across nine frames.";
             if (_labEmptyHintText != null)
                 _labEmptyHintText.Text = "Press " + _cfg.FreezeDetectKey + " mid-minigame, click Snap Red Box, or press Ctrl+V to paste a bar screenshot.";
+            RefreshFirstRunTutorialCard();
         }
 
         private void OnEngineLog(string msg)
@@ -3555,6 +4000,7 @@ namespace FischMacro
             _engine.TelemetryUpdated -= OnEngineTelemetry;
             _engine.LogMessage -= OnEngineLog;
             _engine.RunningStateChanged -= OnEngineRunningChanged;
+            _engine.AreasAutoUpdated -= OnEngineAreasAutoUpdated;
 
             Action cleanupUi = () =>
             {

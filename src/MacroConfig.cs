@@ -53,13 +53,16 @@ namespace FischMacro
 
     public sealed class MacroConfig
     {
-        public const string AppVersion = "1.0.13";
+        public const string AppVersion = "1.0.14";
 
         public int ConfigVersion { get; set; }
 
         // Window & Overlay geometry (auto-scaled on first run)
         public ScreenRect FishArea { get; set; }
         public ScreenRect ShakeArea { get; set; }
+        public bool AutoFindBoxOnStart { get; set; } // Optional: auto-detect Fish Bar (and Shake Area if enabled) once on Start (default OFF)
+        public bool EnableShakeBox { get; set; } // Show & auto-find the Blue Shake Area box (turn off to hide/close Shake Box)
+        public bool FirstRunSetupCompleted { get; set; } // True after user finishes or skips the first-time Quick Setup mini-tutorial
         public bool AlwaysOnTop { get; set; }
         public bool DarkTheme { get; set; }
         public bool ShowLivePreview { get; set; }
@@ -104,6 +107,7 @@ namespace FischMacro
         public int TargetFps { get; set; }
         public bool GlobalOverrideFps { get; set; } // Ensures all Custom UIs run at >= TargetFps instead of legacy 60 FPS
         public bool GlobalEnhancedTracking { get; set; } // Universal Gradient Segments + Edge-Clip + Slash-Split Target + VFX Immunity
+        public bool EnableRodGimmicks { get; set; } // Auto-handle rod-specific minigames (Halibut Harpoon ! alignment, Stellarwave Zodiac Wheel)
         public int GlobalToleranceBoost { get; set; } // Optional global +RGB headroom (0..18) added during active fishing across all rods
         public double Kp { get; set; }
         public double Kd { get; set; }
@@ -147,7 +151,10 @@ namespace FischMacro
                 Math.Max(300, (int)Math.Round(1588 * sx)),
                 Math.Max(200, (int)Math.Round(792 * sy)));
 
-            ConfigVersion = 6;
+            ConfigVersion = 8;
+            AutoFindBoxOnStart = false;
+            EnableShakeBox = true;
+            FirstRunSetupCompleted = false;
             AlwaysOnTop = true;
             DarkTheme = true;
             ShowLivePreview = false;
@@ -188,6 +195,7 @@ namespace FischMacro
             TargetFps = 90;
             GlobalOverrideFps = true;
             GlobalEnhancedTracking = true;
+            EnableRodGimmicks = true;
             GlobalToleranceBoost = 0;
             Kp = 1.45;
             Kd = 0.28;
@@ -325,26 +333,47 @@ namespace FischMacro
 
         public static MacroConfig Load(string path)
         {
-            try
+            string ignored;
+            return Load(path, out ignored);
+        }
+
+        /// <summary>
+        /// Loads the settings. A damaged file (power loss, full disk) is kept as ".damaged" and the last good save (".bak")
+        /// takes its place; notice then says so and is null otherwise.
+        /// </summary>
+        public static MacroConfig Load(string path, out string notice)
+        {
+            notice = null;
+            MacroConfig cfg = null;
+            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
             {
-                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                cfg = TryRead(path);
+                if (cfg == null)
                 {
-                    string json = File.ReadAllText(path);
-                    var ser = new JavaScriptSerializer();
-                    var cfg = ser.Deserialize<MacroConfig>(json);
+                    string backup = path + ".bak";
+                    try { File.Copy(path, path + ".damaged", true); } catch { }
+                    cfg = TryRead(backup);
                     if (cfg != null)
                     {
-                        cfg.MigrateIfNeeded();
-                        cfg.Sanitize();
-                        return cfg;
+                        try { File.Copy(backup, path, true); } catch { }
+                        notice = "The settings file was damaged. Your last saved backup is used instead; check your latest changes.";
+                    }
+                    else
+                    {
+                        notice = "The settings file is damaged and there is no usable backup, so default settings are used. The damaged file is kept as " + Path.GetFileName(path) + ".damaged.";
                     }
                 }
             }
-            catch { }
+            if (cfg == null) cfg = new MacroConfig();
+            else cfg.MigrateIfNeeded();
+            cfg.Sanitize();
+            return cfg;
+        }
 
-            var fresh = new MacroConfig();
-            fresh.Sanitize();
-            return fresh;
+        private static MacroConfig TryRead(string path)
+        {
+            try { return new JavaScriptSerializer().Deserialize<MacroConfig>(File.ReadAllText(path)); }
+            catch { return null; }
         }
 
         private static readonly object SaveLock = new object();
@@ -363,11 +392,17 @@ namespace FischMacro
                 string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    File.WriteAllText(tmp, json);
+                    using (var file = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write))
+                    {
+                        byte[] bytes = new System.Text.UTF8Encoding(false).GetBytes(json);
+                        file.Write(bytes, 0, bytes.Length);
+                        file.Flush(true); // on the disk before it replaces the old file
+                    }
                     if (File.Exists(path))
                     {
-                        File.Copy(tmp, path, true);
-                        File.Delete(tmp);
+                        if (TryRead(path) != null) File.Copy(path, path + ".bak", true);
+                        try { File.Replace(tmp, path, null); }
+                        catch (IOException) { File.Copy(tmp, path, true); }
                     }
                     else
                     {
@@ -459,6 +494,20 @@ namespace FischMacro
                 if (RodSafeguardFailedCasts <= 0) RodSafeguardFailedCasts = 2;
                 if (AutoZoomOutSteps <= 0) AutoZoomOutSteps = 1;
                 ConfigVersion = 6;
+            }
+
+            if (ConfigVersion < 7)
+            {
+                EnableRodGimmicks = true;
+                ConfigVersion = 7;
+            }
+
+            if (ConfigVersion < 8)
+            {
+                AutoFindBoxOnStart = false;
+                EnableShakeBox = true;
+                FirstRunSetupCompleted = true; // Existing users upgrading already configured their boxes
+                ConfigVersion = 8;
             }
         }
 
