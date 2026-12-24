@@ -54,6 +54,25 @@ namespace FischMacro
             private double _gameSinceSec = -1.0;
             private int _lastSafeguardRecoveredAtFailCount;
 
+            // What the hotbar tells about casts and fights
+            private readonly HotbarWatch _hotbar = new HotbarWatch();
+            private readonly IScreenCapture _hotbarCapture;
+            private bool _hotbarShownAtCast, _castTaken, _castChecked;
+            private int _castsNotTaken;      // in a row, although the hotbar could be read
+            private bool _quickCast;         // this cast is an Ultra Fast Catch one
+            private double _fightEndedSec;   // above 0: the next cast may be a quick one
+            private double _quickRetrySec;
+            private int _quickCastsWithoutBite;
+            private double _lastProgress;
+            private bool _toldUnreadableFight;
+            private double _unseenFightSec = -1.0; // since when the hotbar is gone without a bar on the screen
+            private double _lastUnseenLookSec;
+
+            // For the line in the log at the end of a fight
+            private double _lastFishX, _startBarShare, _smallestBarShare, _hiddenSec;
+            private readonly double[] _barShares = new double[5];
+            private int _barSharesSeen;
+
             // Active Roblox HWND & Causal Static-Scene Fishing Exit Watchdog
             private IntPtr _activeRobloxHwnd;
             private string _lastNavKey = "\\";
@@ -106,6 +125,7 @@ namespace FischMacro
                 _nextCastActionSec = _e._io.Now + 0.25;
                 _progressCapture = _e._io.NewCapture();
                 _castMeterCapture = _e._io.NewCapture();
+                _hotbarCapture = _e._io.NewCapture();
                 _gimmickCapture = _e._io.NewCapture();
                 _noteCapture = _e._io.NewCapture();
                 _autoFindCapture = _e._io.NewCapture();
@@ -132,6 +152,7 @@ namespace FischMacro
                     _fastLumaCapture.Dispose();
                     _progressCapture.Dispose();
                     _castMeterCapture.Dispose();
+                    _hotbarCapture.Dispose();
                     _gimmickCapture.Dispose();
                     _noteCapture.Dispose();
                     _autoFindCapture.Dispose();
@@ -335,6 +356,9 @@ namespace FischMacro
                 _castBaselineLuma = -1.0;
                 _consecutiveFailedCasts = 0;
                 _lastSafeguardRecoveredAtFailCount = 0;
+                _hotbar.Forget();
+                _castsNotTaken = 0;
+                _fightEndedSec = 0.0;
                 _e.EmitLog("The game is on screen again. Fishing goes on.");
                 return true;
             }
@@ -344,7 +368,8 @@ namespace FischMacro
                 // 1. Zero-allocation FastScreenCapture of Fish Area (~0.5-1.5ms vs ~12ms CopyFromScreen!)
                 // Keep full active-fishing fallback strictly reserved for MacroState.Fishing; during Shaking,
                 // confirmed screen dimming only grants gentle dim-boost while preserving strict cold-start guards!
-                _allowFallback = (_e._state == MacroState.Fishing);
+                // A fight that surely runs (hotbar gone) but was not recognised is also read like one: enemies can tint or darken the bar.
+                _allowFallback = (_e._state == MacroState.Fishing) || UnseenFightIsOn();
                 bool shakingDimmed = (_e._state == MacroState.Shaking && _screenDimmedDetected);
                 _frame = null;
                 byte[] fishBuf;
@@ -386,6 +411,22 @@ namespace FischMacro
                         }
                     }
                 }
+            }
+
+            private bool UnseenFightIsOn()
+            {
+                if (_e._state != MacroState.Shaking || !_castTaken || _nowSec - _shakeStartSec < 0.4)
+                {
+                    _unseenFightSec = -1.0;
+                    return false;
+                }
+                if (_nowSec - _lastUnseenLookSec >= 0.1)
+                {
+                    _lastUnseenLookSec = _nowSec;
+                    if (LookAtHotbar() != HotbarState.Gone) _unseenFightSec = -1.0;
+                    else if (_unseenFightSec < 0.0) _unseenFightSec = _nowSec;
+                }
+                return _unseenFightSec >= 0.0 && _nowSec - _unseenFightSec >= 0.7; // normally the bar is there after 0.3 s
             }
 
             private void JudgeDetection()
@@ -498,6 +539,7 @@ namespace FischMacro
                 if (!_waitForClearBar && _e._state != MacroState.Fishing && _e._state != MacroState.Casting &&
                     _consecutiveDetectFrames >= 2)
                 {
+                    if (LookAtHotbar() == HotbarState.Shown) return; // no fight: the old bar is sliding away, or it is something else
                     IntPtr fishHwnd = _e.EnsureRobloxFocusedForInput();
                     if (fishHwnd != IntPtr.Zero)
                     {
@@ -524,6 +566,14 @@ namespace FischMacro
                         _fishingStartSec = _nowSec;
                         _sampledProgress = false;
                         _progressWasFull = false;
+                        _lastProgress = -1.0;
+                        _lastFishX = _startBarShare = -1.0;
+                        _smallestBarShare = 1.0;
+                        _hiddenSec = 0.0;
+                        _barSharesSeen = 0;
+                        _castsNotTaken = 0;
+                        _fightEndedSec = 0.0;
+                        if (_quickCast) _quickCastsWithoutBite = 0;
                         _screenDimmedDetected = false;
                         _consecutiveDimSamples = 0;
                         _e.EmitLog("Minigame detected -> starting Natural Center-Lock (" + _frame.TrackingMode + ").");
@@ -535,7 +585,9 @@ namespace FischMacro
             {
                 double catchElapsedNow = _nowSec - _fishingStartSec;
 
-                bool timedOut = catchElapsedNow >= _cfg.MaxCatchTimeoutSeconds;
+                // Slowed fish (Scylla, Ancient Kraken) take minutes. While the hotbar is gone the fight is real, so do not give up.
+                bool timedOut = catchElapsedNow >= _cfg.MaxCatchTimeoutSeconds &&
+                    (catchElapsedNow >= Math.Max(600.0, _cfg.MaxCatchTimeoutSeconds) || LookAtHotbar() != HotbarState.Gone);
                 if (_minigameDetected && !timedOut) FollowFish(catchElapsedNow);
                 else BarNotReadable(timedOut);
             }
@@ -545,13 +597,17 @@ namespace FischMacro
                 _targetLostStartSec = 0.0;
                 _barGoneStartSec = 0.0;
                 _barGoneFrames = 0;
-                if (_nowSec - _lastProgressScanSec >= 0.20 && !_progressWasFull)
+                _lastFishX = _frame.TargetLineX;
+                NoteBarLength(catchElapsedNow);
+                if (_nowSec - _lastProgressScanSec >= 0.20)
                 {
                     _lastProgressScanSec = _nowSec;
                     double progress = _e.ReadCatchProgress(_progressCapture, _cfg.FishArea, _activeRobloxHwnd);
                     _livenessGuard.NotifyProgress(progress);
+                    if (progress >= 0) _lastProgress = progress;
                     if (progress >= 0 && progress < 0.80) _sampledProgress = true;
                     if (_sampledProgress && progress >= 0.93) _progressWasFull = true;
+                    else if (progress >= 0 && progress < 0.80) _progressWasFull = false; // an attack can take it down again
                 }
                 if (_consecutiveFailedCasts > 0 && (_sampledProgress || catchElapsedNow >= 2.0))
                 {
@@ -604,6 +660,29 @@ namespace FischMacro
                         _pdOut.ModeLabel, _pdOut.ShouldHold ? "HOLD" : "REL",
                         _pdOut.CurrentHoldDwellMs, _pdOut.ErrorPx, catchElapsedNow, _lastGimmickStatus);
                 }
+            }
+
+            private void NoteBarLength(double catchElapsedNow)
+            {
+                if (_frame.FrameWidth <= 0) return;
+                _barShares[_barSharesSeen++ % _barShares.Length] = _frame.BoxLengthPx / _frame.FrameWidth;
+                if (_barSharesSeen < _barShares.Length) return;
+                double steady = 0.0; // the longest of the last few looks, so one bad look does not count
+                foreach (double share in _barShares) steady = Math.Max(steady, share);
+                if (_startBarShare < 0.0 && catchElapsedNow >= 0.8) _startBarShare = steady;
+                if (_startBarShare >= 0.0) _smallestBarShare = Math.Min(_smallestBarShare, steady);
+            }
+
+            private string FightResult()
+            {
+                string text = _progressWasFull ? "caught"
+                    : _lastProgress >= 0.80 ? "probably caught"
+                    : _lastProgress >= 0.0 && _lastProgress <= 0.20 ? "lost"
+                    : _lastProgress >= 0.0 ? string.Format("progress was {0:0}% when last read", _lastProgress * 100.0) : "result not read";
+                if (_startBarShare > 0.0) text += string.Format(", bar {0:0}% of the track", _startBarShare * 100.0);
+                if (_startBarShare > 0.0 && _smallestBarShare < _startBarShare * 0.85) text += string.Format(", smallest {0:0}%", _smallestBarShare * 100.0);
+                if (_hiddenSec >= 0.2) text += string.Format(", hidden for {0:0.0}s", _hiddenSec);
+                return text;
             }
 
             private TrackingFrameResult AimHalibutHarpoon()
@@ -693,16 +772,32 @@ namespace FischMacro
                 // On a brief 1-3 frame slash/flash occlusion (<36ms) while the fishing bar is STILL visible,
                 // hold current LMB state steady instead of dropping the bar left and losing Perfect Catch!
                 // If the bar disappeared (catch finished) or timeout/occlusion >= 36ms, release immediately.
-                if (!barStillOnScreen || missingFor >= 0.036 || !_e._io.IsWindowFocusedAndAlive(_activeRobloxHwnd))
+                // The hotbar only comes back when the fight is over. Until then an effect is hiding the bar: keep it about
+                // where it is with short holds, and above all do not cast into the running fight.
+                HotbarState hotbar = timedOut ? HotbarState.Unknown : LookAtHotbar();
+                bool fightGoesOn = hotbar == HotbarState.Gone && missingFor < LongestUnreadable;
+                if (fightGoesOn && _e._io.IsWindowFocusedAndAlive(_activeRobloxHwnd) && _frame != null && _frame.BoxFound && !_frame.TargetFound && _lastFishX >= 0.0)
+                {
+                    // Only the fish marker is hidden: stay where the fish was.
+                    var guess = CloneFrameWithTargetX(_frame, _lastFishX);
+                    guess.TargetFound = true;
+                    _pdOut = _e._tracker.ComputePdControl(guess, _rod, _cfg, _dt, _e._isHoldingClick, _nowSec);
+                    _e.SetMouseHold(_pdOut.ShouldHold);
+                }
+                else if (fightGoesOn && missingFor >= 0.036 && _e._io.IsWindowFocusedAndAlive(_activeRobloxHwnd))
+                    _e.SetMouseHold((long)(_nowSec / 0.055) % 2 == 0);
+                else if (!barStillOnScreen || missingFor >= 0.036 || !_e._io.IsWindowFocusedAndAlive(_activeRobloxHwnd))
                     _e.ReleaseMouseIfHeld();
-                if (!barStillOnScreen || missingFor >= 0.085)
+                if (fightGoesOn) _hiddenSec += _dt;
+                if (_pdOut == null && (!barStillOnScreen || missingFor >= 0.085))
                     _e._tracker.ResetControlMotion();
                 // Bar-disappearance drives fast recast: when live bar geometry is completely gone
                 // for >= 0.22s (>= 5 consecutive frames), leave Fishing immediately and prepare the next cast!
                 double barGoneFor = _barGoneStartSec > 0.0 ? (_nowSec - _barGoneStartSec) : 0.0;
                 bool barCleared = !barStillOnScreen && _barGoneFrames >= 5 && barGoneFor >= 0.22;
                 bool clearAfterProgress = _progressWasFull && !barStillOnScreen && _barGoneFrames >= 3 && barGoneFor >= 0.14;
-                if (timedOut || clearAfterProgress || barCleared || missingFor >= _cfg.TargetLostCooldownSeconds)
+                bool hotbarIsBack = hotbar == HotbarState.Shown && _barGoneFrames >= 2;
+                if (!fightGoesOn && (timedOut || hotbarIsBack || clearAfterProgress || barCleared || missingFor >= _cfg.TargetLostCooldownSeconds))
                 {
                     _e._state = MacroState.Idle;
                     _e._tracker.ResetCatchState();
@@ -728,7 +823,9 @@ namespace FischMacro
                         }
                         // Overlap post-catch recovery delay from the exact moment the bar vanished (~1s after catch on smooth ping).
                         _nextCastActionSec = Math.Max(_nowSec, _targetLostStartSec + _cfg.PostCatchDelaySeconds);
-                        _e.EmitLog(string.Format("Bar cleared after {0:0.0}s -> preparing next cast.", _targetLostStartSec - _fishingStartSec));
+                        _fightEndedSec = _nowSec;
+                        _quickRetrySec = 0.0;
+                        _e.EmitLog(string.Format("Bar cleared after {0:0.0}s ({1}) -> preparing next cast.", _targetLostStartSec - _fishingStartSec, FightResult()));
                     }
                     _targetLostStartSec = 0;
                     _barGoneStartSec = 0;
@@ -739,7 +836,9 @@ namespace FischMacro
                 }
                 else
                 {
-                    _detail = barStillOnScreen
+                    _detail = fightGoesOn
+                        ? string.Format("Bar hidden by an effect ({0:0.0}s), the fight goes on...", missingFor)
+                        : barStillOnScreen
                         ? string.Format("Tracking lost ({0:0.0}s / {1:0.0}s)...", missingFor, _cfg.TargetLostCooldownSeconds)
                         : string.Format("Bar clearing ({0:0.00}s)...", barGoneFor);
                 }
@@ -748,6 +847,83 @@ namespace FischMacro
             // Without a single fish bar, more casts will not help (rod gone, disconnected, wrong place):
             // the first 6 follow at once, then the wait grows to a minute, and after 30 (about 25 minutes) the macro stops.
             private const int MaxFailedCasts = 30;
+
+            // An effect can hide the bar for a while. After this long the hotbar picture is more likely to be out of date.
+            private const double LongestUnreadable = 6.0;
+
+            private byte[] ReadHotbarStrip()
+            {
+                ScreenRect client;
+                byte[] buf;
+                int stride, bpp;
+                if (_activeRobloxHwnd == IntPtr.Zero || !_e._io.GetClientScreenRect(_activeRobloxHwnd, out client)) return null;
+                var rect = HotbarWatch.ComputeRect(client);
+                if (rect == null || !_hotbarCapture.Capture(rect.X, rect.Y, rect.Width, rect.Height, out buf, out stride, out bpp)) return null;
+                return HotbarWatch.Sample(buf, rect.Width, rect.Height, stride, bpp);
+            }
+
+            private HotbarState LookAtHotbar()
+            {
+                return _hotbar.Learned ? _hotbar.Look(ReadHotbarStrip()) : HotbarState.Unknown;
+            }
+
+            private bool SkipsShake()
+            {
+                return _cfg.UltraFastCatch || !_cfg.AutoShake || _cfg.ShakeMode == ShakeMode.NoShake || (_rod != null && _rod.SkipShake);
+            }
+
+            // Ultra Fast Catch right after a fight: the game may still be busy, so a cast that it does not take is tried again at once.
+            private bool RightAfterFight()
+            {
+                return _quickCast && _fightEndedSec > 0.0 && _nowSec - _fightEndedSec < 2.0;
+            }
+
+            private bool QuickCastIsReady()
+            {
+                return _cfg.UltraFastCatch && _fightEndedSec > 0.0 && _quickCastsWithoutBite < 3 &&
+                    _nowSec >= _quickRetrySec && LookAtHotbar() == HotbarState.Shown;
+            }
+
+            // The click was held, but the hotbar never went away: the game did not take the cast.
+            private void CastNotTaken()
+            {
+                _e._io.SendLeftMouse(false);
+                _e._isHoldingClick = false;
+                _e._state = MacroState.Idle;
+                if (RightAfterFight())
+                {
+                    _quickRetrySec = _nowSec + 0.08; // the character is still busy with the last fish
+                    _detail = "Waiting until the rod is ready again...";
+                    return;
+                }
+                _fightEndedSec = 0.0;
+                _nextCastActionSec = _nowSec + DelayAfterFailedCast(0.35);
+                _detail = "The game did not take the cast -> trying again";
+                if (++_castsNotTaken < 2) return; // the first click may only have taken the old line in
+                _consecutiveFailedCasts++;
+                _e.EmitLog(string.Format("The game did not take the cast (#{0}). Is the rod in the hand, and is no menu open?", _consecutiveFailedCasts));
+            }
+
+            private bool PressRodSlot(string why)
+            {
+                _e.EmitLog(string.Format("Rod Safeguard: pressing Slot {0} {1}", _cfg.RodHotbarSlot, why));
+                _e.PerformSafeRodRecovery(_cfg.RodHotbarSlot, _cfg.RefreshRodDelaySeconds, false);
+                if (!_e._running || !_e._io.IsWindowFocusedAndAlive(_activeRobloxHwnd)) return false;
+                if (_cfg.AutoZoomIn)
+                {
+                    _e.PerformAutoZoomIn(_cfg.AutoZoomOutSteps);
+                    _e.EmitLog(string.Format("Auto Zoom-In re-applied after Rod Safeguard (hold I -> tap O x{0}).", _cfg.AutoZoomOutSteps));
+                    if (!_e._running || !_e._io.IsWindowFocusedAndAlive(_activeRobloxHwnd)) return false;
+                }
+                return true;
+            }
+
+            private void NoBite()
+            {
+                _consecutiveFailedCasts++;
+                if (_quickCast && ++_quickCastsWithoutBite == 3)
+                    _e.EmitLog("Ultra Fast Catch is off until the next Start: 3 short casts in a row got no bite here. Using the normal cast hold.");
+            }
 
             private double DelayAfterFailedCast(double normal)
             {
@@ -765,7 +941,8 @@ namespace FischMacro
                 }
                 if (_cfg.AutoCast && !_waitForClearBar && !_minigameDetected)
                 {
-                    if (_nowSec >= _nextCastActionSec)
+                    bool quick = QuickCastIsReady();
+                    if (quick || _nowSec >= _nextCastActionSec)
                     {
                         // Ensure Roblox is focused AND cursor is on an unobstructed Roblox viewport spot!
                         IntPtr robloxHwnd = _e.EnsureRobloxFocusedForInput();
@@ -778,31 +955,25 @@ namespace FischMacro
                         {
                             _activeRobloxHwnd = robloxHwnd;
 
-
-                            // Safe Rod Safeguard (NEVER touches Slot 2 — avoids accidental Nuke/Totem use and works if Slot 2 is empty!):
-                            //  - BeforeEveryCast: unequip + re-equip configured RodHotbarSlot (double tap).
-                            //  - OnStuckOrNuke: triggers once per RodSafeguardFailedCasts failed casts (~18-25s) via cadence guard
-                            //    so re-equipping after Nuke gets a full retry window without flip-flopping on the next cast!
-                            if (_cfg.RodSafeguard == RodSafeguardMode.BeforeEveryCast)
+                            // Rod Safeguard (never touches Slot 2). The slot key also puts the rod away, so:
+                            //  - hotbar readable: press it only after two casts in a row that the game did not take;
+                            //  - hotbar not readable: press it once per RodSafeguardFailedCasts casts without a bite.
+                            if (_castsNotTaken >= 2 && _cfg.RodSafeguard != RodSafeguardMode.Off)
+                            {
+                                _castsNotTaken = 0;
+                                if (!PressRodSlot("because the game does not take the casts: the rod is probably not in the hand.")) return false;
+                            }
+                            else if (_cfg.RodSafeguard == RodSafeguardMode.BeforeEveryCast && !quick)
                             {
                                 _e.EmitLog(string.Format("Rod Safeguard: refreshing Slot {0} before cast.", _cfg.RodHotbarSlot));
                                 _e.PerformSafeRodRecovery(_cfg.RodHotbarSlot, _cfg.RefreshRodDelaySeconds, true);
                                 if (!_e._running || !_e._io.IsWindowFocusedAndAlive(_activeRobloxHwnd)) return false;
                             }
-                            else if (_cfg.RodSafeguard == RodSafeguardMode.OnStuckOrNuke &&
+                            else if (_cfg.RodSafeguard == RodSafeguardMode.OnStuckOrNuke && !_castTaken && !_hotbarShownAtCast &&
                                 ShouldTriggerStuckRodRecovery(_consecutiveFailedCasts, _cfg.RodSafeguardFailedCasts, _lastSafeguardRecoveredAtFailCount))
                             {
                                 _lastSafeguardRecoveredAtFailCount = _consecutiveFailedCasts;
-                                _e.EmitLog(string.Format("Rod Safeguard: pressing Slot {0} (failed cast #{1}) to recover from Nuke/unequip or stuck cast.",
-                                    _cfg.RodHotbarSlot, _consecutiveFailedCasts));
-                                _e.PerformSafeRodRecovery(_cfg.RodHotbarSlot, _cfg.RefreshRodDelaySeconds, false);
-                                if (!_e._running || !_e._io.IsWindowFocusedAndAlive(_activeRobloxHwnd)) return false;
-                                if (_cfg.AutoZoomIn)
-                                {
-                                    _e.PerformAutoZoomIn(_cfg.AutoZoomOutSteps);
-                                    _e.EmitLog(string.Format("Auto Zoom-In re-applied after Rod Safeguard (hold I -> tap O x{0}).", _cfg.AutoZoomOutSteps));
-                                    if (!_e._running || !_e._io.IsWindowFocusedAndAlive(_activeRobloxHwnd)) return false;
-                                }
+                                if (!PressRodSlot(string.Format("(failed cast #{0}) to recover from Nuke/unequip or stuck cast.", _consecutiveFailedCasts))) return false;
                             }
 
                             // ONLY send LEFTUP beforehand if LMB is actually down (never send a bogus LEFTUP that can glitch Roblox!)
@@ -815,7 +986,7 @@ namespace FischMacro
                             }
 
                             // Brief settle after focusing/moving cursor to GUI-free open-water viewport
-                            _e.SleepInterruptible(45);
+                            _e.SleepInterruptible(quick ? 5 : 45);
                             if (!_e._running || !_e._io.IsWindowFocusedAndAlive(_activeRobloxHwnd)) return false;
 
                             _castBaselineLuma = -1.0;
@@ -825,9 +996,17 @@ namespace FischMacro
                             _dimBoostExtraUntilSec = 0.0;
 
                             // Slightly boost cast hold (+0.15s) on retry so cast reliably charges the Fisch meter
-                            double holdSec = _consecutiveFailedCasts >= 1
+                            // Ultra Fast Catch lets go 0.1 s after the game took the cast; this hold is only its limit.
+                            _quickCast = _cfg.UltraFastCatch && _quickCastsWithoutBite < 3;
+                            double holdSec = _quickCast ? 0.60 : _consecutiveFailedCasts >= 1
                                 ? Math.Min(1.45, _cfg.CastHoldSeconds + 0.15)
                                 : _cfg.CastHoldSeconds;
+
+                            byte[] strip = ReadHotbarStrip();
+                            _hotbarShownAtCast = _hotbar.Learned && _hotbar.Look(strip) == HotbarState.Shown;
+                            _hotbar.CastStarts(strip);
+                            _castTaken = _castChecked = _toldUnreadableFight = false;
+                            if (!quick || !_hotbarShownAtCast) _fightEndedSec = 0.0;
 
                             _castMeter.Reset();
                             // Begin continuous cast hold (exact Win32 mouse_event LEFTDOWN path proven in IRUS!)
@@ -836,7 +1015,7 @@ namespace FischMacro
                             _castStartSec = _e._io.Now;
                             _castReleaseAtSec = _castStartSec + holdSec;
                             _e._state = MacroState.Casting;
-                            _e.EmitLog(string.Format("Auto-Cast: HOLDING LMB for {0:0.00}s...", holdSec));
+                            if (!_quickCast) _e.EmitLog(string.Format("Auto-Cast: HOLDING LMB for {0:0.00}s...", holdSec));
                             _detail = string.Format("Casting rod — HOLDING LMB (0.00s / {0:0.00}s)...", holdSec);
                         }
                     }
@@ -854,7 +1033,17 @@ namespace FischMacro
 
             private void HoldCast()
             {
-                bool meterReady = _cfg.CastHoldSeconds >= 0.85 && _nowSec - _castStartSec >= 0.25 &&
+                if (!_castTaken && _hotbar.ChangedInCast(ReadHotbarStrip()))
+                {
+                    _castTaken = true;
+                    if (_quickCast) _castReleaseAtSec = _nowSec + 0.10;
+                }
+                if (!_castTaken && _hotbarShownAtCast && _nowSec - _castStartSec >= (RightAfterFight() ? 0.25 : 0.45))
+                {
+                    CastNotTaken();
+                    return;
+                }
+                bool meterReady = !_quickCast && _cfg.CastHoldSeconds >= 0.85 && _nowSec - _castStartSec >= 0.25 &&
                     _nowSec < _castReleaseAtSec && _e.ReadCastMeter(_castMeterCapture, _castMeter, _activeRobloxHwnd);
                 if (meterReady || _nowSec >= _castReleaseAtSec)
                 {
@@ -877,9 +1066,9 @@ namespace FischMacro
                     _lastShakeX = -1;
                     _lastShakeY = -1;
                     _sameSpotStartSec = 0.0;
-                    bool skipShakeNow = !_cfg.AutoShake || _cfg.ShakeMode == ShakeMode.NoShake || (_rod != null && _rod.SkipShake);
+                    bool skipShakeNow = SkipsShake();
                     _e.EmitLog(string.Format("Auto-Cast released after {0:0.00}s ({1}).",
-                        _nowSec - _castStartSec, meterReady ? "charge meter" : "hold timer"));
+                        _nowSec - _castStartSec, _quickCast ? "ultra fast" : meterReady ? "charge meter" : "hold timer"));
                     _detail = skipShakeNow ? "Rod cast -> watching for dim & fish bar..." : "Rod cast -> waiting for bobber to land...";
                 }
                 else
@@ -893,6 +1082,12 @@ namespace FischMacro
             private bool WaitForBite()
             {
                 double waitElapsed = _nowSec - _shakeStartSec;
+                if (!_castChecked && waitElapsed >= 0.30)
+                {
+                    _castChecked = true;
+                    if (_castTaken) _castsNotTaken = 0;
+                    _hotbar.CastIsOut(ReadHotbarStrip());
+                }
 
                 // Screen-Dimming Watchdog: require 2 consecutive >=12% drops (~0.44s) so passing clouds/snow
                 // don't false-arm dimming, and disarm cleanly if brightness recovers back above -6%.
@@ -928,8 +1123,18 @@ namespace FischMacro
                 if (_screenDimmedDetected && _dimBoostExtraUntilSec > 0.0)
                     watchdogLimit = Math.Max(watchdogLimit, _dimBoostExtraUntilSec - _shakeStartSec);
 
-                bool skipShakeNow = !_cfg.AutoShake || _cfg.ShakeMode == ShakeMode.NoShake || (_rod != null && _rod.SkipShake);
-                if (skipShakeNow) WaitWithoutShake(waitElapsed, watchdogLimit);
+                // No hotbar means that a fight is on although the bar was not recognised. Casting now would lose that fish.
+                if (waitElapsed >= watchdogLimit && waitElapsed < watchdogLimit + LongestUnreadable && LookAtHotbar() == HotbarState.Gone)
+                {
+                    watchdogLimit += LongestUnreadable;
+                    if (!_toldUnreadableFight)
+                    {
+                        _toldUnreadableFight = true;
+                        _e.EmitLog("A fight seems to be on, but the bar cannot be read. Waiting before the next cast. Check the Fish Box and the rod's UI setting.");
+                    }
+                }
+
+                if (SkipsShake()) WaitWithoutShake(waitElapsed, watchdogLimit);
                 else if (_cfg.ShakeMode == ShakeMode.Navigation) return ShakeWithKeys(waitElapsed, watchdogLimit);
                 else ShakeWithClicks(waitElapsed, watchdogLimit);
                 return true;
@@ -939,7 +1144,7 @@ namespace FischMacro
             {
                 if (waitElapsed >= watchdogLimit)
                 {
-                    _consecutiveFailedCasts++;
+                    NoBite();
                     _e.EmitLog(string.Format("Watchdog ({0:0.0}s): {1} & no fish bar -> recasting (#{2}).",
                         waitElapsed,
                         _screenDimmedDetected ? "screen dimmed" : "screen not dimmed",
@@ -993,7 +1198,7 @@ namespace FischMacro
                         _e._io.TapKey(NativeMethods.CharToNavVk(_cfg.NavigationKey), 25);
                         _navModeEntered = false;
                     }
-                    _consecutiveFailedCasts++;
+                    NoBite();
                     _e.EmitLog(string.Format("Watchdog / Shake timeout ({0:0.0}s) -> recasting (#{1}).", waitElapsed, _consecutiveFailedCasts));
                     _e._state = MacroState.Idle;
                     _nextCastActionSec = _nowSec + DelayAfterFailedCast(0.35);
@@ -1095,7 +1300,7 @@ namespace FischMacro
 
                 if (_nowSec >= Math.Max(_nextCastActionSec, _shakeStartSec + watchdogLimit))
                 {
-                    _consecutiveFailedCasts++;
+                    NoBite();
                     _e.EmitLog(string.Format("Watchdog ({0:0.0}s): no Shake & no fish bar -> recasting (#{1}).", waitElapsed, _consecutiveFailedCasts));
                     _e._state = MacroState.Idle;
                     _nextCastActionSec = _nowSec + DelayAfterFailedCast(0.35);

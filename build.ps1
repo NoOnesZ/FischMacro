@@ -51,6 +51,7 @@ $coreSources = @(
     "MacroEngine",
     "MacroRun",
     "CastMeter",
+    "HotbarWatch",
     "AreaOverlayWindow",
     "UiTheme",
     "FischMacroView"

@@ -31,7 +31,8 @@ public static class FischMacroTests
     public static int Main()
     {
         // These play minutes of pretend fishing each, so they run next to the other tests.
-        var loops = new Action[] { TestLoopCatchesFish, TestLoopPausesWithoutFocus, TestLoopSurvivesRobloxRestart, TestLoopLeavesOtherRobloxAlone, TestLoopGivesUpWithoutBites }
+        var loops = new Action[] { TestLoopCatchesFish, TestLoopPausesWithoutFocus, TestLoopSurvivesRobloxRestart, TestLoopLeavesOtherRobloxAlone, TestLoopGivesUpWithoutBites,
+            TestLoopKeepsRodInHand, TestLoopTakesRodBack, TestLoopStaysInCoveredFight, TestLoopCastsAtOnce, TestUltraFastSetsCastAndShake, TestLoopWorksWithoutHotbar, TestLoopFollowsWithoutFishMarker, TestLoopFinishesLongFight, TestLoopReportsResult }
             .ToDictionary(test => test.Method.Name, test => _only == null || _only.StartsWith("Whole") ? System.Threading.Tasks.Task.Run(test) : null);
         Run("Pure v1.0.9 PD handles narrow & boss-shrunk bars using learned accel without NarrowRecovery override", () =>
         {
@@ -221,6 +222,16 @@ public static class FischMacroTests
         Run("Whole loop: goes on by itself after Roblox was closed and opened again", () => loops["TestLoopSurvivesRobloxRestart"].GetAwaiter().GetResult());
         Run("Whole loop: leaves another open Roblox alone when Fisch is closed", () => loops["TestLoopLeavesOtherRobloxAlone"].GetAwaiter().GetResult());
         Run("Whole loop: slows down and then stops when nothing ever bites", () => loops["TestLoopGivesUpWithoutBites"].GetAwaiter().GetResult());
+        Run("Whole loop: never puts the rod away when fish just do not bite", () => loops["TestLoopKeepsRodInHand"].GetAwaiter().GetResult());
+        Run("Whole loop: takes the rod back within seconds after the game put it away", () => loops["TestLoopTakesRodBack"].GetAwaiter().GetResult());
+        Run("Whole loop: does not cast into a fight whose bar is covered by an effect", () => loops["TestLoopStaysInCoveredFight"].GetAwaiter().GetResult());
+        Run("Whole loop: Ultra Fast Catch casts as soon as the hotbar is back", () => loops["TestLoopCastsAtOnce"].GetAwaiter().GetResult());
+        Run("Whole loop: Ultra Fast Catch sets the cast hold and never shakes", () => loops["TestUltraFastSetsCastAndShake"].GetAwaiter().GetResult());
+        Run("Whole loop: still fishes and takes the rod back when the hotbar cannot be seen", () => loops["TestLoopWorksWithoutHotbar"].GetAwaiter().GetResult());
+        Run("Whole loop: holds the bar in place while only the fish marker is hidden", () => loops["TestLoopFollowsWithoutFishMarker"].GetAwaiter().GetResult());
+        Run("Whole loop: finishes a fight that lasts longer than the catch limit", () => loops["TestLoopFinishesLongFight"].GetAwaiter().GetResult());
+        Run("Whole loop: the log tells a lost fish from a caught one", () => loops["TestLoopReportsResult"].GetAwaiter().GetResult());
+        Run("Hotbar watch: learns from a cast and tells shown, gone and covered apart", TestHotbarWatch);
         Run("Moving bar: tilted, shifted and clawed Default UI bar stays readable (720p/1080p/1440p)", TestMovingBarStaysReadable);
 
         Console.WriteLine();
@@ -3278,6 +3289,147 @@ public static class FischMacroTests
         later.OnTime = g => { g.Bites = g.Now > 230; };
         later.Play(LoopConfig());
         Assert(later.Caught >= 3, "it did not get back to normal after bites returned: " + later.Caught);
+    }
+
+    private static string LastLines(List<string> log, int count = 14)
+    {
+        return Environment.NewLine + string.Join(Environment.NewLine, log.Skip(Math.Max(0, log.Count - count)));
+    }
+
+    private static void TestLoopKeepsRodInHand()
+    {
+        // The rod's slot key also puts the rod away, so it must not be pressed while the rod is in the hand.
+        foreach (bool reelsInFirst in new[] { false, true })
+        {
+            var game = new PretendGame(9) { StopAt = 130, ReelsInFirst = reelsInFirst };
+            game.OnTime = g => { g.Bites = g.Now < 25 || g.Now > 75; };
+            var log = game.Play(LoopConfig());
+            Assert(game.RodPutAway == 0, "the macro put the rod away " + game.RodPutAway + " times" + LastLines(log.Where(l => l.Contains("Slot")).ToList()));
+            Assert(game.CastTimes.Count(t => t > 27 && t < 75) >= 4 && game.Caught >= 4, "it stopped fishing: " + game.Casts + " casts, " + game.Caught + " caught" + LastLines(log));
+        }
+    }
+
+    private static void TestLoopTakesRodBack()
+    {
+        foreach (var mode in new[] { RodSafeguardMode.OnStuckOrNuke, RodSafeguardMode.BeforeEveryCast })
+        {
+            var game = new PretendGame(10) { StopAt = 90 };
+            double lostAt = 0, backAt = 0;
+            game.OnTime = g =>
+            {
+                if (lostAt == 0 && g.Now > 30 && !g.Fighting) { g.RodInHand = false; lostAt = g.Now; }
+                else if (lostAt > 0 && backAt == 0 && g.RodInHand) backAt = g.Now;
+            };
+            var cfg = LoopConfig();
+            cfg.RodSafeguard = mode;
+            var log = game.Play(cfg);
+            Assert(backAt > 0 && backAt - lostAt <= 9 && game.RodInHand, mode + ": rod back after " + (backAt - lostAt) + " s, in hand at the end: " + game.RodInHand + LastLines(log));
+            Assert(game.CastTimes.Any(t => t > 45), mode + ": it did not go on fishing" + LastLines(log));
+        }
+    }
+
+    private static void TestLoopStaysInCoveredFight()
+    {
+        for (int seed = 11; seed <= 12; seed++)
+        {
+            var game = new PretendGame(seed) { StopAt = 121, BarCovered = t => t > 2.0 && t < 4.0 };
+            var log = game.Play(LoopConfig());
+            string got = string.Format("seed {0}: {1} caught, {2} lost, {3} casts, {4} casts during a fight", seed, game.Caught, game.Lost, game.Casts, game.CastsInFight);
+            Assert(game.CastsInFight == 0, got + LastLines(log));
+            Assert(game.Caught >= 7 && game.Lost <= 2, got + LastLines(log));
+        }
+    }
+
+    private static void TestLoopCastsAtOnce()
+    {
+        var slow = new PretendGame(13) { StopAt = 121 };
+        slow.Play(LoopConfig());
+        var fast = new PretendGame(13) { StopAt = 121 };
+        var cfg = LoopConfig();
+        cfg.UltraFastCatch = true;
+        var log = fast.Play(cfg);
+        double gap = fast.Gaps.Skip(1).OrderBy(g => g).ElementAt(fast.Gaps.Count / 2);
+        string got = string.Format("{0:0.00} s from the end of a fight to the next cast; {1} caught instead of {2}, {3} lost, {4} casts during a fight", gap, fast.Caught, slow.Caught, fast.Lost, fast.CastsInFight);
+        Assert(gap <= 0.75 && fast.Caught >= slow.Caught + 2 && fast.Lost <= 1 && fast.CastsInFight == 0, got + LastLines(log));
+    }
+
+    private static void TestUltraFastSetsCastAndShake()
+    {
+        var game = new PretendGame(13) { StopAt = 61 };
+        var cfg = LoopConfig();
+        cfg.UltraFastCatch = true;
+        cfg.CastHoldSeconds = 1.30;
+        cfg.AutoShake = true;
+        cfg.ShakeMode = ShakeMode.Navigation;
+        var log = game.Play(cfg);
+        string got = string.Format("holds {0} s, {1} other keys, {2} caught, {3} casts during a fight",
+            string.Join(" ", game.CastHolds.Select(h => h.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))), game.OtherKeys, game.Caught, game.CastsInFight);
+        Assert(game.CastHolds.Count >= 3 && game.CastHolds.Max() <= 0.4 && game.OtherKeys == 0 && game.Caught >= 3 && game.CastsInFight == 0, got + LastLines(log));
+    }
+
+    private static void TestLoopWorksWithoutHotbar()
+    {
+        var game = new PretendGame(14) { StopAt = 150, Hotbar = false };
+        double lostAt = 0;
+        game.OnTime = g => { if (lostAt == 0 && g.Now > 60 && !g.Fighting) { g.RodInHand = false; lostAt = g.Now; } };
+        var cfg = LoopConfig();
+        cfg.UltraFastCatch = true;
+        var log = game.Play(cfg);
+        Assert(game.CastsInFight == 0 && game.Lost <= 1 && game.CastTimes.Any(t => t < 60) && game.CastTimes.Any(t => t > 90),
+            string.Format("{0} caught, {1} lost, {2} casts, {3} during a fight", game.Caught, game.Lost, game.Casts, game.CastsInFight) + LastLines(log));
+    }
+
+    private static void TestLoopFollowsWithoutFishMarker()
+    {
+        var game = new PretendGame(41) { StopAt = 121, FishMarkerHidden = t => t > 3.0 && t < 5.5 };
+        var log = game.Play(LoopConfig());
+        string got = string.Format("{0} caught, {1} lost, {2} casts during a fight", game.Caught, game.Lost, game.CastsInFight);
+        Assert(game.CastsInFight == 0 && game.Lost == 0 && game.Caught >= 9, got + LastLines(log));
+    }
+
+    private static void TestLoopFinishesLongFight()
+    {
+        // At -95% Progress Speed (Scylla, Ancient Kraken) even a perfect fight takes more than two minutes.
+        var game = new PretendGame(43) { StopAt = 170, ProgressSpeed = 0.045 };
+        var log = game.Play(LoopConfig());
+        Assert(game.Caught >= 1 && game.Lost == 0 && game.CastsInFight == 0, game.Caught + " caught, " + game.Lost + " lost" + LastLines(log));
+    }
+
+    private static void TestLoopReportsResult()
+    {
+        // The fish gets away: the bar stops answering to the mouse halfway through every second fight.
+        var game = new PretendGame(44) { StopAt = 121 };
+        game.OnTime = g => { g.Stuck = (g.Caught + g.Lost) % 2 == 1; };
+        var log = game.Play(LoopConfig());
+        int caught = log.Count(l => l.Contains("Bar cleared") && l.Contains("caught")), lost = log.Count(l => l.Contains("Bar cleared") && l.Contains("(lost"));
+        string got = string.Format("game: {0} caught, {1} lost; log: {2} caught, {3} lost", game.Caught, game.Lost, caught, lost);
+        Assert(game.Lost >= 3 && Math.Abs(game.Caught - caught) <= 1 && Math.Abs(game.Lost - lost) <= 1, got + LastLines(log.Where(l => l.Contains("Bar cleared")).ToList()));
+    }
+
+    private static void TestHotbarWatch()
+    {
+        Assert(HotbarWatch.ComputeRect(null) == null && HotbarWatch.ComputeRect(new ScreenRect(0, 0, 300, 200)) == null, "a tiny window has no usable hotbar");
+        var rect = HotbarWatch.ComputeRect(new ScreenRect(100, 50, 1280, 720));
+        Assert(rect.Y >= 50 + 720 - 67 && rect.Y + rect.Height <= 50 + 720 && Math.Abs(rect.X + rect.Width / 2 - (100 + 640)) <= 4, "wrong place: " + rect);
+
+        var rnd = new Random(5);
+        var hotbar = new byte[1950];
+        for (int i = 0; i < hotbar.Length; i++) hotbar[i] = (byte)(i % 7 < 5 ? 20 : 200);
+        Func<int, byte[]> noisy = by => hotbar.Select(v => (byte)Math.Max(0, Math.Min(255, v + rnd.Next(-by, by + 1)))).ToArray();
+        var water = Enumerable.Repeat((byte)90, hotbar.Length).ToArray();
+        var half = hotbar.Select((v, i) => i % 3 == 0 ? (byte)120 : v).ToArray();
+
+        var watch = new HotbarWatch();
+        Assert(!watch.Learned && watch.Look(hotbar) == HotbarState.Unknown, "nothing is known at the start");
+        watch.CastStarts(noisy(8));
+        Assert(!watch.ChangedInCast(noisy(8)) && !watch.CastIsOut(noisy(8)) && !watch.Learned, "a click without any change teaches nothing");
+        watch.CastStarts(noisy(8));
+        Assert(watch.ChangedInCast(water) && !watch.CastIsOut(water) && !watch.Learned, "a strip that never came back is not the hotbar");
+        watch.CastStarts(noisy(8));
+        Assert(watch.ChangedInCast(water) && watch.CastIsOut(noisy(8)) && watch.Learned, "gone during the cast and back afterwards is the hotbar");
+        Assert(watch.Look(noisy(8)) == HotbarState.Shown && watch.Look(water) == HotbarState.Gone && watch.Look(half) == HotbarState.Unknown && watch.Look(null) == HotbarState.Unknown, "wrong answer about the hotbar");
+        watch.Forget();
+        Assert(!watch.Learned && watch.Look(hotbar) == HotbarState.Unknown, "it must forget");
     }
 
     private static void TestAutoFindIgnoresTextAndTilt()

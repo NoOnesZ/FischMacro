@@ -74,7 +74,8 @@ namespace FischMacro
         private Button _testCastBtn;
 
         // Simple Quick-Fish toggles & segmented pills
-        private CheckBox _quickAutoCastToggle;
+        private CheckBox _quickAutoCastToggle, _quickUltraFastToggle;
+        private WrapPanel _quickCastPanel, _quickShakePanel;
         private readonly List<Button> _castPowerPills = new List<Button>();
         private readonly List<Button> _shakeStylePills = new List<Button>();
         private readonly List<Button> _reelFeelPills = new List<Button>();
@@ -1061,15 +1062,22 @@ namespace FischMacro
             _quickAutoCastToggle.Unchecked += OnQuickAutoCastChanged;
             easyCardInner.Children.Add(MakeQuickControlRow("Auto-Cast", "Auto-recasts after each catch finishes", _quickAutoCastToggle, true));
 
+            // Ultra Fast Catch: sets the cast hold and Auto-Reel itself, so Cast Power and Shake Mode are locked while it is on
+            _quickUltraFastToggle = UiFactory.MakeToggle(_theme, "Enabled", _cfg.UltraFastCatch);
+            _quickUltraFastToggle.ToolTip = "Casts with a very short hold as soon as the last fish is done. Cast Power and Shake Mode (Auto-Reel) are set for you. Stand close to the water: short casts do not fly far.";
+            _quickUltraFastToggle.Checked += OnQuickUltraFastChanged;
+            _quickUltraFastToggle.Unchecked += OnQuickUltraFastChanged;
+            easyCardInner.Children.Add(MakeQuickControlRow("Ultra Fast Catch", "Sets cast & Auto-Reel", _quickUltraFastToggle, true));
+
             // 2. Cast Power
-            var castPills = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            var castPills = _quickCastPanel = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             AddSegmentedPill(castPills, _castPowerPills, "Fast (0.75s)", () => ApplyQuickCastPower(0.75));
             AddSegmentedPill(castPills, _castPowerPills, "Balanced (0.95s)", () => ApplyQuickCastPower(0.95));
             AddSegmentedPill(castPills, _castPowerPills, "Perfect (1.30s)", () => ApplyQuickCastPower(1.30));
             easyCardInner.Children.Add(MakeQuickControlRow("Cast Power", "Left-click hold duration when casting", castPills, true));
 
             // 3. Shake Mode
-            var shakePills = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            var shakePills = _quickShakePanel = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             AddSegmentedPill(shakePills, _shakeStylePills, "Auto-Reel", () => ApplyQuickShakeStyle(ShakeMode.NoShake));
             AddSegmentedPill(shakePills, _shakeStylePills, "Nav (\\ + Enter)", () => ApplyQuickShakeStyle(ShakeMode.Navigation));
             AddSegmentedPill(shakePills, _shakeStylePills, "Click Shake", () => ApplyQuickShakeStyle(ShakeMode.Click));
@@ -1631,11 +1639,11 @@ namespace FischMacro
             _refreshDelayBox = UiFactory.MakeTextBox(_theme, "0.45", 72);
 
             safeAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Rod Re-Equip Safeguard",
-                "Re-equips your rod slot if a Nuke unequipped it or casts fail repeatedly. Only presses your configured rod slot (never Slot 2).", _rodSafeguardCombo));
+                "Takes your rod back when the game does not accept two casts in a row, for example after a Nuke. The key also puts the rod away, so it is not pressed while the rod still works. Only presses your configured rod slot (never Slot 2).", _rodSafeguardCombo));
             safeAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Rod Hotbar Slot (1-9)",
                 "Roblox hotbar key holding your fishing rod (default 1).", _rodSlotBox));
             safeAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Failed Casts Before Re-Equip",
-                "Consecutive failed/stuck casts (~15-30s) before pressing your rod slot (default 2, range 1-6).", _rodFailedCastsBox));
+                "Only used when your hotbar cannot be read: failed casts in a row before pressing your rod slot (default 2, range 1-6).", _rodFailedCastsBox));
             safeAdv.Children.Add(UiFactory.MakeSettingRow(_theme, "Rod Re-Equip Settle Delay (seconds)",
                 "Pause after pressing your rod slot before recasting (0.35-0.60s).", _refreshDelayBox));
 
@@ -2017,12 +2025,23 @@ namespace FischMacro
             AppendLog("Auto-Cast " + (_cfg.AutoCast ? "enabled." : "disabled."));
         }
 
+        private void OnQuickUltraFastChanged(object sender, RoutedEventArgs e)
+        {
+            if (_suppressUiEvents) return;
+            _cfg.UltraFastCatch = _quickUltraFastToggle.IsChecked == true;
+            PersistAndApplyConfig();
+            SyncControlsFromConfig();
+            AppendLog(_cfg.UltraFastCatch
+                ? "Ultra Fast Catch enabled: it sets the cast hold and Auto-Reel. Stand close to the water."
+                : "Ultra Fast Catch disabled: your Cast Power and Shake Mode are used again.");
+        }
+
         private void ApplyQuickCastPower(double holdSeconds)
         {
             _cfg.CastHoldSeconds = holdSeconds;
             PersistAndApplyConfig();
             SyncControlsFromConfig();
-            AppendLog(string.Format("Cast power set to {0:0.2}s.", holdSeconds));
+            AppendLog(string.Format("Cast power set to {0:0.00}s.", holdSeconds));
         }
 
         private void ApplyQuickShakeStyle(ShakeMode mode)
@@ -2068,7 +2087,7 @@ namespace FischMacro
             _cfg.EnableScreenDimWatchdog = true;
             PersistAndApplyConfig();
             SyncControlsFromConfig();
-            AppendLog(string.Format("Recast watchdog set to {0:0.1}s.", seconds));
+            AppendLog(string.Format("Recast watchdog set to {0:0.0}s.", seconds));
         }
 
         private void PickQuickAnchorColor(bool isFishLine)
@@ -2227,11 +2246,14 @@ namespace FischMacro
 
                 // Highlight Quick-Fish segmented pills
                 int castIdx = _cfg.CastHoldSeconds <= 0.82 ? 0 : (_cfg.CastHoldSeconds >= 1.15 ? 2 : 1);
-                HighlightSegmentedPill(_castPowerPills, castIdx);
+                HighlightSegmentedPill(_castPowerPills, _cfg.UltraFastCatch ? -1 : castIdx);
 
                 bool isNoShake = !_cfg.AutoShake || _cfg.ShakeMode == ShakeMode.NoShake;
                 int shakeIdx = isNoShake ? 0 : (_cfg.ShakeMode == ShakeMode.Navigation ? 1 : 2);
-                HighlightSegmentedPill(_shakeStylePills, shakeIdx);
+                HighlightSegmentedPill(_shakeStylePills, _cfg.UltraFastCatch ? 0 : shakeIdx);
+
+                _quickUltraFastToggle.IsChecked = _cfg.UltraFastCatch;
+                _quickCastPanel.IsEnabled = _quickShakePanel.IsEnabled = !_cfg.UltraFastCatch;
 
                 int feelIdx = _cfg.Kp <= 1.20 ? 0 : (_cfg.Kp >= 1.75 ? 2 : 1);
                 HighlightSegmentedPill(_reelFeelPills, feelIdx);
@@ -2250,6 +2272,7 @@ namespace FischMacro
 
                 // Sync Advanced fields (Expander 2)
                 _autoCastCheck.IsChecked = _cfg.AutoCast;
+                _castHoldBox.IsEnabled = _autoShakeCheck.IsEnabled = _shakeModeCombo.IsEnabled = !_cfg.UltraFastCatch;
                 _castHoldBox.Text = _cfg.CastHoldSeconds.ToString("0.00", CultureInfo.InvariantCulture);
                 _postCatchDelayBox.Text = _cfg.PostCatchDelaySeconds.ToString("0.0", CultureInfo.InvariantCulture);
                 _noBiteTimeoutBox.Text = _cfg.NoBiteRecastTimeoutSeconds.ToString("0.0", CultureInfo.InvariantCulture);
@@ -2307,14 +2330,14 @@ namespace FischMacro
                 if (_advCastSummaryText != null)
                 {
                     _advCastSummaryText.Text = string.Format(CultureInfo.InvariantCulture,
-                        "Cast {0:0.2}s · Watchdog {1:0.1}s · {2}/{3}/{4}",
+                        (_cfg.UltraFastCatch ? "Ultra Fast Catch" : "Cast {0:0.00}s") + " · Watchdog {1:0.0}s · {2}/{3}/{4}",
                         _cfg.CastHoldSeconds, _cfg.NoBiteRecastTimeoutSeconds,
                         _cfg.StartStopKey, _cfg.ToggleOverlayKey, _cfg.FreezeDetectKey);
                 }
                 if (_advPdSummaryText != null)
                 {
                     _advPdSummaryText.Text = string.Format(CultureInfo.InvariantCulture,
-                        "{0} FPS · {1} · Tol +{2} · KP {3:0.2}",
+                        "{0} FPS · {1} · Tol +{2} · KP {3:0.00}",
                         _cfg.TargetFps,
                         _cfg.GlobalEnhancedTracking ? "Global+" : "Standard",
                         _cfg.GlobalToleranceBoost,
@@ -3908,7 +3931,7 @@ namespace FischMacro
             }
 
             _liveTrackerInfoText.Text = string.Format(CultureInfo.InvariantCulture,
-                "{0} ({1}ms) | {2:0.1}s | {3}",
+                "{0} ({1}ms) | {2:0.0}s | {3}",
                 t.IsHoldingMouse ? "HOLD" : "REL",
                 t.LastControl != null ? t.LastControl.CurrentHoldDwellMs : 0,
                 t.CatchElapsedSec,

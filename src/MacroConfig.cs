@@ -53,7 +53,7 @@ namespace FischMacro
 
     public sealed class MacroConfig
     {
-        public const string AppVersion = "1.0.14";
+        public const string AppVersion = "1.1.0";
 
         public int ConfigVersion { get; set; }
 
@@ -84,6 +84,7 @@ namespace FischMacro
         public double PostCatchDelaySeconds { get; set; } // Buffer after catch animation finishes before next cast (Fisch ~1.5-2.0s)
         public double MaxCatchTimeoutSeconds { get; set; } // Hard safety cap so macro can never get permanently trapped in FISHING
         public double NoBiteRecastTimeoutSeconds { get; set; } // Fallback watchdog: recast if no screen dim & no bar after N sec
+        public bool UltraFastCatch { get; set; } // Cast with a very short hold as soon as the hotbar is back after a fight
         public bool EnableScreenDimWatchdog { get; set; } // Monitor screen dimming after cast to boost bar lock & trigger clean recast
         public bool RefreshRod { get; set; } // Legacy compatibility (mapped to RodSafeguard in v6)
         public double RefreshRodDelaySeconds { get; set; }
