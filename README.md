@@ -58,7 +58,7 @@ Three rods that ask for more than following a bar. FischMacro has a special way 
 
 ## Updates
 
-The standalone app looks for a new version when it opens. Press **Update** in the top bar to install it. Your settings stay.
+The standalone app looks for a new version when it opens. Press **Update** in the top bar to install it. The Android app has the same button from version 1.2.0 on. Your settings stay.
 
 ## Problems
 
