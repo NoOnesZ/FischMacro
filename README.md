@@ -15,12 +15,28 @@ Get the files from the [latest release](https://github.com/NoOnesZ/FischMacro/re
 
 An Android version is in the [list of releases](https://github.com/NoOnesZ/FischMacro/releases) (Android 8.0 or newer).
 
+## Signature Rods
+
+Three rods that ask for more than following a bar. FischMacro has a special way to play each of them, with no setup. Choose the rod in the **UI Library** and start.
+
+<img src="images/halibut-harpoon.png" alt="The fishing bar of Halibut Harpoon" width="720">
+
+**Halibut Harpoon:** goes for its passive by itself, even when the chance is over in a moment.
+
+<img src="images/stellarwave-melody.png" alt="The fishing bar of Stellarwave Melody" width="720">
+
+**Stellarwave Melody:** plays its Zodiac passive while it reels. New, and not tested in the live game yet.
+
+<img src="images/lullaby.png" alt="The fishing bar of Lullaby" width="720">
+
+**Lullaby:** stays in rhythm in all six of its modes.
+
 ## Features
 
 - Casts, shakes and reels by itself.
 - **Quick catch:** Off, Fast or Ultra. Fast is the steady choice for long sessions.
 - **UI Library:** a picture of every supported fishing bar. Choose yours and press **Use this rod**.
-- Supports the default bar and 79 Custom UI rods, including Stellarwave Melody, Lullaby, Requiem and Halibut Harpoon.
+- Supports the default bar and 79 Custom UI rods.
 - **Keep an aurora up:** uses your Aurora and Sundial Totems between two fish. Off by default.
 - **Color Lab:** teach the macro a bar it does not follow.
 - Reads the name of your rod from the hotbar.
