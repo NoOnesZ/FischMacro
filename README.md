@@ -37,6 +37,10 @@ Three rods that ask for more than following a bar. FischMacro has a special way 
 - **Quick catch:** Off, Fast or Ultra. Fast is the steady choice for long sessions.
 - **UI Library:** a picture of every supported fishing bar. Choose yours and press **Use this rod**.
 - Supports the default bar and 79 Custom UI rods.
+- **Right click a rod in the list** to use it or to hide it from the list.
+- Follows the bar in bright, dark and snowy scenery, and while companions change it.
+- **Hide:** press **Insert** to take the macro off the screen while it goes on fishing.
+- **Stop After:** stops by itself after a set time. Counts your caught and lost fish.
 - **Keep an aurora up:** uses your Aurora and Sundial Totems between two fish. Off by default.
 - **Color Lab:** teach the macro a bar it does not follow.
 - Reads the name of your rod from the hotbar.
@@ -48,7 +52,7 @@ Three rods that ask for more than following a bar. FischMacro has a special way 
 1. Open `FischMacro.exe`, or the Fisch Macro card in RoMulti.
 2. Choose your rod in the **UI Library**, or press **Read rod from hotbar**.
 3. Press **F8** and place the red box over the fishing bar.
-4. Go to Roblox and press **F6** to start or stop. **End** stops at once.
+4. Go to Roblox and press **F6** to start or stop. **End** stops at once. **Insert** hides the macro and brings it back.
 5. If the macro does not follow your bar, use **Color Lab** (step 3 on the **Fish** tab).
 
 ### Install in RoMulti
